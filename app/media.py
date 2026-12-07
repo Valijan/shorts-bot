@@ -203,6 +203,46 @@ def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: i
     ], cwd=cwd)
 
 
+def scan_video(path: Path) -> tuple[np.ndarray, list[float]]:
+    """Один быстрый проход ffmpeg по маленьким серым кадрам (10 к/с, 96×54): сразу и движение по секундам,
+    и смены сцен. Раньше смены сцен искал PySceneDetect по каждому кадру в полном размере — на часовом
+    стриме это занимало десятки минут."""
+    fps, w, h = 10, 96, 54
+    cmd = ["ffmpeg", "-v", "error", "-hwaccel", "auto", "-i", str(path), "-an", "-sn",
+           "-vf", f"fps={fps},scale={w}:{h}:flags=fast_bilinear,format=gray", "-f", "rawvideo", "-"]
+    size, prev, diffs = w * h, None, []
+    for attempt in range(2):   # аппаратное декодирование есть не везде — без него второй попыткой
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
+            if prev is not None:
+                diffs.append((float(np.mean(np.abs(f - prev))), abs(float(f.mean() - prev.mean()))))
+            prev = f
+        proc.wait()
+        if diffs or attempt:
+            break
+        cmd = [c for c in cmd if c not in ("-hwaccel", "auto")]
+    if not diffs:
+        return np.zeros(1), []
+    d = np.array([x for x, _ in diffs])
+    per_frame = d + 0.5 * np.array([y for _, y in diffs])
+    # смена сцены: кадр резко отличается от предыдущего и от обычного уровня движения вокруг
+    base = np.convolve(d, np.ones(21) / 21, mode="same")
+    cuts, last = [], -1e9
+    for i in np.where((d > 30) & (d > 3 * base + 8))[0]:
+        t = (i + 1) / fps
+        if t - last >= 1.0:
+            cuts.append(round(float(t), 2))
+            last = t
+    # движение по секундам — как раньше: максимум за секунду (4 к/с ≈ берём каждые 2–3 кадра)
+    n = len(per_frame) // fps + 1
+    a2 = np.resize(np.concatenate([per_frame, np.zeros(fps)]), n * fps)[: n * fps]
+    return a2.reshape(n, fps).max(axis=1), cuts
+
+
 def motion_per_sec(path: Path) -> np.ndarray:
     """Интенсивность действия по секундам: разница соседних кадров + вспышки (скиллы, взрывы)."""
     fps, w, h = 4, 96, 54
