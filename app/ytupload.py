@@ -60,6 +60,32 @@ def _logged_in(page) -> bool:
     return "accounts.google.com" not in page.url and "ServiceLogin" not in page.url
 
 
+def _has_cookies(ctx) -> bool:
+    """Вход в Google+YouTube виден по кукам — даже если Studio открылась не на странице канала
+    (несколько каналов, канал-бренд, окно выбора канала)."""
+    names = {(c["name"], "youtube" in c["domain"]) for c in ctx.cookies() if c.get("value")}
+    return ("LOGIN_INFO", True) in names and ("SID", True) in names
+
+
+def _channel_name(ctx) -> str:
+    """Открывает Studio и возвращает название канала; пусто — канал в Studio не выбран."""
+    page = ctx.new_page()
+    try:
+        page.goto(STUDIO, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(5000)
+        if "/channel/" in page.url:
+            return page.title().replace("- YouTube Studio", "").strip() or "канал"
+        return ""
+    except Exception:
+        return ""
+    finally:
+        page.close()
+
+
+NO_CHANNEL = ("вход есть, но YouTube Studio не открыла канал. Зайди на ПК в окно бота (/youtube → «Войти»), "
+              "нажми на аватар → «Сменить аккаунт» и выбери канал FRAGMENT, затем закрой окно")
+
+
 def login_window(timeout: int = 900) -> tuple[bool, str]:
     """Открывает окно на ПК: владелец входит в Google, бот ждёт до timeout секунд."""
     from playwright.sync_api import sync_playwright
@@ -74,6 +100,7 @@ def login_window(timeout: int = 900) -> tuple[bool, str]:
                       f"&Email={quote(cfg.YT_EMAIL)}&login_hint={quote(cfg.YT_EMAIL)}"
                       f"&continue={quote(STUDIO)}", wait_until="domcontentloaded")
         t0 = time.time()
+        logged = 0.0
         while time.time() - t0 < timeout:
             urls = [pg.url for pg in ctx.pages]   # вход мог пройти в другой вкладке
             if any("studio.youtube.com" in u and "/channel/" in u for u in urls):
@@ -84,7 +111,14 @@ def login_window(timeout: int = 900) -> tuple[bool, str]:
                     pass
                 time.sleep(3)
                 ctx.close()
-                return True, name
+                return True, name or "канал"
+            if _has_cookies(ctx):
+                logged = logged or time.time()
+                # вход уже есть: даём минуту выбрать канал в окне, потом проверяем Studio сами
+                if time.time() - logged > 60:
+                    name = _channel_name(ctx)
+                    ctx.close()
+                    return True, name or NO_CHANNEL
             time.sleep(2)
         ctx.close()
         return False, "не дождался входа (15 минут)"
@@ -96,12 +130,10 @@ def status() -> tuple[bool, str]:
         return False, "вход не выполнен"
     with sync_playwright() as p:
         ctx = _context(p, headless=True)
-        page = ctx.new_page()
         try:
-            page.goto(STUDIO, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(3000)
-            ok = _logged_in(page) and "/channel/" in page.url
-            return ok, (page.title().replace("- YouTube Studio", "").strip() if ok else "вход не выполнен")
+            if not _has_cookies(ctx):
+                return False, "вход не выполнен"
+            return True, _channel_name(ctx) or NO_CHANNEL
         finally:
             ctx.close()
 
@@ -140,8 +172,8 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
         try:
             page.goto(UPLOAD, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
-            if not _logged_in(page):
-                raise RuntimeError("не выполнен вход в YouTube — нажми «Войти» в /youtube")
+            if not _logged_in(page) or not _has_cookies(ctx):
+                raise RuntimeError("не выполнен вход в YouTube — нажми «Войти» в меню публикации")
             page.locator("input[type=file]").first.set_input_files(str(path))
             _type_box(page, "#title-textarea #textbox", title[:100])
             try:
