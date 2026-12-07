@@ -52,8 +52,9 @@ def _header(style=None) -> str:
     if st.get("sub_y") and st.get("pos", "bottom") == "bottom":
         mv = 1920 - st["sub_y"]
     hook_v = st.get("banner_y", 300) + 34
-    bar_v = st.get("bar_y", 0) + (6 if st.get("camp") else 14)
-    bar_size = 68 if st.get("camp") else 56
+    big_bar = st.get("hook_dark")   # плашка 120 px как в стрим-нарезках — ник крупно
+    bar_v = st.get("bar_y", 0) + (22 if big_bar else 6 if st.get("camp") else 14)
+    bar_size = 76 if big_bar else 68 if st.get("camp") else 56
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -159,8 +160,15 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         y = st.get("banner_y", 300)
         txt = hook_text(title)
         h = 280 if "\\N" in txt else 170
+        box = ""
+        if st.get("hook_dark"):  # как в стрим-нарезках: белый текст на чёрной плашке, 2-я строка жёлтая
+            h = 270 if "\\N" in txt else 150
+            box = "\\c&H000000&"
+            txt = txt.replace("{\\c&H2020E8&}", "").replace("{\\c&H000000&}", "")
+            txt = ("{\\c&HFFFFFF&\\3c&H000000&\\bord3}" +
+                   txt.replace("\\N", "\\N{\\c&H00D7FF&\\3c&H6B2A00&\\bord6\\fscx112\\fscy112}", 1))
         lines.append(f"Dialogue: 2,{_ts(0)},{_ts(hook_end)},Box,,0,0,0,,"
-                     f"{{\\pos(0,{y})\\p1}}m 0 0 l 1080 0 l 1080 {h} l 0 {h}{{\\p0}}")
+                     f"{{\\pos(0,{y}){box}\\p1}}m 0 0 l 1080 0 l 1080 {h} l 0 {h}{{\\p0}}")
         lines.append(f"Dialogue: 3,{_ts(0)},{_ts(hook_end)},Hook,,0,0,0,,{txt}")
     for a, b, text in labels or []:
         lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Title,,0,0,0,,{_esc(text)}")
@@ -177,6 +185,12 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
 
     if st.get("censor"):
         words = [{**w, "w": censor_word(w["w"])} for w in words]
+    if st.get("movie"):
+        lines = [ln for ln in lines if ",Mark," in ln]   # у кино-нарезок нет плашек, только водяной знак
+        path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, st.get("res_h", 1350)))
+                        + "\n",
+                        encoding="utf-8")
+        return
     one = st.get("words") == 1
     pop = r"{\fscx72\fscy72\t(0,90,\fscx100\fscy100)}" if st.get("anim", "pop") == "pop" else ""
     kw_col = r"{\c" + COLORS.get(st.get("color", "yellow"), COLORS["yellow"]) + "}"
@@ -196,6 +210,63 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
             anim = pop if (one or wi == 0) else ""
             lines.append(f"Dialogue: 0,{_ts(w['s'])},{_ts(w_end)},Sub,,0,0,0,,{anim}{' '.join(parts)}")
     path.write_text(_header(st) + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------- Нарезки фильмов: стиль популярных кино-каналов ----------
+# По 1–2 слова в центре кадра, узкий жирный шрифт заглавными, у каждой фразы свой яркий цвет,
+# ещё не произнесённое слово — полупрозрачное. Кадр 4:5 (1080x1350).
+MOVIE_COLORS = ["&H00FFFFFF&", "&H0000D4FF&", "&H00FFB040&", "&H003B3BFF&", "&H001E9BFF&",
+                "&H00FFE23F&", "&H0050FF7A&", "&H00FF8AD8&"]   # белый, жёлтый, голубой, красный,
+#                                                                  оранжевый, бирюзовый, зелёный, сиреневый
+
+
+def movie_font() -> str:
+    fd = Path(cfg.FONTS_DIR) if cfg.FONTS_DIR else None
+    if fd and (fd / "impact.ttf").exists() or Path("C:/Windows/Fonts/impact.ttf").exists():
+        return "Impact"
+    return font()
+
+
+def _movie_header(st) -> str:
+    f = movie_font()
+    h = st.get("res_h", 1350)
+    size = {"s": 84, "m": 100, "l": 116}.get(st.get("size", "m"), 100)
+    return f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: {h}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
+Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,60,60,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def _movie_lines(words, dur, h: int = 1350) -> list[str]:
+    y = int(h * 0.53)   # чуть ниже центра — на уровне груди/лица, как у кино-каналов
+    out = []
+    chunks = _chunks_from_words(words, max_words=2, max_chars=15)
+    for ci, ch in enumerate(chunks):
+        col = MOVIE_COLORS[ci % len(MOVIE_COLORS)]
+        nxt = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else dur
+        ch_end = min(nxt, ch[-1]["e"] + 0.3)
+        texts = [_esc(w["w"].upper().strip(",.")) for w in ch]
+        for wi, w in enumerate(ch):
+            w_end = ch[wi + 1]["s"] if wi + 1 < len(ch) else ch_end
+            if w_end <= w["s"]:
+                continue
+            # сказанные слова — ярко, следующее — полупрозрачное (зритель видит, что будет дальше)
+            parts = [t if i <= wi else r"{\alpha&HA0&}" + t + r"{\alpha&H00&}" for i, t in enumerate(texts)]
+            pop = r"{\fscx80\fscy80\t(0,80,\fscx100\fscy100)}" if wi == 0 else ""
+            out.append(f"Dialogue: 0,{_ts(w['s'])},{_ts(w_end)},Movie,,0,0,0,,"
+                       f"{{\\an5\\pos(540,{y})\\c{col}}}{pop}{' '.join(parts)}")
+    return out
 
 
 def hook_text(title: str) -> str:

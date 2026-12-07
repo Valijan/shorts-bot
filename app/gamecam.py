@@ -20,9 +20,15 @@ log = logging.getLogger(__name__)
 FPS = 4
 AW = 480
 CENTER_BIAS = {"mlbb": 0.3, "pubg": 0.5}   # герой / прицел обычно в центре экрана
-CAM_H = 540                                 # высота блока веб-камеры по умолчанию
-CAM_MIN, CAM_MAX = 420, 760                 # пределы, если подстраиваем под настоящее окно вебки
-BAR_H = 100                                 # полоса с ником под камерой
+CAM_H = 560                                 # высота блока веб-камеры по умолчанию
+CAM_MIN, CAM_MAX = 460, 580                # пределы, если подстраиваем под настоящее окно вебки
+BAR_H = 120                                 # чёрная полоса с ником под камерой
+# Раскладка как у топовых стрим-нарезок MLBB: игра — широкой полосой (видно и героя, и врагов),
+# над/под ней размытый геймплей, субтитры по одному слову — в размытом низу.
+GAP = 18                                    # зазор между плашкой и игрой
+GAME_H_STREAM = 860                         # высота игровой полосы под камерой
+GAME_H_FOLLOW = 1100                        # высота игровой полосы без камеры
+FOLLOW_TOP = 380                            # где начинается игра без камеры (сверху — заголовок)
 
 
 def _frames(clip: Path):
@@ -106,13 +112,14 @@ def _corner_faces(yunet, frame, sc):
 
 def find_facecam(samples, aw, ah):
     """Веб-камера = маленькое лицо, стабильно стоящее в одном месте у края экрана."""
+    # стример часто смотрит в телефон (лицо вниз) — детектор видит его не в каждом кадре, хватит четверти
     pts = [f for s in samples for f in s["faces"] if f[2] < aw * 0.16]
-    if len(samples) < 8 or len(pts) < len(samples) * 0.35:
+    if len(samples) < 8 or len(pts) < len(samples) * 0.25:
         return None
     arr = np.array(pts)
     cx, cy = np.median(arr[:, 0] + arr[:, 2] / 2), np.median(arr[:, 1] + arr[:, 3] / 2)
-    near = [p for p in pts if abs(p[0] + p[2] / 2 - cx) < aw * 0.05 and abs(p[1] + p[3] / 2 - cy) < ah * 0.07]
-    if len(near) < len(samples) * 0.35:
+    near = [p for p in pts if abs(p[0] + p[2] / 2 - cx) < aw * 0.06 and abs(p[1] + p[3] / 2 - cy) < ah * 0.08]
+    if len(near) < len(samples) * 0.25:
         return None
     edge = cx < aw * 0.33 or cx > aw * 0.67 or cy < ah * 0.3 or cy > ah * 0.7
     if not edge:
@@ -272,29 +279,53 @@ def plan(clip: Path, duration: float, src_w: int, src_h: int, content: str = "ml
         xs = list(np.interp(tt, at, ax))
         wide = list(np.interp(tt, at, aw_) > 0.5)
 
+    # стример переключил сцену на большую вебку: в окне камеры лица нет, зато есть крупное лицо в кадре
+    gone_spans, big_faces = [], []
+    if cam:
+        cx, cy, cw_, ch_ = cam[0] * aw, cam[1] * ah, cam[2] * aw, cam[3] * ah
+        flags = []
+        for s in samples:
+            inside = any(cx <= f[0] + f[2] / 2 <= cx + cw_ and cy <= f[1] + f[3] / 2 <= cy + ch_ for f in s["faces"])
+            big = [f for f in s["faces"] if f[2] > aw * 0.07 and not (cx <= f[0] + f[2] / 2 <= cx + cw_
+                                                                       and cy <= f[1] + f[3] / 2 <= cy + ch_)]
+            flags.append(bool(big) and not inside)
+            if big and not inside:
+                big_faces.append(max(big, key=lambda f: f[2]))
+        for t, g in zip(ts, flags):
+            if g:
+                if gone_spans and t - gone_spans[-1][1] < 1.5:
+                    gone_spans[-1][1] = t
+                else:
+                    gone_spans.append([t, t])
+        gone_spans = [(max(0.0, a - 0.2), min(duration, b + 0.4)) for a, b in gone_spans if b - a >= 1.5]
+        if gone_spans:
+            wide = [w or any(a <= t <= b for a, b in gone_spans) for t, w in zip(ts, wide)]
+
     # раскладка
     bar_h = BAR_H if (cam and bar) else 0
+    crop_h = src_h // 2 * 2
     if cam:
-        out_h = H - cam_h - bar_h
-        crop_h = src_h // 2 * 2
-        crop_w = min(src_w, int(crop_h * W / out_h)) // 2 * 2
+        out_h = GAME_H_STREAM
+        game_y = GAP
     else:
-        out_h = H
-        crop_h = src_h // 2 * 2
-        crop_w = int(crop_h * 9 / 16) // 2 * 2
+        out_h = GAME_H_FOLLOW
+        game_y = FOLLOW_TOP
+    crop_w = min(src_w, int(crop_h * W / out_h)) // 2 * 2   # ~70% ширины: видно и героя, и врагов
     max_x = src_w - crop_w
     min_x = 0
     if cam:   # окно вебки сбоку — сдвигаем игровое окно так, чтобы оно её не цепляло (если хватает места)
+        # рамка оверлея вебки обычно шире найденного окна — берём запас 7% ширины, сколько влезет
         cx0, cx1 = cam[0] * src_w, (cam[0] + cam[2]) * src_w
-        if cx1 <= src_w * 0.5 and src_w - cx1 >= crop_w:
-            min_x = int(cx1) + 4
-        elif cx0 >= src_w * 0.5 and cx0 >= crop_w + 8:
-            max_x = int(cx0) - 4 - crop_w
+        pad = src_w * 0.07
+        if cx1 <= src_w * 0.5:
+            min_x = int(min(cx1 + pad, src_w - crop_w))
+        elif cx0 >= src_w * 0.5:
+            max_x = int(max(cx0 - pad - crop_w, 0))
 
     # сцены «широкий план» (минимум 1.5 с, чтобы не мигало)
     segs, cur = [], None
     for t, w in zip(ts, wide):
-        k = "wide" if w and not cam else "track"
+        k = "wide" if w and (not cam or any(a <= t <= b for a, b in gone_spans)) else "track"
         if cur and cur[2] == k:
             cur[1] = t
         else:
@@ -336,12 +367,34 @@ def plan(clip: Path, duration: float, src_w: int, src_h: int, content: str = "ml
         except Exception:
             pass
     layout = {"layout": "stream" if cam else "follow", "shots": shots, "crop_w": crop_w, "react": sorted(react),
-              "crop_h": crop_h, "out_h": out_h, "ai": bool(ai), "bar_h": bar_h,
+              "crop_h": crop_h, "out_h": out_h, "ai": bool(ai), "bar_h": bar_h, "game_y": game_y,
               "cam_h": cam_h if cam else 0, "cam_refined": refined}
     if cam:
         x, y, w, h = cam
-        layout["cam"] = (int(x * src_w) // 2 * 2, int(y * src_h) // 2 * 2,
-                         int(w * src_w) // 2 * 2, int(h * src_h) // 2 * 2)
+        px, py, pw, ph = x * src_w, y * src_h, w * src_w, h * src_h
+        layout["cam_win"] = (int(px) // 2 * 2, int(py) // 2 * 2, int(pw) // 2 * 2, int(ph) // 2 * 2)  # для закраски
+        # окно вебки подгоняем под пропорции блока (иначе лицо сплющит/растянет): лишнее срезаем
+        need_h = pw * cam_h / W
+        if need_h < ph:          # окно выше нужного — режем низ больше верха (лицо обычно в верхней части)
+            py += (ph - need_h) * 0.35
+            ph = need_h
+        else:                    # окно шире нужного — режем бока поровну
+            need_w = ph * W / cam_h
+            px += (pw - need_w) / 2
+            pw = need_w
+        layout["cam"] = (int(px) // 2 * 2, int(py) // 2 * 2, int(pw) // 2 * 2, int(ph) // 2 * 2)
+        if gone_spans and big_faces:
+            # крупная вебка: окно вокруг лица (≈6 ширин лица) в пропорциях блока камеры
+            arr = np.array(big_faces) * (src_w / aw)
+            fx, fy, fw = (float(np.median(arr[:, 0] + arr[:, 2] / 2)), float(np.median(arr[:, 1] + arr[:, 3] / 2)),
+                          float(np.median(arr[:, 2])))
+            bw = min(src_w, fw * 6.0)
+            bh = min(src_h, bw * cam_h / W)
+            bw = bh * W / cam_h
+            bx = float(np.clip(fx - bw / 2, 0, src_w - bw))
+            by = float(np.clip(fy - bh * 0.42, 0, src_h - bh))
+            layout["gone"] = [(round(a, 2), round(b, 2)) for a, b in gone_spans]
+            layout["big_cam"] = (int(bx) // 2 * 2, int(by) // 2 * 2, int(bw) // 2 * 2, int(bh) // 2 * 2)
     return layout
 
 
@@ -353,24 +406,29 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
     cam_h = lay.get("cam_h") or CAM_H
     parts, labels = [], []
     n = len(lay["shots"])
-    src = "[0:v]"
-    if lay["layout"] == "stream":
+    band = lay.get("game_y") is not None   # новая раскладка: игра полосой на размытом фоне
+    stream = lay["layout"] == "stream"
+    k = n + (1 if band else 0)             # +1 копия источника для размытого фона
+    if stream:
         # окно вебки вырезано наверх отдельно — в игровой части закрашиваем его под цвет окружения,
         # чтобы снизу не торчали обрывки камеры и рамки оверлея
-        x, y, w, h = lay["cam"]
+        x, y, w, h = lay.get("cam_win") or lay["cam"]
         m = int(min(src_w, src_h) * 0.015)
         dx, dy = max(1, x - m), max(1, y - m)
         dw, dh = min(w + 2 * m, src_w - dx - 1), min(h + 2 * m, src_h - dy - 1)
-        outs = "".join(f"[s{i}]" for i in range(n))
-        parts.append(f"[0:v]delogo=x={dx}:y={dy}:w={dw}:h={dh}" + (f",split={n}{outs}" if n > 1 else "[s0]"))
+        outs = "".join(f"[s{i}]" for i in range(k))
+        parts.append(f"[0:v]delogo=x={dx}:y={dy}:w={dw}:h={dh}" + (f",split={k}{outs}" if k > 1 else "[s0]"))
+    elif band:
+        outs = "".join(f"[s{i}]" for i in range(k))
+        parts.append(f"[0:v]split={k}{outs}")
     for i, sh in enumerate(lay["shots"]):
-        src = f"[s{i}]" if lay["layout"] == "stream" else "[0:v]"
+        src = f"[s{i}]" if (stream or band) else "[0:v]"
         trim = f"{src}trim=start={sh['s']:.3f}:end={sh['e']:.3f},setpts=PTS-STARTPTS"
         if sh["kind"] == "track":
             parts.append(f"{trim},crop=w={cw}:h={ch}:x='{_x_expr(sh['keys'])}':y=0,"
-                         f"scale={W}:{oh},setsar=1[g{i}]")
-        else:  # широкий план: весь кадр крупно (зум 1.4) на размытом фоне
-            zw = int(W * 1.4) // 2 * 2
+                         f"scale={W}:{oh}:flags=lanczos,setsar=1[g{i}]")
+        else:  # широкий план (тимфайт): весь кадр по ширине на размытой подложке
+            zw = W if band else int(W * 1.4) // 2 * 2
             zh = int(zw * src_h / src_w) // 2 * 2
             parts.append(
                 f"{trim},split=2[a{i}][b{i}];"
@@ -379,8 +437,16 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
                 f"[b{i}]scale={zw}:{zh},crop={W}:{min(zh, oh)}[fg{i}];"
                 f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[g{i}]")
         labels.append(f"[g{i}]")
-    graph = ";\n".join(parts) + f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps=30[game]"
-    if lay["layout"] == "stream":
+    graph = ";\n".join(parts) + f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps=30" + ("[gm]" if band else "[game]")
+    if band:
+        area_h = H - (cam_h + lay.get("bar_h", 0) if stream else 0)
+        bw, bh = W // 6 // 2 * 2, area_h // 6 // 2 * 2
+        graph += (f";\n[s{n}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+                  f"gblur=sigma=5,eq=brightness=-0.06:saturation=1.25,scale={W}:{area_h},setsar=1,fps=30[bgall];"
+                  f"[bgall][gm]overlay=0:{lay['game_y']}:shortest=1[game]")
+        if not stream:
+            graph += f";\n[game]{ass_filter(ass_name)}[v]"
+    if stream:
         x, y, w, h = lay["cam"]
         bh = lay.get("bar_h", 0)
         zoom = ""
@@ -388,15 +454,37 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
             zb = "+".join(f"exp(-pow((t-{t:.2f})/0.35,2))" for t in lay["react"])
             zoom = (f"scale=w='trunc({W}*(1+0.18*({zb}))/2)*2':h='trunc({cam_h}*(1+0.18*({zb}))/2)*2':"
                     f"eval=frame,crop={W}:{cam_h},")
+        cam_src = f"[0:v]crop={w}:{h}:{x}:{y},scale={W}:{cam_h},setsar=1,"
+        if lay.get("gone") and lay.get("big_cam"):
+            # куски, где стример включил большую вебку, берём из другого места кадра
+            total = lay["shots"][-1]["e"]
+            pieces, t0 = [], 0.0
+            for a, b in lay["gone"]:
+                if a > t0:
+                    pieces.append((t0, a, lay["cam"]))
+                pieces.append((a, b, lay["big_cam"]))
+                t0 = b
+            if t0 < total:
+                pieces.append((t0, total, lay["cam"]))
+            m = len(pieces)
+            graph += f";\n[0:v]split={m}" + "".join(f"[c{i}]" for i in range(m))
+            for i, (a, b, (qx, qy, qw, qh)) in enumerate(pieces):
+                graph += (f";\n[c{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
+                          f"crop={qw}:{qh}:{qx}:{qy},scale={W}:{cam_h},setsar=1,fps=30[cc{i}]")
+            graph += ";\n" + "".join(f"[cc{i}]" for i in range(m)) + f"concat=n={m}:v=1:a=0[camraw]"
+            cam_src = "[camraw]"
         if bh:
-            graph += (f";\n[0:v]crop={w}:{h}:{x}:{y},scale={W}:{cam_h},setsar=1,{zoom}fps=30,"
+            graph += (f";\n{cam_src}{zoom}fps=30,"
                       f"pad={W}:{cam_h + bh}:0:0:black[cam];"
-                      f"[cam][game]vstack=inputs=2,{ass_filter(ass_name)}[v]")
+                      f"[cam][game]vstack=inputs=2,"
+                      f"drawbox=y={cam_h}:w=iw:h=4:color=0x37D6E0@0.95:t=fill,"
+                      f"drawbox=y={cam_h + bh - 4}:w=iw:h=4:color=0x37D6E0@0.95:t=fill,"
+                      f"{ass_filter(ass_name)}[v]")
         else:
-            graph += (f";\n[0:v]crop={w}:{h}:{x}:{y},scale={W}:{cam_h},setsar=1,{zoom}fps=30[cam];"
+            graph += (f";\n{cam_src}{zoom}fps=30[cam];"
                       f"[cam][game]vstack=inputs=2,"
                       f"drawbox=y={cam_h - 3}:w=iw:h=6:color=white@0.9:t=fill,{ass_filter(ass_name)}[v]")
-    else:
+    elif not band:
         graph += f";\n[game]{ass_filter(ass_name)}[v]"
     (cwd / "graph.txt").write_text(graph)
     run([

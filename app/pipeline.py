@@ -4,6 +4,7 @@
 дорезать «ещё 3» без повторного анализа и собрать «Топ-5».
 """
 import logging
+import re
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +14,18 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59)}
-AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "long"}  # игры 15–30 с — норма для Shorts
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (90, 170)}
+# игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–3 мин (как у топовых кино-каналов)
+AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
+
+# Нарезки фильмов: кадр 4:5 без размытого фона, родной звук без музыки и эффектов, паузы не режем.
+MOVIE_W, MOVIE_H = 1080, 1350
+MOVIE_FORCE = {"jumpcut": "off", "fx": "off", "music": "off", "teaser": "off", "loop": "off",
+               "pbar": "off", "title": "off", "review": "off", "mode": "movie"}
+# битрейт под лимит Telegram 50 МБ: 3 минуты × (2.0 + 0.16) Мбит/с ≈ 48 МБ
+MOVIE_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "2000k",
+             "-bufsize", "4000k"]
+MOVIE_POST = "unsharp=5:5:0.45:5:5:0,vignette=angle=PI/5"
 
 
 def lengths_for(st):
@@ -27,6 +38,7 @@ def lengths_for(st):
         lmin, lmax = need, max(lmax, need + 10)
     return lmin, lmax
 GAMES = ("mlbb", "pubg")
+H_OUT = 1920
 
 
 class Cancelled(Exception):
@@ -46,7 +58,17 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
              "mark": st.get("mark", ""), "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
              "camp": st.get("camp_label", "")}
-    if lay and lay.get("layout") == "stream":   # камера сверху, полоса с ником, геймплей
+    if lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
+        top = lay.get("cam_h", 0) + lay.get("bar_h", 0)
+        free_bottom = H_OUT - (top + lay["game_y"] + lay["out_h"])
+        style["sub_y"] = H_OUT - free_bottom // 2 + 36          # субтитры по центру размытого низа
+        if lay.get("layout") == "stream":
+            style.update(banner_y=lay["cam_h"], hook_dark=True)  # заголовок — на чёрной плашке под камерой
+            if lay["bar_h"]:
+                style["bar_y"] = lay["cam_h"]
+        else:
+            style.update(banner_y=max(60, (top + lay["game_y"]) // 2 - 110), hook_dark=True)
+    elif lay and lay.get("layout") == "stream":
         below_bar = lay["bar_h"] and st.get("camp_label")
         style.update(banner_y=lay["cam_h"] + (lay["bar_h"] if below_bar else 0), sub_y=1360)
         if lay["bar_h"]:
@@ -67,6 +89,8 @@ def speech_windows(st: dict, dur: float, loud, motion) -> list[tuple[float, floa
     """Где распознавать речь в режиме «быстро». Пустой список = распознать всё видео."""
     if st.get("asr", "fast") != "fast" or st.get("pick") == "seq":
         return []
+    if st.get("content") == "movie" and not st.get("ranges"):
+        return []   # сюжетные сцены ИИ ищет по всему фильму — нужна вся расшифровка
     if st.get("ranges"):   # ручные таймкоды — только они (с запасом)
         return _merge([(max(0.0, a - 5), min(dur, b + 5)) for a, b in st["ranges"]])
     want = int(st.get("clips", 5) or 0)
@@ -145,6 +169,19 @@ def analyze(src: Path, st: dict, progress) -> dict:
     info = media.probe(src)
     dur = info["duration"]
     segments, lang = [], None
+    try:   # название видео (yt-dlp сохраняет его рядом) — по нему ИИ узнаёт фильм/игру
+        src_title = (src.parent / "title.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        src_title = ""
+    if content == "auto" and not seq and not st.get("ranges") and info["w"] > info["h"]:
+        # стрим по игре в режиме «auto» резался как разговор: кадр цеплялся за лицо стримера,
+        # описание писалось по болтовне. Узнаём игру и дальше работаем как с игрой.
+        progress("🎮 Определяю, что за видео…")
+        found = ai.detect_content(src, dur, src_title)
+        if found in GAMES:
+            log.info("auto → %s", found)
+            content = found
+            progress(f"🎮 Это {'Mobile Legends' if found == 'mlbb' else 'PUBG Mobile'} — режу как игру")
     progress("🎞 Просматриваю видео: сцены и экшен… 0%")
     mot, cuts = media.scan_video(src, dur, lambda f: progress(f"🎞 Просматриваю видео: сцены и экшен… {int(f * 100)}%"))
     progress("🔊 Ищу пики звука…")
@@ -172,8 +209,16 @@ def analyze(src: Path, st: dict, progress) -> dict:
                 score = ai.activity(dur, loud, motion, events)
         except Exception as e:
             log.warning("vision events failed: %s", e)
+    letterbox = None
+    if content == "movie":
+        progress("🎞 Проверяю чёрные полосы фильма…")
+        try:
+            letterbox = media.detect_letterbox(src, dur)
+        except Exception as e:
+            log.warning("letterbox detect failed: %s", e)
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
-            "loud": loud, "motion": motion, "events": events, "score": score}
+            "loud": loud, "motion": motion, "events": events, "score": score,
+            "letterbox": letterbox, "src_title": src_title, "content": content}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -182,11 +227,43 @@ def _overlaps(c, used):
     return any(not (c["end"] <= a or c["start"] >= b) for a, b in used)
 
 
+AD_WORDS = re.compile(
+    r"промокод|по ссылке|ссылк\w* в описании|в описании|ссылк\w* в профиле|спонсор|реклам|скидк\w*|"
+    r"ggsel|маркетплейс|переходи\w* по|выгодн\w* цен|закупа\w* алмаз|алмаз\w* дешев|донат\w* дешев|"
+    r"купи\w* алмаз|пополн\w* (алмаз|ue|юси)|по моей ссылке|телеграм[- ]?бот|бот в телеграм|кэшбэк|"
+    r"partner|sponsor|promo ?code|link in (the )?description", re.I)
+
+
+def ad_spans(segments, dur) -> list[tuple[float, float]]:
+    """Рекламные вставки стримера (магазины, промокоды): кластеры фраз с рекламными словами."""
+    hits = [(s["s"], s["e"]) for s in segments if AD_WORDS.search(s.get("t", ""))]
+    spans = []
+    for a, b in hits:
+        if spans and a - spans[-1][1] < 25:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    return [(max(0.0, a - 6), min(dur, b + 6)) for a, b in spans]
+
+
+def _with_detected(st: dict, A: dict) -> dict:
+    """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
+    if A.get("content") in GAMES and st.get("content", "auto") == "auto":
+        return {**st, "content": A["content"]}
+    return st
+
+
 def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
+    st = _with_detected(st, A)
     dur, segments, cuts = A["dur"], A["segments"], A["cuts"]
     content = st.get("content", "auto")
     lmin, lmax = lengths or lengths_for(st)
     used = list(used)
+    if content != "movie" and not st.get("ranges"):
+        ads = ad_spans(segments, dur)
+        if ads:
+            log.info("реклама в видео, пропускаю: %s", [(round(a), round(b)) for a, b in ads])
+        used += ads
 
     if st.get("ranges"):  # ручные таймкоды
         clips = [{"start": max(0.0, a), "end": min(dur, b), "title": "", "score": 0, "type": ""}
@@ -244,10 +321,17 @@ def _attach(clips, A):
 
 def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progress,
            on_clip=None, cancel=lambda: False) -> list[dict]:
+    st = _with_detected(st, A)
     content = st.get("content", "auto")
+    movie = content == "movie"
     if content in GAMES and st.get("mode", "auto") == "auto":
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
+    if movie:
+        st = {**st, **MOVIE_FORCE}
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
+    lb = A.get("letterbox") if movie else None
+    if lb:   # дальше работаем с картинкой без чёрных полос
+        info = {**info, "w": lb[0], "h": lb[1]}
     sub_lang = st.get("subs", "orig")
     use_llm = _use_llm()
     results = []
@@ -258,7 +342,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         d = workdir / f"clip_{int(c['start'])}_{int(c['end'])}"
         d.mkdir(exist_ok=True)
         raw = d / "raw.mp4"
-        media.extract(src, c["start"], c["end"], raw)
+        media.extract(src, c["start"], c["end"], raw, crop=lb)
         seg_src, c = segments, dict(c)
         keep = _keep_intervals(c, segments, st, info)
         keep = media.snap_keep(keep) if keep else keep
@@ -290,13 +374,19 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 inserts = review.prepare(segments, c["start"], c["end"], vlang, d)
             except Exception as e:
                 log.warning("review failed: %s", e)
-        lay = _game_layout(raw, c, info, st)
+        lay = None if movie else _game_layout(raw, c, info, st)
+        style = style_of(st, lay)
+        if movie:
+            style.update(movie=True, res_h=MOVIE_H)
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
-                       style=style_of(st, lay), labels=c.get("labels"))
+                       style=style, labels=c.get("labels"))
         local_cuts = c.get("cuts") or ([] if "orig_start" in c else
                                        [x - c["start"] for x in cuts if c["start"] < x < c["end"]])
-        out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay)
+        if movie:
+            out = _frame_movie(raw, d, local_cuts, c["end"] - c["start"], info)
+        else:
+            out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay)
         if inserts:
             mixed = d / "mixed.mp4"
             review.mix(out, inserts, mixed)
@@ -333,7 +423,9 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         r = {"path": final, "title": c.get("title", ""), "start": c.get("orig_start", c["start"]),
              "end": c.get("orig_end", c["end"]),
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
-             "text": c.get("text", ""), "mood": c.get("mood")}
+             "text": c.get("text", ""), "mood": c.get("mood"),
+             "w": MOVIE_W if movie else 1080, "h": MOVIE_H if movie else 1920,
+             "film": st.get("film") or A.get("src_title", "")}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
             final.unlink(missing_ok=True)
@@ -421,7 +513,7 @@ def _game_layout(raw, c, info, st):
     try:
         lay = gamecam.plan(raw, c["end"] - c["start"], info["w"], info["h"], st.get("content", "mlbb"),
                            use_ai=st.get("director", "on") == "on", events=c.get("fx_t", []),
-                           bar=bool(st.get("mark") or st.get("camp_label")))
+                           bar=True)
         log.info("gamecam: %s, ai=%s, shots=%d", lay["layout"], lay["ai"], len(lay["shots"]))
         return lay
     except Exception as e:
@@ -443,6 +535,20 @@ def _frame(raw, d, local_cuts, dur, info, st, lay=None):
     except Exception as e:  # запасной простой режим, чтобы клип всё равно получился
         log.warning("smart reframe failed: %s", e)
         media.render(raw, out, "subs.ass", "blur", info["w"], info["h"])
+    return out
+
+
+def _frame_movie(raw, d, local_cuts, dur, info):
+    """Кадр 4:5: в каждом плане камера держит лицо (плавно, без дёрганий), без размытого фона."""
+    out = d / "framed.mp4"
+    try:
+        shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=MOVIE_W / MOVIE_H)
+    except Exception as e:
+        log.warning("movie reframe plan failed: %s", e)
+        cw = int(info["h"] * MOVIE_W / MOVIE_H) // 2 * 2
+        shots = [{"s": 0.0, "e": dur, "kind": "track", "keys": [(0.0, max(0, (info["w"] - cw) // 2))]}]
+    reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=MOVIE_W / MOVIE_H,
+                   out_w=MOVIE_W, out_h=MOVIE_H, enc=MOVIE_ENC, post=MOVIE_POST)
     return out
 
 

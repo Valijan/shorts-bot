@@ -133,15 +133,16 @@ def _smooth(ts, xs, crop_w, max_x):
 
 
 def plan(clip: Path, cuts: list[float], duration: float, src_w: int, src_h: int,
-         mode: str = "auto") -> list[dict]:
-    """Возвращает сцены: [{"s","e","kind": "track"|"fit"|"game", "keys": [(t, x), ...]}]."""
+         mode: str = "auto", aspect: float = 9 / 16) -> list[dict]:
+    """Возвращает сцены: [{"s","e","kind": "track"|"fit"|"game", "keys": [(t, x), ...]}].
+    aspect — ширина/высота итогового кадра (9/16 для Shorts, 4/5 для нарезок фильмов)."""
     if mode == "split" and src_w > src_h:
         return [{"s": 0.0, "e": duration, "kind": "game", "keys": []}]
     bounds = [0.0] + sorted(c for c in cuts if 0.4 < c < duration - 0.4) + [duration]
-    if mode == "blur" or src_h >= src_w:
+    if mode == "blur" or src_h * aspect >= src_w:
         return [{"s": 0.0, "e": duration, "kind": "fit", "keys": []}]
 
-    crop_w = int(src_h * 9 / 16) // 2 * 2
+    crop_w = int(src_h * aspect) // 2 * 2
     max_x = src_w - crop_w
     samples, scale = _analyze(clip)
     k = 1 / scale  # из координат анализа в исходные
@@ -234,33 +235,39 @@ def _x_expr(keys) -> str:
             f"if(gte(t,{thin[-1][0]}),{thin[-1][1]},{build(0, len(segs) - 1)}))")
 
 
-def render(clip: Path, out: Path, ass_name: str, shots: list[dict], src_w: int, src_h: int):
+def render(clip: Path, out: Path, ass_name: str, shots: list[dict], src_w: int, src_h: int,
+           aspect: float = 9 / 16, out_w: int = W, out_h: int = H, enc: list[str] | None = None,
+           post: str = ""):
+    """enc — свои настройки кодека (для фильмов ограничиваем битрейт под лимит Telegram 50 МБ);
+    post — фильтры после кадрирования (лёгкая резкость и виньетка для фильмов)."""
     cwd = clip.parent
-    crop_w = int(src_h * 9 / 16) // 2 * 2
+    crop_w = int(src_h * aspect) // 2 * 2
     ch = src_h // 2 * 2
     if shots and shots[0].get("kind") == "game":
         return render_game(clip, out, ass_name, src_w, src_h)
+    bw, bh = max(2, out_w // 4) // 2 * 2, max(2, out_h // 4) // 2 * 2
     parts, labels = [], []
     for i, sh in enumerate(shots):
         trim = f"[0:v]trim=start={sh['s']:.3f}:end={sh['e']:.3f},setpts=PTS-STARTPTS"
         if sh["kind"] == "track":
             parts.append(f"{trim},crop=w={crop_w}:h={ch}:x='{_x_expr(sh['keys'])}':y=0,"
-                         f"scale={W}:{H},setsar=1[v{i}]")
+                         f"scale={out_w}:{out_h}:flags=lanczos,setsar=1[v{i}]")
         else:
             parts.append(
                 f"{trim},split=2[a{i}][b{i}];"
-                f"[a{i}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
-                f"gblur=sigma=12,eq=brightness=-0.12,scale={W}:{H}[bg{i}];"
-                f"[b{i}]scale={W}:{H}:force_original_aspect_ratio=decrease[fg{i}];"
+                f"[a{i}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+                f"gblur=sigma=12,eq=brightness=-0.12,scale={out_w}:{out_h}[bg{i}];"
+                f"[b{i}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg{i}];"
                 f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[v{i}]")
         labels.append(f"[v{i}]")
     graph = ";\n".join(parts)
-    graph += f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps=30,{ass_filter(ass_name)}[v]"
+    graph += (f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps=30,"
+              f"{post + ',' if post else ''}{ass_filter(ass_name)}[v]")
     (cwd / "graph.txt").write_text(graph)
     run([
         "ffmpeg", "-y", "-v", "error", "-i", clip.name, "-filter_complex_script", "graph.txt",
         "-map", "[v]", "-map", "0:a:0?", "-shortest",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        *(enc or ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]), "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name,
     ], cwd=cwd)
 

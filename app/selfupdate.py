@@ -25,7 +25,13 @@ def _rotate_log():
         log.rename(old)
 
 
+HOLD = ROOT / "data" / "hold_update"   # есть файл — не обновляемся (локальные правки ещё не на GitHub)
+
+
 def update() -> bool:
+    if HOLD.exists():
+        print("обновление с GitHub на паузе (data/hold_update) — работаю на локальном коде")
+        return False
     if (ROOT / ".git").exists() and shutil.which("git"):
         r = subprocess.run(["git", "-C", str(ROOT), "pull", "-q"], capture_output=True, text=True)
         print("git pull:", r.returncode, r.stderr.strip()[:200])

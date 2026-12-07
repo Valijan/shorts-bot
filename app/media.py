@@ -105,14 +105,44 @@ def detect_cuts(path: Path) -> list[float]:
         return []
 
 
-def extract(src: Path, start: float, end: float, dst: Path):
-    """Точная вырезка фрагмента (с перекодированием, чтобы не было рывков на старте)."""
+def detect_letterbox(path: Path, duration: float) -> tuple[int, int, int, int] | None:
+    """Чёрные полосы фильма (2.39:1 внутри 16:9): (w, h, x, y) полезной картинки или None.
+    Смотрим 8 мест по всему фильму и берём самую большую найденную область — тёмная сцена
+    не должна обрезать лишнего."""
+    import re
+    best = None
+    for k in range(8):
+        t = duration * (k + 1) / 9
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{t:.1f}", "-i", str(path), "-t", "2",
+                            "-vf", "cropdetect=limit=24:round=2:reset=0", "-an", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+        if not found:
+            continue
+        w, h, x, y = map(int, found[-1])
+        if best is None or w * h > best[0] * best[1]:
+            best = (w, h, x, y)
+    if not best:
+        return None
+    info = probe(path)
+    w, h, x, y = best
+    if h >= info["h"] * 0.96 and w >= info["w"] * 0.96:   # полос нет
+        return None
+    if h < info["h"] * 0.5 or w < info["w"] * 0.5:         # что-то не то (титры, затемнение)
+        return None
+    return best
+
+
+def extract(src: Path, start: float, end: float, dst: Path, crop: tuple | None = None):
+    """Точная вырезка фрагмента (с перекодированием, чтобы не было рывков на старте).
+    crop=(w, h, x, y) — сразу отрезать чёрные полосы фильма."""
+    pre = f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else ""
     run([
         "ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(src),
         "-t", f"{end - start:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
         # ровно 30 кадров/с: у скачанных видео бывает «плавающая» частота, из-за неё после
         # вырезания пауз картинка уезжала от звука и субтитров всё сильнее к концу клипа
-        "-vf", f"fps={FPS}",
+        "-vf", f"{pre}fps={FPS}",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
         "-c:a", "aac", "-b:a", "192k", str(dst),
     ])
@@ -209,26 +239,25 @@ def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.nda
     стриме это занимало десятки минут."""
     fps, w, h = 10, 96, 54
     # быстрые настройки декодера: без деблокинга и с упрощёнными приёмами — для серых 96×54 качество не важно
+    # Без -hwaccel: на встроенной Intel UHD «auto» выбирал d3d11va, и копирование каждого
+    # кадра 1080p из видеопамяти делало проход в 7 раз медленнее процессорного (55 с против 7.6 с
+    # на 5 минутах 1080p60).
     cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-skip_loop_filter", "all", "-flags2", "fast",
-           "-hwaccel", "auto", "-i", str(path), "-an", "-sn",
+           "-i", str(path), "-an", "-sn",
            "-vf", f"fps={fps},scale={w}:{h}:flags=fast_bilinear,format=gray", "-f", "rawvideo", "-"]
     size, prev, diffs = w * h, None, []
-    for attempt in range(2):   # аппаратное декодирование есть не везде — без него второй попыткой
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        while True:
-            buf = proc.stdout.read(size)
-            if len(buf) < size:
-                break
-            f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
-            if prev is not None:
-                diffs.append((float(np.mean(np.abs(f - prev))), abs(float(f.mean() - prev.mean()))))
-                if progress and duration and len(diffs) % (fps * 60) == 0:   # раз в минуту видео
-                    progress(min(len(diffs) / fps / duration, 1.0))
-            prev = f
-        proc.wait()
-        if diffs or attempt:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    while True:
+        buf = proc.stdout.read(size)
+        if len(buf) < size:
             break
-        cmd = [c for c in cmd if c not in ("-hwaccel", "auto")]
+        f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
+        if prev is not None:
+            diffs.append((float(np.mean(np.abs(f - prev))), abs(float(f.mean() - prev.mean()))))
+            if progress and duration and len(diffs) % (fps * 60) == 0:   # раз в минуту видео
+                progress(min(len(diffs) / fps / duration, 1.0))
+        prev = f
+    proc.wait()
     if not diffs:
         return np.zeros(1), []
     d = np.array([x for x, _ in diffs])

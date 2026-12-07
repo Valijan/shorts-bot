@@ -74,20 +74,44 @@ def _transcribe(path, progress=None, content: str = "auto") -> dict:
     vocab = VOCAB.get(content)
     extra = {"initial_prompt": vocab, "hotwords": vocab} if vocab else {}
     vad = os.getenv("ASR_VAD", "1") != "0"   # фильтр тишины (onnxruntime); на части ПК падает
+    # Пакетный режим: куски речи распознаются пачкой — на CPU примерно в 2 раза быстрее
+    # (замер на i5-13420H, модель small: 2.4x → 5.2x реального времени). Без VAD невозможен.
+    batched = vad and os.getenv("ASR_BATCHED", "1") != "0"
+    engine = _whisper
+    kw = dict(word_timestamps=True, vad_filter=vad, beam_size=1)
+    if batched:
+        from faster_whisper import BatchedInferencePipeline
+        engine = BatchedInferencePipeline(_whisper)
+        kw["batch_size"] = int(os.getenv("ASR_BATCH", "8"))
     try:
-        segments, info = _whisper.transcribe(
-            audio, word_timestamps=True, vad_filter=vad, beam_size=1, **extra)
+        segments, info = engine.transcribe(audio, **kw, **extra)
     except TypeError:  # старая faster-whisper без hotwords
-        segments, info = _whisper.transcribe(
-            audio, word_timestamps=True, vad_filter=vad, beam_size=1,
-            **({"initial_prompt": vocab} if vocab else {}))
+        segments, info = engine.transcribe(audio, **kw, **({"initial_prompt": vocab} if vocab else {}))
     out = []
     for s in segments:
         words = [{"s": w.start, "e": w.end, "w": w.word.strip()} for w in (s.words or []) if w.word.strip()]
-        out.append({"s": s.start, "e": s.end, "t": s.text.strip(), "words": words})
+        out += _split_segment(s.start, s.end, s.text.strip(), words) if batched else \
+            [{"s": s.start, "e": s.end, "t": s.text.strip(), "words": words}]
         if progress and info.duration:
             progress(min(s.end / info.duration, 1.0))
     return {"lang": info.language, "segments": out}
+
+
+def _split_segment(start, end, text, words, max_len=8.0, gap=0.8) -> list[dict]:
+    """Пакетный режим отдаёт куски по ~30 с; режем их по словам на фразы (конец предложения,
+    пауза или >8 с), чтобы отбор моментов и перевод субтитров работали как раньше."""
+    if not words:
+        return [{"s": start, "e": end, "t": text, "words": []}]
+    out, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if (nxt is None or w["w"][-1:] in ".!?…" or nxt["s"] - w["e"] > gap
+                or w["e"] - cur[0]["s"] > max_len):
+            out.append({"s": cur[0]["s"], "e": cur[-1]["e"], "t": " ".join(x["w"] for x in cur),
+                        "words": cur})
+            cur = []
+    return out
 
 
 # ---------- ИИ: Claude или Gemini ----------
@@ -250,9 +274,15 @@ def _json(text: str):
 
 GOAL = {
     "auto": """Выбери до {n} лучших фрагментов для вертикальных шортсов. Требования:""",
-    "movie": """Это ФИЛЬМ или сериал. Выбери до {n} самых сильных сцен для шортсов:
-культовые фразы, кульминации, драки/погони, сюжетные повороты, смешные и трогательные моменты.
-Не бери начальные логотипы и финальные титры. Сцена должна быть законченной.
+    "movie": """Это ФИЛЬМ или сериал. Нарезка для кино-канала: каждый ролик — ЗАКОНЧЕННАЯ МИНИ-ИСТОРИЯ,
+которую досматривают до конца. Выбери до {n} сцен:
+- есть завязка (ситуация/конфликт понятны с первых секунд), напряжение и развязка или панчлайн в конце;
+- лучшие: герой переигрывает всех, хитрый план, разоблачение, подстава, месть, неожиданный поворот,
+  смешной диалог, сильная эмоциональная сцена, драка/погоня с понятной целью;
+- начинай с первой реплики сцены (без «хвоста» предыдущей), заканчивай сразу после развязки/последней
+  реакции — не обрывай на полуслове и не тяни после финала;
+- сцена должна быть понятна тому, кто фильм не смотрел;
+- не бери начальные логотипы, вступительные и финальные титры.
 Требования:""",
     "mlbb": """Это геймплей Mobile Legends: Bang Bang. Ищи до {n} моментов трёх типов:
  kill — убийства, особенно мульти-киллы (Double/Triple Kill, Maniac, Savage), Wiped Out, Shut Down,
@@ -260,12 +290,16 @@ GOAL = {
  tip — стример объясняет фишку: сборку, эмблемы, комбо, позиционирование, как контрить;
  funny — смешные моменты: реакция, фейлы, шутки, троллинг, неожиданности.
 Клип начинается за 2–4 с до начала драки и заканчивается сразу после последнего килла/панчлайна.
+НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании», донат-сервисы),
+выбор/драфт героев, лобби, загрузку матча, меню и магазин предметов, экран итогов — там нет игры.
 Требования:""",
     "pubg": """Это геймплей PUBG Mobile. Ищи до {n} моментов трёх типов:
  kill — убийства и нокауты, хэдшоты, сквад-вайпы, клатчи 1 против нескольких, Winner Winner Chicken Dinner;
  tip — стример объясняет фишку: раскладка, чувствительность, отдача, ротации, лут, тактика;
  funny — смешные моменты: реакция, фейлы, троллинг, неожиданности.
 Клип начинается за 2–4 с до перестрелки и заканчивается сразу после последнего килла/панчлайна.
+НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании»), лобби,
+самолёт/загрузку, инвентарь и меню, экран итогов — там нет игры.
 Требования:""",
 }
 
@@ -278,6 +312,16 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
         transcript = "\n".join(lines[:: int(np.ceil(k))])
     goal = GOAL.get(content, GOAL["auto"]).format(n=n)
     sig = f"\n\nСИГНАЛЫ (секунда: громкость/действие/события, выше = ярче):\n{signals}" if signals else ""
+    lang_name = LANG_NAMES.get(title_lang, 'русский')
+    if content == "movie":
+        title_rule = (f"Для каждого дай заголовок в стиле кино-каналов ({lang_name} язык, до 45 символов): "
+                      "интрига о герое без спойлера развязки + 1 эмодзи в конце (🤯 😱 🫡 😂 🥲), "
+                      "напр. «Ему надо было всего 2 минуты 🫡», «Его друг детства — предатель 🤯», "
+                      "«Он решил отомстить за нее 😱». Без названия фильма и хэштегов. Тип всегда best.")
+    else:
+        title_rule = (f"Для каждого дай заголовок-крючок для плашки в начале ролика ({lang_name} язык,\n"
+                      "до 40 символов, лучше вопрос или интрига, без хэштегов; самое сильное слово выдели "
+                      "звёздочками, напр. «iPhone *худшая* платформа?»)\nи тип: kill, tip, funny или best.")
     prompt = f"""Ты — опытный монтажёр YouTube Shorts. Ниже расшифровка видео с таймкодами в секундах.
 
 {goal}
@@ -287,9 +331,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
 - не обрывать на середине фразы: начало = начало реплики, конец = конец реплики;
 - фрагменты не пересекаются; сортируй от самого сильного к слабому.
 
-Для каждого дай заголовок-крючок для плашки в начале ролика ({LANG_NAMES.get(title_lang, 'русский')} язык,
-до 40 символов, лучше вопрос или интрига, без хэштегов; самое сильное слово выдели звёздочками, напр. «iPhone *худшая* платформа?»)
-и тип: kill, tip, funny или best.
+{title_rule}
 
 Ответь ТОЛЬКО JSON без пояснений:
 {{"clips":[{{"start":12.3,"end":48.0,"title":"...","type":"best","score":9}}]}}
@@ -584,7 +626,36 @@ def publish_text(clip: dict, segments, content: str, lang: str = "ru", must_tags
     return res
 
 
+def _movie_publish(clip: dict, segments, lang: str) -> dict:
+    """Формат топовых кино-каналов: «Интрига 🤯 | Название | Фильм #фильм #кино #эдит»."""
+    hook = (clip.get("title") or "Он не ожидал такого 🤯").replace("*", "").strip()
+    film, kind = "", "Фильм"
+    src = (clip.get("film") or "").strip()
+    if cfg.LLM_ON and (src or segments):
+        said = " ".join(s["t"] for s in segments if s["e"] > clip["start"] and s["s"] < clip["end"])[:1200]
+        prompt = f"""Определи фильм или сериал. Название исходного видео/файла: «{src or 'неизвестно'}».
+Реплики из сцены: {said or '(нет)'}
+Ответь ТОЛЬКО JSON: {{"film":"официальное название в русском прокате (коротко, без года, если не нужен)
+или пусто, если не уверен","kind":"Фильм" или "Сериал","desc":"1 предложение о сцене без спойлера развязки"}}"""
+        try:
+            data = _json(_claude(prompt, 300)) or {}
+            film = str(data.get("film") or "").strip()[:40]
+            kind = "Сериал" if str(data.get("kind", "")).lower().startswith("сериал") else "Фильм"
+            desc = str(data.get("desc") or "").strip()[:300]
+        except Exception as e:
+            log.warning("movie publish text failed: %s", e)
+            desc = ""
+    else:
+        desc = ""
+    tags = "#фильм #кино #эдит"
+    title = " | ".join(x for x in (hook, film, kind) if x) + " " + tags
+    return {"title": title[:100], "desc": (desc + "\n\n" if desc else "") + tags + " #shorts",
+            "tags": tags + " #shorts" + (f" #{re.sub(r'[^\w]', '', film.lower())}" if film else "")}
+
+
 def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
+    if content == "movie":
+        return _movie_publish(clip, segments, lang)
     tags = _BASE_TAGS.get(content, _BASE_TAGS["auto"])
     fallback_title = clip.get("title") or {"mlbb": "Этот момент в MLBB 🔥", "pubg": "Жёсткий момент в PUBG Mobile",
                                            "movie": "Лучший момент фильма"}.get(content, "Смотри до конца 👀")
@@ -596,10 +667,19 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
         return base
     said = " ".join(s["t"] for s in segments
                     if s["e"] > clip["start"] and s["s"] < clip["end"])[:1500]
+    game = {"mlbb": "Mobile Legends: Bang Bang", "pubg": "PUBG Mobile"}.get(content)
+    rule = ""
+    if game:
+        rule = (f"\nЭто клип по игре {game}. Заголовок и описание — ТОЛЬКО про игровой момент (герой, кил, "
+                "тимфайт, камбэк, фейл, реакция на игру). Посторонние разговоры стримера (машины, быт, еда, "
+                "реклама, чат) НЕ упоминай, даже если они звучат в ролике. Не выдумывай героев и счёт, "
+                "которых нет в заголовке или речи. Речь распознана автоматически и с ошибками: странные "
+                "слова вроде «газ», «выхлоп», «коляска», «рулить» — это искажённый игровой сленг, а не машины. "
+                "Если по речи момент непонятен — пиши общо про катку/драку/реакцию стримера.")
     prompt = f"""Ты SMM-специалист. Напиши текст для публикации короткого вертикального видео
-(YouTube Shorts, TikTok, Reels). Тематика: {content}. Тип момента: {clip.get('type', '')}.
+(YouTube Shorts, TikTok, Reels). Тематика: {game or content}. Тип момента: {clip.get('type', '')}.
 Рабочий заголовок: {clip.get('title', '')}. Что звучит в ролике: {said or '(почти без речи)'}
-Язык: {LANG_NAMES.get(lang, 'русский')}.
+Язык: {LANG_NAMES.get(lang, 'русский')}.{rule}
 Ответь ТОЛЬКО JSON: {{"title":"до 70 символов, цепляет, 1 эмодзи","desc":"1–2 предложения + призыв подписаться",
 "tags":"8–12 хэштегов через пробел, популярные и нишевые, обязательно #shorts"}}"""
     try:
@@ -611,6 +691,48 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
         log.warning("publish_text failed: %s", e)
         return base
 
+
+
+GAME_TITLE = {"mlbb": re.compile(r"mlbb|mobile ?legends|млбб|мобайл ?легенд|bang ?bang", re.I),
+              "pubg": re.compile(r"pubg|пубг|пабг|battlegrounds", re.I)}
+
+
+def detect_content(src, dur: float, title: str = "") -> str:
+    """Режим «auto»: понять, не игра ли это (тогда резать как игру, а не как разговор).
+    Сначала название видео, потом ИИ смотрит 6 кадров. Возвращает mlbb / pubg / auto."""
+    import base64
+    import subprocess
+
+    for k, rx in GAME_TITLE.items():
+        if rx.search(title or ""):
+            return k
+    if not cfg.LLM_ON or dur < 20:
+        return "auto"
+    ts = [dur * f for f in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def grab(t):
+        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+                               "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "6", "-"],
+                              capture_output=True).stdout
+    with ThreadPoolExecutor(6) as ex:
+        imgs = [i for i in ex.map(grab, ts) if i]
+    if not imgs:
+        return "auto"
+    blocks = []
+    for i, img in enumerate(imgs):
+        blocks += [{"type": "text", "text": f"Кадр {i}"},
+                   {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                "data": base64.b64encode(img).decode()}}]
+    blocks.append({"type": "text", "text": """Что это за видео? Если на большинстве кадров геймплей
+Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой) — "mlbb"; если PUBG Mobile — "pubg"; иначе — "auto".
+Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
+    try:
+        c = str((_json(llm(blocks, 200)) or {}).get("content", "auto")).lower()
+        return c if c in ("mlbb", "pubg") else "auto"
+    except Exception as e:
+        log.warning("detect_content failed: %s", e)
+        return "auto"
 
 
 def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
@@ -628,11 +750,16 @@ def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
         if len(picks) >= k:
             break
     picks.sort()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def grab(t):
+        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t + 0.5:.2f}", "-i", str(src),
+                               "-frames:v", "1", "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg",
+                               "-q:v", "6", "-"], capture_output=True).stdout
+    with ThreadPoolExecutor(6) as ex:   # кадры достаём параллельно, а не по одному
+        imgs = list(ex.map(grab, picks))
     blocks = []
-    for i, t in enumerate(picks):
-        img = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t + 0.5:.2f}", "-i", str(src),
-                              "-frames:v", "1", "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg",
-                              "-q:v", "6", "-"], capture_output=True).stdout
+    for i, (t, img) in enumerate(zip(picks, imgs)):
         if img:
             blocks += [{"type": "text", "text": f"Кадр {i} (t={t}s)"},
                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",

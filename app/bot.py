@@ -59,7 +59,8 @@ OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
     "clips": [("3", 3), ("5", 5), ("10", 10), ("20", 20), ("Все", 0)],
-    "length": [("Авто", "auto"), ("15–30с", "short"), ("30–45с", "mid"), ("45–60с", "long")],
+    "length": [("Авто", "auto"), ("15–30с", "short"), ("30–45с", "mid"), ("45–60с", "long"),
+               ("🎬 Сцена 1.5–3 мин", "scene")],
     "confirm": [("Сразу монтаж", "off"), ("👀 Сначала выбор", "on")],
     "subs": [("Оригинал", "orig"), ("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Нет", "none")],
     "mode": [("Авто", "auto"), ("Лицо", "crop"), ("Размытый фон", "blur"), ("🎮 Игра", "game"),
@@ -111,9 +112,10 @@ PRESETS = {
     "pubg": ("🔫 PUBG-стрим", {"content": "pubg", "pick": "best", "length": "auto", "mode": "game",
                                "title": "hook", "sub_words": "1", "sub_pos": "bottom", "fx": "auto",
                                "jumpcut": "auto", "teaser": "on", "director": "on"}),
-    "movie": ("🎥 Фильм", {"content": "movie", "pick": "best", "length": "long", "mode": "auto",
-                          "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "off",
-                          "teaser": "off"}),
+    # как у топовых кино-каналов: сцена 1.5–3 мин, кадр 4:5, цветные слова по центру, родной звук
+    "movie": ("🎥 Фильм / сериал", {"content": "movie", "pick": "best", "length": "auto", "mode": "auto",
+                                   "title": "off", "sub_words": "3", "fx": "off", "jumpcut": "off",
+                                   "teaser": "off", "music": "off", "subs": "orig"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -1268,8 +1270,13 @@ def _sec(tc: str) -> float:
 
 def parse_overrides(text: str) -> dict:
     """«mlbb 2 https://…», «1:20-2:05», «топ» → настройки только для этого видео."""
-    t = URL_RE.sub(" ", (text or "").lower())
     over = {}
+    film = re.search(r"[«\"“]([^»\"”]{2,60})[»\"”]", URL_RE.sub(" ", text or ""))
+    if film:   # «фильм "Менталист"» — название для подписи нарезки
+        over["film"] = film.group(1).strip()
+    t = URL_RE.sub(" ", (text or "").lower())
+    if film:
+        t = t.replace(film.group(0).lower(), " ")
     ranges = [(_sec(a), _sec(b)) for a, b in RANGE_RE.findall(t)]
     ranges = [(a, b) for a, b in ranges if b > a]
     if ranges:
@@ -1563,6 +1570,8 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
                                    "/live и эту ссылку (или ник канала) — клипы пойдут по ходу стрима.")
             if progress:
                 progress("⬇️ Скачиваю видео… 0%")
+            if info and info.get("title"):   # по названию ИИ узнаёт фильм для подписи нарезки
+                (outdir / "title.txt").write_text(str(info["title"])[:200], encoding="utf-8")
             y.process_ie_result(info, download=True)
     except pipeline.Cancelled:
         raise
@@ -1653,7 +1662,8 @@ async def worker(bot: Bot):
             kb = None
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
-            await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=1080, height=1920,
+            await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
+                                 height=r.get("h", 1920),
                                  duration=int(r["end"] - r["start"]), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
             adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
