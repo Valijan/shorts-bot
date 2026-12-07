@@ -53,7 +53,8 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
             "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
-                   "digest_chat": 0, "digest_last": ""}
+                   "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
+                   "auto_chat": 0, "platforms": ["yt"], "sched": "now", "yt_channel": ""}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
@@ -100,7 +101,8 @@ MENUS = {
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
-GLOBAL_KEYS = {"autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last"}
+GLOBAL_KEYS = {"autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
+               "auto_list", "auto_chat", "platforms", "sched", "yt_channel"}
 PRESETS = {
     "mlbb": ("⚔️ MLBB-стрим", {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game",
                                "title": "hook", "sub_words": "1", "sub_pos": "bottom", "fx": "auto",
@@ -150,6 +152,7 @@ def menu_kb() -> InlineKeyboardMarkup:
         presets[:2], presets[2:],
         [InlineKeyboardButton(text="💰 Кампании (условия блогеров)", callback_data="camp:list:-")],
         *[[InlineKeyboardButton(text=title, callback_data=f"menu:{k}")] for k, (title, _) in MENUS.items()],
+        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="ui:home")],
     ])
 
 
@@ -318,15 +321,9 @@ HELP = (
 
 
 MENU_COMMANDS = [
-    ("start", "Справка и текущие настройки"), ("live", "Резать эфир Twitch/YouTube: /live канал"),
-    ("night", "Ночью: несколько стримеров по очереди"), ("youtube", "Публикация на YouTube"),
-    ("digest", "Подборка лучших клипов за неделю"),
-    ("settings", "Настройки нарезки"), ("queue", "Очередь задач"), ("cancel", "Отменить текущую задачу"),
-    ("campaigns", "Кампании блогеров"), ("addcampaign", "Добавить кампанию"), ("music", "Фоновая музыка"),
-    ("watermark", "Ник на видео: /watermark @ник"), ("stop", "Остановить всю работу"),
-    ("aikey", "Ключ ИИ (Gemini или Claude): /aikey ключ"),
-    ("update", "Обновить бота и перезапустить"), ("log", "Последние строки лога"),
-    ("id", "Мой Telegram ID"), ("help", "Справка"),
+    ("menu", "Главное меню"), ("live", "Резать эфир сейчас: /live канал"),
+    ("digest", "Подборка за неделю"), ("stop", "Остановить всю работу"),
+    ("update", "Обновить бота"), ("help", "Справка"),
 ]
 
 
@@ -1004,39 +1001,20 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
 
 
 def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
-    t = "📤 На YouTube (18+)" if adult else "📤 На YouTube"
+    t = "📤 Выложить (18+)" if adult else "📤 Выложить"
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
                                                   InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]])
 
 
 async def yt_worker(bot: Bot):
+    """Публикация одобренных клипов по очереди: YouTube, TikTok, Instagram (см. ui.publish)."""
     while True:
         cid, chat = await YTQ.get()
         try:
-            f, mf = OUTBOX / f"{cid}.mp4", OUTBOX / f"{cid}.json"
-            if not f.exists():
-                await bot.send_message(chat, "Клип для YouTube уже удалён (старше 3 дней).")
-                continue
-            meta = json.loads(mf.read_text())
-            msg = await bot.send_message(chat, f"📤 Загружаю на YouTube: {html.escape(meta['title'])}"
-                                               + (" · 🔞 с ограничением 18+" if meta["adult"] else "") + "…")
-            res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
-                                          get_global().get("yt_vis", "PUBLIC"))
-            if res["ok"]:
-                note = (" ⚠️ Настройку 18+ не нашёл — загрузил приватно, проверь в Studio."
-                        if res["private_fallback"] else "")
-                await msg.edit_text(f"✅ На YouTube: {html.escape(meta['title'])}\n{res['url'] or 'ссылка в Studio'}"
-                                    + (f"\n🔞 {', '.join(meta['reasons'])}" if meta["adult"] else "") + note)
-                f.unlink(missing_ok=True)
-                mf.unlink(missing_ok=True)
-            else:
-                await msg.edit_text(f"❌ YouTube: {html.escape(res['error'])}\nКлип сохранён, можно повторить кнопкой.",
-                                    reply_markup=yt_kb(cid, meta["adult"]))
-                if res.get("shot"):
-                    await bot.send_photo(chat, FSInputFile(res["shot"]), caption="Скриншот ошибки — пришли его Claude")
+            await ui.publish(bot, cid, chat)
         except Exception as e:
-            log.exception("yt worker")
-            await bot.send_message(chat, f"❌ YouTube: {html.escape(str(e)[:200])}")
+            log.exception("publish worker")
+            await bot.send_message(chat, f"❌ Публикация: {html.escape(str(e)[:200])}")
         finally:
             YTQ.task_done()
 
@@ -1100,7 +1078,7 @@ async def on_ytcheck(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ytup:"))
 async def on_ytup(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    await YTQ.put((cid, c.message.chat.id))
+    await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
@@ -1201,7 +1179,7 @@ async def _do_digest(bot: Bot, job: dict, progress, set_status):
         await bot.send_message(chat, cap + f"\n\n📁 Файл большой для Telegram, лежит на ПК: {html.escape(str(f))}",
                                reply_markup=kb)
     if ytupload.available() and mode == "auto":
-        await YTQ.put((cid, chat))
+        await ui.pub_enqueue(bot, cid, chat)
     await set_status(f"✅ Подборка готова: {res['count']} клипов, {fmt_hms(res['dur'])}.", force=True)
 
 
@@ -1681,7 +1659,7 @@ async def worker(bot: Bot):
                 await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")
             elif yt and yt["mode"] == "auto":
-                await YTQ.put((yt["id"], chat))
+                await ui.pub_enqueue(bot, yt["id"], chat)
 
         def on_clip_factory(st, A):
             def on_clip(r):
@@ -1889,6 +1867,10 @@ def clean_leftovers():
                 shutil.rmtree(x, ignore_errors=True) if x.is_dir() else x.unlink(missing_ok=True)
 
 
+from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
+ui.B = sys.modules[__name__]
+
+
 async def main():
     global _LOCK
     if not cfg.BOT_TOKEN:
@@ -1919,12 +1901,15 @@ async def main():
     dp = Dispatcher()
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
+    dp.include_router(ui.router)   # новое меню — первым, чтобы /start и ввод текста попадали к нему
     dp.include_router(router)
     asyncio.create_task(worker(bot))
     asyncio.create_task(janitor())
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))
     asyncio.create_task(digest_scheduler(bot))
+    asyncio.create_task(ui.scheduler(bot))
+    asyncio.create_task(ui.autopilot(bot))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
         cmds = [BotCommand(command=c, description=d) for c, d in MENU_COMMANDS]

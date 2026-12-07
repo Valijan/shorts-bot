@@ -1,0 +1,507 @@
+"""Новый интерфейс бота: одно главное меню на кнопках (сообщение меняется на месте, чат не засоряется).
+
+🤖 Автопилот — бот сам проверяет список стримеров и режет того, кто в эфире; клипы приходят на проверку.
+✂️ Нарезать — подсказка, как прислать видео, и выбор «сразу монтаж / сначала выбираю моменты».
+🎞 Подборки — длинное видео 16:9 из клипов за неделю.
+📤 Публикация — куда выкладывать (YouTube, TikTok, Instagram), проверка перед выкладкой, расписание.
+📊 Статистика — сколько нарезано и выложено, подписчики и просмотры канала.
+⚙️ Настройки — только понятные главные пункты, остальное спрятано в «Все настройки».
+"""
+import asyncio
+import html
+import json
+import logging
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, Message
+
+from . import config as cfg
+from . import digest, live, social, ytupload
+
+log = logging.getLogger(__name__)
+router = Router()
+B = None   # модуль бота (app.bot запускается как __main__) — подставляет сам bot.py при старте
+
+PLAT_NAMES = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram"}
+SLOTS = {"now": [], "3": [12, 16, 20], "5": [10, 13, 16, 19, 22]}
+SCHED_LABELS = {"now": "сразу", "3": "3 раза в день", "5": "5 раз в день"}
+PUBQ = cfg.DATA_DIR / "pubqueue.json"
+PUBLOG = cfg.DATA_DIR / "publog.jsonl"
+SCHED_STATE = cfg.DATA_DIR / "sched_state.txt"
+AWAIT: dict[int, str] = {}          # ждём от пользователя текст: ник стримера, ссылку на канал, ник на видео
+AUTO = {"key": None}                 # какой эфир запустил автопилот
+CHAN_CACHE = {"t": 0.0, "text": ""}
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
+
+
+def back(to="home") -> Btn:
+    return Btn(text="⬅️ Назад", callback_data=f"ui:{to}")
+
+
+def now_local() -> datetime:
+    return datetime.now(timezone(timedelta(hours=cfg.TZ_OFFSET)))
+
+
+# ---------- очередь публикаций и расписание ----------
+
+def _q() -> list:
+    try:
+        return json.loads(PUBQ.read_text())
+    except Exception:
+        return []
+
+
+def _q_save(q: list):
+    PUBQ.write_text(json.dumps(q))
+
+
+def next_slot() -> str:
+    slots = SLOTS.get(B.get_global().get("sched", "now")) or []
+    n = now_local()
+    for d in range(2):
+        for h in slots:
+            t = (n + timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0)
+            if t > n:
+                return t.strftime("%H:%M") + ("" if d == 0 else " завтра")
+    return "—"
+
+
+async def pub_enqueue(bot: Bot, cid: str, chat: int):
+    """Одобренный клип: сразу в публикацию или в очередь по расписанию."""
+    if B.get_global().get("sched", "now") == "now":
+        await B.YTQ.put((cid, chat))
+        return
+    q = _q()
+    q.append([cid, chat])
+    _q_save(q)
+    await bot.send_message(chat, f"🗓 В очереди на публикацию: {len(q)}-й. Ближайший слот — {next_slot()}.")
+
+
+async def scheduler(bot: Bot):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            slots = SLOTS.get(B.get_global().get("sched", "now")) or []
+            q = _q()
+            if not q:
+                continue
+            if not slots:   # расписание выключили — выкладываем всё, что ждало
+                for cid, chat in q:
+                    await B.YTQ.put((cid, chat))
+                _q_save([])
+                continue
+            n = now_local()
+            key = n.strftime("%Y-%m-%d ") + str(n.hour)
+            last = SCHED_STATE.read_text() if SCHED_STATE.exists() else ""
+            if n.hour in slots and last != key:
+                SCHED_STATE.write_text(key)
+                cid, chat = q.pop(0)
+                _q_save(q)
+                await B.YTQ.put((cid, chat))
+        except Exception:
+            log.exception("scheduler")
+
+
+def _log_pub(plat: str, title: str, res: dict):
+    with PUBLOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
+                            "url": res.get("url", "")}, ensure_ascii=False) + "\n")
+
+
+async def publish(bot: Bot, cid: str, chat: int):
+    f, mf = B.OUTBOX / f"{cid}.mp4", B.OUTBOX / f"{cid}.json"
+    if not f.exists():
+        await bot.send_message(chat, "Клип уже удалён (старше 3 дней).")
+        return
+    meta = json.loads(mf.read_text())
+    g = B.get_global()
+    plats = meta.get("only") or g.get("platforms") or ["yt"]
+    names = ", ".join(PLAT_NAMES[p] for p in plats)
+    msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names}…")
+    lines, failed = [], []
+    for p in plats:
+        if p != "yt" and meta.get("adult"):
+            lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
+            continue
+        if p == "yt":
+            res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
+                                          g.get("yt_vis", "PUBLIC"))
+        else:
+            res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
+        _log_pub(p, meta["title"], res)
+        if res["ok"]:
+            note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
+            lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
+        else:
+            failed.append(p)
+            lines.append(f"❌ {PLAT_NAMES[p]}: {html.escape(res['error'])}")
+            if res.get("shot"):
+                await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
+    if failed:
+        meta["only"] = failed
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — можно повторить кнопкой.",
+                            reply_markup=B.yt_kb(cid, meta["adult"]))
+    else:
+        f.unlink(missing_ok=True)
+        mf.unlink(missing_ok=True)
+        await msg.edit_text("\n".join(lines))
+
+
+# ---------- автопилот ----------
+
+def is_live(login: str) -> bool:
+    try:
+        r = subprocess.run(["streamlink", "--json", f"https://www.twitch.tv/{login}"],
+                           capture_output=True, text=True, timeout=60)
+        return bool(json.loads(r.stdout or "{}").get("streams"))
+    except Exception:
+        return False
+
+
+class _Ctx:
+    """Подделка под сообщение, чтобы запустить живой режим без команды /live."""
+    def __init__(self, bot: Bot, chat: int):
+        self.bot, self.chat, self.from_user = bot, SimpleNamespace(id=chat), SimpleNamespace(id=chat)
+
+    async def answer(self, text, **kw):
+        return await self.bot.send_message(self.chat.id, text, **kw)
+
+
+async def autopilot(bot: Bot):
+    while True:
+        await asyncio.sleep(180)
+        try:
+            g = B.get_global()
+            names = g.get("auto_list") or []
+            chat = g.get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+            if g.get("auto_on") != "on" or not names or not chat:
+                continue
+            cur = AUTO["key"]
+            if any(k != cur for k in B.LIVE):      # идёт эфир, запущенный вручную — не мешаем
+                continue
+            if cur in B.LIVE and B.LIVE[cur].live_since:   # текущий стример ещё в эфире
+                continue
+            found = None
+            for n in names:
+                if await asyncio.to_thread(is_live, n):
+                    found = n
+                    break
+            if not found:
+                continue
+            src = live.parse_source(found)
+            if not src or (cur == src["key"] and cur in B.LIVE):
+                continue
+            if cur in B.LIVE:
+                B.stop_live(cur)
+            await bot.send_message(chat, f"🤖 Автопилот: <b>{html.escape(found)}</b> в эфире — начинаю резать.")
+            await B.start_live(_Ctx(bot, chat), bot, src)
+            AUTO["key"] = src["key"]
+        except Exception:
+            log.exception("autopilot")
+
+
+# ---------- экраны ----------
+
+def home_view():
+    g = B.get_global()
+    auto = "вкл" if g.get("auto_on") == "on" else "выкл"
+    watching = ", ".join(s.label for s in B.LIVE.values()) or "никого"
+    plats = ", ".join(PLAT_NAMES[p] for p in g.get("platforms") or ["yt"])
+    text = ("🎬 <b>Главное меню</b>\n\n"
+            f"🤖 Автопилот: <b>{auto}</b> · сейчас режу: {html.escape(watching)}\n"
+            f"📤 Публикация: {B.YT_LABELS[g['yt_mode']]} → {plats} · {SCHED_LABELS[g.get('sched', 'now')]}"
+            f" · в очереди {len(_q())}\n"
+            f"🎞 Для подборки: {digest.stats(7)}\n\n"
+            "Чтобы нарезать видео — просто пришли файл или ссылку.")
+    return text, kb(
+        [Btn(text="🤖 Автопилот", callback_data="ui:auto"), Btn(text="✂️ Нарезать", callback_data="ui:cut")],
+        [Btn(text="🎞 Подборки", callback_data="ui:digest"), Btn(text="📤 Публикация", callback_data="ui:pub")],
+        [Btn(text="📊 Статистика", callback_data="ui:stats"), Btn(text="⚙️ Настройки", callback_data="ui:set")],
+        [Btn(text="❓ Помощь", callback_data="ui:help")])
+
+
+def auto_view():
+    g = B.get_global()
+    on = g.get("auto_on") == "on"
+    names = g.get("auto_list") or []
+    text = ("🤖 <b>Автопилот</b>\n\n"
+            "Каждые 3 минуты бот проверяет, кто из списка в эфире на Twitch, и режет его стрим по всплескам "
+            "чата. Если в эфире несколько — берёт того, кто выше в списке. Каждый клип приходит тебе "
+            "<b>на проверку</b>: под ним кнопки «выложить» и «✖️».\n\n"
+            f"Статус: <b>{'включён' if on else 'выключен'}</b>\n"
+            "Стримеры: " + (", ".join(html.escape(n) for n in names) or "список пуст"))
+    rows = [[Btn(text=("⏸ Выключить" if on else "▶️ Включить"), callback_data="ui:auto_toggle")]]
+    rows += [[Btn(text=f"❌ {n}", callback_data=f"ui:auto_del:{n}")] for n in names]
+    rows += [[Btn(text="➕ Добавить стримера", callback_data="ui:auto_add")], [back()]]
+    return text, kb(*rows)
+
+
+def cut_view(uid: int):
+    st = B.get_settings(uid)
+    pick = st.get("confirm") == "on"
+    text = ("✂️ <b>Нарезать видео</b>\n\n"
+            "Пришли видеофайл (до 2 ГБ) или ссылку (YouTube, Twitch-запись и т.д.).\n"
+            "В подписи можно уточнить: <code>mlbb 5</code> — игра и сколько клипов, "
+            "<code>1:20-2:05</code> — вырезать этот кусок, <code>топ</code> — один шортс «Топ-5».\n\n"
+            "<b>Как монтировать:</b>\n"
+            "• <b>Сразу</b> — бот сам выбирает лучшие моменты и присылает готовые клипы.\n"
+            "• <b>Сначала выбираю я</b> — бот присылает кадры найденных моментов, ты отмечаешь нужные.")
+    return text, kb([Btn(text=("✅ " if not pick else "") + "Сразу", callback_data="ui:s:confirm:off"),
+                     Btn(text=("✅ " if pick else "") + "Сначала выбираю я", callback_data="ui:s:confirm:on")],
+                    [back()])
+
+
+def digest_view():
+    t, k = B.digest_text(), B.digest_kb()
+    return t, InlineKeyboardMarkup(inline_keyboard=k.inline_keyboard + [[back()]])
+
+
+def pub_view():
+    g = B.get_global()
+    plats = g.get("platforms") or ["yt"]
+    mode = g["yt_mode"]
+    sched = g.get("sched", "now")
+    text = ("📤 <b>Публикация</b>\n\n"
+            "<b>Когда выкладывать клип:</b> «на проверку» — под каждым клипом кнопка, выкладываешь сам; "
+            "«сразу» — без проверки.\n"
+            "<b>Куда:</b> отметь соцсети. Вход в каждую — один раз, на ПК откроется окно.\n"
+            "<b>Расписание:</b> одобренные клипы встают в очередь и выходят в лучшее время, "
+            "а не все разом.\n"
+            "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n\n"
+            f"Сейчас: {B.YT_LABELS[mode]} → {', '.join(PLAT_NAMES[p] for p in plats)} · "
+            f"{SCHED_LABELS[sched]}" + (f" (ближайший слот {next_slot()})" if sched != "now" else ""))
+    modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
+             for k, v in (("off", "выкл"), ("button", "на проверку"), ("auto", "сразу"))]
+    pl = [Btn(text=("✅ " if p in plats else "◻️ ") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
+    sc = [Btn(text=("✅ " if sched == k else "") + v, callback_data=f"ui:g:sched:{k}") for k, v in SCHED_LABELS.items()]
+    vis = [Btn(text=("✅ " if g["yt_vis"] == k else "") + v, callback_data=f"ui:g:yt_vis:{k}")
+           for k, v in B.VIS_LABELS.items()]
+    return text, kb(modes, pl, sc, vis,
+                    [Btn(text="🔑 Войти: YouTube", callback_data="ytlogin")],
+                    [Btn(text="🔑 TikTok", callback_data="ui:login:tt"),
+                     Btn(text="🔑 Instagram", callback_data="ui:login:ig")],
+                    [Btn(text="🔎 Проверить входы", callback_data="ui:logins")], [back()])
+
+
+def _channel_stats() -> str:
+    url = B.get_global().get("yt_channel")
+    if not url:
+        return "канал не указан"
+    if time.time() - CHAN_CACHE["t"] < 1800 and CHAN_CACHE["text"]:
+        return CHAN_CACHE["text"]
+    try:
+        from yt_dlp import YoutubeDL
+        with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 10, "skip_download": True}) as y:
+            info = y.extract_info(url.rstrip("/") + "/shorts", download=False)
+        subs = info.get("channel_follower_count")
+        ents = info.get("entries") or []
+        views = sum(e.get("view_count") or 0 for e in ents)
+        text = (f"подписчиков: <b>{subs if subs is not None else '?'}</b> · "
+                f"просмотры последних {len(ents)} Shorts: <b>{views:,}</b>".replace(",", " "))
+    except Exception as e:
+        text = f"не получилось прочитать канал ({html.escape(str(e)[:80])})"
+    CHAN_CACHE.update(t=time.time(), text=text)
+    return text
+
+
+def stats_view_sync():
+    now = time.time()
+    arch = digest._load()
+    made_d = sum(1 for i in arch if now - i["ts"] < 86400)
+    made_w = sum(1 for i in arch if now - i["ts"] < 7 * 86400)
+    pubs = []
+    if PUBLOG.exists():
+        for ln in PUBLOG.read_text(encoding="utf-8").splitlines():
+            try:
+                pubs.append(json.loads(ln))
+            except Exception:
+                pass
+    lines = []
+    for p, n in PLAT_NAMES.items():
+        d = sum(1 for x in pubs if x["plat"] == p and x["ok"] and now - x["ts"] < 86400)
+        w = sum(1 for x in pubs if x["plat"] == p and x["ok"] and now - x["ts"] < 7 * 86400)
+        if w:
+            lines.append(f"• {n}: {d} за сутки · {w} за неделю")
+    text = ("📊 <b>Статистика</b>\n\n"
+            f"✂️ Нарезано: <b>{made_d}</b> за сутки · <b>{made_w}</b> за неделю\n"
+            f"🗓 Ждут публикации по расписанию: {len(_q())}\n\n"
+            "📤 Выложено:\n" + ("\n".join(lines) or "• пока ничего") + "\n\n"
+            f"📺 Канал YouTube: {_channel_stats()}")
+    return text, kb([Btn(text="🔄 Обновить", callback_data="ui:stats_r"),
+                     Btn(text="🔗 Указать канал", callback_data="ui:chan")], [back()])
+
+
+GAME_PRESETS = (("mlbb", "⚔️ MLBB"), ("pubg", "🔫 PUBG"), ("movie", "🎥 Фильм"), ("talk", "🎙 Разговор"))
+
+
+def set_view(uid: int):
+    st = B.get_settings(uid)
+    cur = st.get("_preset_ui") or ("talk" if st["content"] == "auto" else st["content"])
+    text = ("⚙️ <b>Настройки</b>\n\n"
+            "<b>Что режешь</b> — бот сам подберёт кадр, длину клипа и эффекты под это видео.\n"
+            "<b>Шт.</b> — сколько шортсов делать из одного видео.\n"
+            "<b>Субтитры</b> — на каком языке подписывать речь в клипе.\n"
+            "<b>Ник на видео</b> — твой @ник поверх клипа (защита от перезаливов).\n\n"
+            f"Ник сейчас: {html.escape(st['mark']) or 'нет'}")
+    games = [Btn(text=("✅ " if cur == k else "") + t, callback_data=f"ui:preset:{k}") for k, t in GAME_PRESETS]
+    clips = [Btn(text=("✅ " if st["clips"] == n else "") + f"{n} шт.", callback_data=f"ui:s:clips:{n}")
+             for n in (3, 5, 10)]
+    subs = [Btn(text=("✅ " if st["subs"] == v else "") + t, callback_data=f"ui:s:subs:{v}")
+            for t, v in (("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Как в видео", "orig"), ("Нет", "none"))]
+    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:],
+                    [Btn(text="✏️ Изменить ник на видео", callback_data="ui:mark")],
+                    [Btn(text="🔧 Все настройки (для опытных)", callback_data="menu:root")], [back()])
+
+
+HELP = ("❓ <b>Как пользоваться</b>\n\n"
+        "1. <b>Нарезать одно видео</b> — пришли файл или ссылку.\n"
+        "2. <b>Резать стримы без тебя</b> — 🤖 Автопилот: добавь стримеров и включи.\n"
+        "3. <b>Выкладывать</b> — 📤 Публикация: войди в соцсети, выбери «на проверку» и расписание.\n"
+        "4. <b>Длинные видео для монетизации</b> — 🎞 Подборки.\n\n"
+        "Если что-то зависло: /stop. Обновить бота: /update. "
+        "Старые команды (/live, /night, /campaigns, /music, /log) по-прежнему работают.")
+
+
+async def show(target, view, edit=True):
+    text, markup = view
+    if edit and isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+        except TelegramBadRequest:
+            pass
+    else:
+        msg = target.message if isinstance(target, CallbackQuery) else target
+        await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@router.message(CommandStart())
+@router.message(Command("menu"))
+async def menu_cmd(m: Message):
+    AWAIT.pop(m.from_user.id, None)
+    await show(m, home_view(), edit=False)
+
+
+@router.message(F.text & ~F.text.startswith("/"), lambda m: m.from_user and m.from_user.id in AWAIT)
+async def awaited_text(m: Message):
+    kind, t = AWAIT.pop(m.from_user.id), m.text.strip()
+    uid = m.from_user.id
+    if kind == "auto_add":
+        login = live.parse_channel(t) if hasattr(live, "parse_channel") else t
+        login = (login or t).lstrip("@").split("/")[-1].lower()
+        names = B.get_global().get("auto_list") or []
+        if login and login not in names:
+            names.append(login)
+            B.set_setting(uid, "auto_list", names)
+        await show(m, auto_view(), edit=False)
+    elif kind == "chan":
+        url = t if t.startswith("http") else f"https://www.youtube.com/{t if t.startswith('@') else '@' + t}"
+        B.set_setting(uid, "yt_channel", url)
+        CHAN_CACHE.update(t=0.0, text="")
+        await m.answer("Канал сохранён, считаю статистику…")
+        await show(m, await asyncio.to_thread(stats_view_sync), edit=False)
+    elif kind == "mark":
+        B.set_setting(uid, "mark", "" if t in ("-", "нет") else t[:30])
+        await show(m, set_view(uid), edit=False)
+
+
+@router.callback_query(F.data.startswith("ui:"))
+async def on_ui(c: CallbackQuery, bot: Bot):
+    parts = c.data.split(":")
+    act, uid = parts[1], c.from_user.id
+    AWAIT.pop(uid, None)
+    if act == "home":
+        await show(c, home_view())
+    elif act == "auto":
+        await show(c, auto_view())
+    elif act == "auto_toggle":
+        on = B.get_global().get("auto_on") != "on"
+        B.set_setting(uid, "auto_on", "on" if on else "off")
+        B.set_setting(uid, "auto_chat", c.message.chat.id)
+        if on and B.get_global()["yt_mode"] != "button":
+            B.set_setting(uid, "yt_mode", "button")   # автопилот = каждый клип сначала тебе на проверку
+        if not on and AUTO["key"] in B.LIVE:
+            B.stop_live(AUTO["key"])
+            AUTO["key"] = None
+        await c.answer("Автопилот включён — проверю эфиры в ближайшие 3 минуты" if on else "Автопилот выключен")
+        await show(c, auto_view())
+        return
+    elif act == "auto_add":
+        AWAIT[uid] = "auto_add"
+        await c.message.answer("Пришли ник стримера на Twitch или ссылку twitch.tv/…")
+    elif act == "auto_del":
+        names = [n for n in (B.get_global().get("auto_list") or []) if n != parts[2]]
+        B.set_setting(uid, "auto_list", names)
+        await show(c, auto_view())
+    elif act == "cut":
+        await show(c, cut_view(uid))
+    elif act == "digest":
+        await show(c, digest_view())
+    elif act == "pub":
+        await show(c, pub_view())
+    elif act == "plat":
+        plats = list(B.get_global().get("platforms") or ["yt"])
+        plats.remove(parts[2]) if parts[2] in plats else plats.append(parts[2])
+        B.set_setting(uid, "platforms", [p for p in PLAT_NAMES if p in plats] or ["yt"])
+        await show(c, pub_view())
+    elif act == "g":
+        B.set_setting(uid, parts[2], parts[3])
+        await show(c, pub_view())
+    elif act == "login":
+        await c.answer()
+        name = social.SITES[parts[2]]["name"]
+        await c.message.answer(f"🔑 На ПК открывается окно {name}. Войди в аккаунт (через AnyDesk) — жду до 15 минут.")
+        ok, info = await asyncio.to_thread(social.login_window, parts[2])
+        await c.message.answer(f"✅ {name}: вход выполнен" if ok else f"❌ {name}: {html.escape(info)}")
+        return
+    elif act == "logins":
+        await c.answer("Проверяю…")
+        out = []
+        try:
+            ok, info = await asyncio.to_thread(ytupload.status)
+            out.append(f"{'✅' if ok else '❌'} YouTube: {html.escape(info)}")
+            for k in ("tt", "ig"):
+                out.append(f"{'✅' if await asyncio.to_thread(social.status, k) else '❌'} "
+                           f"{social.SITES[k]['name']}")
+        except Exception as e:
+            out.append(f"Ошибка проверки: {html.escape(str(e)[:150])}")
+        await c.message.answer("\n".join(out))
+        return
+    elif act in ("stats", "stats_r"):
+        if act == "stats_r":
+            CHAN_CACHE.update(t=0.0, text="")
+        await c.answer("Считаю…")
+        await show(c, await asyncio.to_thread(stats_view_sync))
+        return
+    elif act == "chan":
+        AWAIT[uid] = "chan"
+        await c.message.answer("Пришли ссылку на свой YouTube-канал или @ник канала.")
+    elif act == "set":
+        await show(c, set_view(uid))
+    elif act == "preset":
+        key = parts[2]
+        _, vals = B.PRESETS[key]
+        for k, v in vals.items():
+            B.set_setting(uid, k, v)
+        B.set_setting(uid, "_preset_ui", key)
+        await show(c, set_view(uid))
+    elif act == "s":
+        key, val = parts[2], parts[3]
+        B.set_setting(uid, key, int(val) if key == "clips" else val)
+        await show(c, cut_view(uid) if key == "confirm" else set_view(uid))
+    elif act == "mark":
+        AWAIT[uid] = "mark"
+        await c.message.answer("Пришли ник, который ставить на видео (например @fragment_clips), "
+                               "или «нет», чтобы убрать.")
+    elif act == "help":
+        await show(c, (HELP, kb([back()])))
+    await c.answer()

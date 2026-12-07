@@ -1,0 +1,157 @@
+"""Публикация в TikTok и Instagram Reels через браузер на ПК — тот же профиль Chrome, что и для YouTube.
+
+Вход в каждую соцсеть делается один раз руками (login_window), дальше бот загружает сам и без окон.
+Сайты часто меняют вёрстку: при ошибке сохраняем скриншот, чтобы быстро поправить селекторы.
+Клипы 18+ сюда не грузим — у TikTok и Instagram нет возрастной отметки, за такое легко получить бан.
+"""
+import logging
+import time
+from pathlib import Path
+
+from . import config as cfg
+from .ytupload import _click_first, _context
+
+log = logging.getLogger(__name__)
+
+SITES = {
+    "tt": {"name": "TikTok", "login": "https://www.tiktok.com/login", "home": "https://www.tiktok.com/",
+           "upload": "https://www.tiktok.com/tiktokstudio/upload", "cookie": "sessionid", "domain": "tiktok.com"},
+    "ig": {"name": "Instagram", "login": "https://www.instagram.com/accounts/login/",
+           "home": "https://www.instagram.com/", "cookie": "sessionid", "domain": "instagram.com"},
+}
+
+
+def _has_session(ctx, key: str) -> bool:
+    s = SITES[key]
+    return any(c["name"] == s["cookie"] and s["domain"] in c["domain"] and c.get("value")
+               for c in ctx.cookies())
+
+
+def login_window(key: str, timeout: int = 900) -> tuple[bool, str]:
+    """Открывает окно на ПК со страницей входа; ждём, пока появится сессия (до 15 минут)."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        ctx = _context(p, headless=False)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(SITES[key]["login"], wait_until="domcontentloaded")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if _has_session(ctx, key):
+                time.sleep(4)
+                ctx.close()
+                return True, SITES[key]["name"]
+            time.sleep(2)
+        ctx.close()
+        return False, "не дождался входа (15 минут)"
+
+
+def status(key: str) -> bool:
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True)
+        try:
+            return _has_session(ctx, key)
+        finally:
+            ctx.close()
+
+
+def _fail(page, res: dict, e: Exception, key: str):
+    res["error"] = str(e)[:300]
+    d = cfg.DATA_DIR / "yt-shots"
+    d.mkdir(parents=True, exist_ok=True)
+    shot = d / f"{key}_fail_{int(time.time())}.png"
+    try:
+        page.screenshot(path=str(shot))
+        res["shot"] = shot
+    except Exception:
+        pass
+    log.warning("%s upload failed: %s", key, e)
+
+
+def _tiktok(page, path: Path, caption: str):
+    page.goto(SITES["tt"]["upload"], wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(4000)
+    if "login" in page.url:
+        raise RuntimeError("не выполнен вход в TikTok — нажми «Войти» в меню публикации")
+    page.locator("input[type=file]").first.set_input_files(str(path))
+    box = page.locator("div[contenteditable='true']").first
+    box.wait_for(state="visible", timeout=180000)
+    box.click()
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Delete")
+    page.keyboard.insert_text(caption[:2000])
+    page.keyboard.press("Escape")   # закрыть подсказки хэштегов
+    # ждём, пока видео догрузится и кнопка публикации станет активной
+    btn = page.locator("button[data-e2e='post_video_button'], button:has-text('Опубликовать'), "
+                       "button:has-text('Post')").first
+    t0 = time.time()
+    while time.time() - t0 < 900:
+        try:
+            if btn.is_enabled(timeout=3000) and btn.get_attribute("aria-disabled") != "true":
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+    btn.click()
+    page.wait_for_timeout(3000)
+    _click_first(page, ["button:has-text('Опубликовать сейчас')", "button:has-text('Post now')"], 3000)
+    page.wait_for_timeout(8000)
+
+
+def _instagram(page, path: Path, caption: str):
+    page.goto(SITES["ig"]["home"], wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(5000)
+    if "login" in page.url:
+        raise RuntimeError("не выполнен вход в Instagram — нажми «Войти» в меню публикации")
+    if not _click_first(page, ["svg[aria-label='Новая публикация']", "svg[aria-label='New post']",
+                               "svg[aria-label='Создать']", "svg[aria-label='Create']"], 8000):
+        raise RuntimeError("не нашёл кнопку «Создать»")
+    page.wait_for_timeout(1500)
+    _click_first(page, ["text=/^Публикация$/", "text=/^Post$/"], 2500)   # подменю «Публикация / Прямой эфир»
+    page.locator("input[type=file]").first.set_input_files(str(path))
+    page.wait_for_timeout(3000)
+    _click_first(page, ["button:has-text('OK')", "button:has-text('ОК')"], 4000)   # «видео теперь Reels»
+    # кадрирование: оригинальный формат, чтобы не обрезало 9:16
+    if _click_first(page, ["svg[aria-label='Выбрать размер и обрезать']", "svg[aria-label='Select crop']"], 4000):
+        _click_first(page, ["text=/^Оригинал$/", "text=/^Original$/"], 3000)
+    for _ in range(2):
+        if not _click_first(page, ["div[role='button']:has-text('Далее')", "div[role='button']:has-text('Next')"],
+                            20000):
+            raise RuntimeError("не нажимается «Далее»")
+        page.wait_for_timeout(2500)
+    box = page.locator("div[aria-label*='подпись'], div[aria-label*='caption'], "
+                       "div[contenteditable='true'][role='textbox']").first
+    box.wait_for(state="visible", timeout=20000)
+    box.click()
+    page.keyboard.insert_text(caption[:2100])
+    if not _click_first(page, ["div[role='button']:has-text('Поделиться')", "div[role='button']:has-text('Share')"],
+                        10000):
+        raise RuntimeError("не нажимается «Поделиться»")
+    t0 = time.time()   # загрузка Reels идёт прямо в окне — ждём подтверждения
+    while time.time() - t0 < 900:
+        try:
+            if page.locator("text=/опубликован|has been shared|Your reel has been shared/i").first.is_visible(
+                    timeout=3000):
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(4000)
+    else:
+        raise RuntimeError("Instagram не подтвердил публикацию за 15 минут")
+
+
+def upload(key: str, path: Path, caption: str) -> dict:
+    """{'ok', 'url', 'error', 'shot'}"""
+    from playwright.sync_api import sync_playwright
+    res = {"ok": False, "url": "", "error": "", "shot": None}
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True)
+        page = ctx.new_page()
+        try:
+            (_tiktok if key == "tt" else _instagram)(page, path, caption)
+            res["ok"] = True
+        except Exception as e:
+            _fail(page, res, e, key)
+        finally:
+            ctx.close()
+    return res
