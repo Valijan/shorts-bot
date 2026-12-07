@@ -351,14 +351,18 @@ def set_view(uid: int):
             "<b>Что режешь</b> — бот сам подберёт кадр, длину клипа и эффекты под это видео.\n"
             "<b>Шт.</b> — сколько шортсов делать из одного видео.\n"
             "<b>Субтитры</b> — на каком языке подписывать речь в клипе.\n"
-            "<b>Ник на видео</b> — твой @ник поверх клипа (защита от перезаливов).\n\n"
+            "<b>Ник на видео</b> — твой @ник поверх клипа (защита от перезаливов).\n"
+            "<b>Речь</b> — «быстро»: бот сначала находит яркие места по звуку и движению и распознаёт "
+            "речь только в них (в разы быстрее); «всё видео» — дольше, но ничего не пропустит.\n\n"
             f"Ник сейчас: {html.escape(st['mark']) or 'нет'}")
     games = [Btn(text=("✅ " if cur == k else "") + t, callback_data=f"ui:preset:{k}") for k, t in GAME_PRESETS]
     clips = [Btn(text=("✅ " if st["clips"] == n else "") + f"{n} шт.", callback_data=f"ui:s:clips:{n}")
              for n in (3, 5, 10)]
     subs = [Btn(text=("✅ " if st["subs"] == v else "") + t, callback_data=f"ui:s:subs:{v}")
             for t, v in (("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Как в видео", "orig"), ("Нет", "none"))]
-    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:],
+    asr = [Btn(text=("✅ " if st.get("asr", "fast") == k else "") + t, callback_data=f"ui:s:asr:{k}")
+           for k, t in (("fast", "⚡ Речь: быстро"), ("full", "Речь: всё видео"))]
+    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:], asr,
                     [Btn(text="✏️ Изменить ник на видео", callback_data="ui:mark")],
                     [Btn(text="🔧 Все настройки (для опытных)", callback_data="menu:root")], [back()])
 

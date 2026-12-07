@@ -58,6 +58,85 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
 
 # ---------- 1. Анализ ----------
 
+FAST_MIN_DUR = 12 * 60     # короче 12 минут распознаём целиком — это и так быстро
+WIN_PRE, WIN_POST = 50, 35  # окно вокруг яркого места, с (клип до минуты + запас на начало фразы)
+WIN_MAX_TOTAL = 15 * 60     # больше 15 минут речи не распознаём
+
+
+def speech_windows(st: dict, dur: float, loud, motion) -> list[tuple[float, float]]:
+    """Где распознавать речь в режиме «быстро». Пустой список = распознать всё видео."""
+    if st.get("asr", "fast") != "fast" or st.get("pick") == "seq":
+        return []
+    if st.get("ranges"):   # ручные таймкоды — только они (с запасом)
+        return _merge([(max(0.0, a - 5), min(dur, b + 5)) for a, b in st["ranges"]])
+    want = int(st.get("clips", 5) or 0)
+    if dur < FAST_MIN_DUR or want == 0:
+        return []
+    sc = ai.activity(dur, loud, motion, [])
+    sm = np.convolve(sc, np.ones(20) / 20, mode="same")   # яркость за ~20 секунд, а не за одну
+    k = max(6, want * 2 + 2)
+    wins, total = [], 0.0
+    sm = sm.copy()
+    while len(wins) < k and total < WIN_MAX_TOTAL:
+        t = int(np.argmax(sm))
+        if sm[t] == -np.inf:
+            break
+        a, b = max(0.0, t - WIN_PRE), min(dur, t + WIN_POST)
+        wins.append((a, b))
+        total += b - a
+        sm[max(0, int(a) - 30):int(b) + 30] = -np.inf   # соседние окна не берём
+    return _merge(wins)
+
+
+def _merge(wins):
+    out = []
+    for a, b in sorted(wins):
+        if out and a <= out[-1][1] + 2:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+GAP = 1.5   # тишина между кусками, чтобы фразы из разных мест не слиплись
+
+
+def transcribe_windows(src: Path, wins, progress, content) -> dict:
+    """Склеиваем звук из окон в один файл (с паузами), распознаём одним проходом
+    и возвращаем время каждого слова на шкалу исходного видео."""
+    work = Path(str(src) + ".win")
+    work.mkdir(exist_ok=True)
+    try:
+        parts, offs, t = [], [], 0.0
+        for i, (a, b) in enumerate(wins):
+            f = work / f"w{i:03d}.wav"
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src),
+                       "-vn", "-ac", "1", "-ar", "16000", "-af", f"apad=pad_dur={GAP}", str(f)])
+            parts.append(f)
+            offs.append((t, a, b - a))
+            t += (b - a) + GAP
+        lst = work / "list.txt"
+        lst.write_text("".join(f"file '{f.name}'\n" for f in parts))
+        joined = work / "speech.wav"
+        media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst.name,
+                   "-c", "copy", joined.name], cwd=work)
+        tr = ai.transcribe(joined, progress, content)
+
+        def real(x):
+            for c0, a, ln in reversed(offs):
+                if x >= c0:
+                    return a + min(x - c0, ln)
+            return x
+        segs = []
+        for sg in tr["segments"]:
+            words = [{**w, "s": real(w["s"]), "e": real(w["e"])} for w in sg.get("words", [])]
+            segs.append({**sg, "s": real(sg["s"]), "e": real(sg["e"]), "words": words})
+        return {"lang": tr["lang"], "segments": segs}
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def analyze(src: Path, st: dict, progress) -> dict:
     content = st.get("content", "auto")
     sub_lang = st.get("subs", "orig")
@@ -66,10 +145,6 @@ def analyze(src: Path, st: dict, progress) -> dict:
     info = media.probe(src)
     dur = info["duration"]
     segments, lang = [], None
-    if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):
-        progress("📝 Распознаю речь… 0%")
-        tr = ai.transcribe(src, lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%"), content)
-        segments, lang = tr["segments"], tr["lang"]
     progress("🎞 Ищу смены сцен и пики звука…")
     cuts = media.detect_cuts(src)
     loud = media.loudness_per_sec(src) if info["audio"] else np.zeros(1)
@@ -77,6 +152,17 @@ def analyze(src: Path, st: dict, progress) -> dict:
     if content != "auto" and not seq:
         progress("⚡ Ищу экшен: движение, вспышки, килл-моменты…")
         motion = media.motion_per_sec(src)
+    if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):
+        wins = speech_windows(st, dur, loud, motion)
+        if wins:   # быстро: речь только в ярких местах, а не во всём видео
+            total = sum(b - a for a, b in wins)
+            progress(f"📝 Распознаю речь в {len(wins)} ярких местах (~{total / 60:.0f} из {dur / 60:.0f} мин)… 0%")
+            tr = transcribe_windows(src, wins, lambda p: progress(
+                f"📝 Распознаю речь в {len(wins)} ярких местах… {int(p * 100)}%"), content)
+        else:
+            progress("📝 Распознаю речь… 0%")
+            tr = ai.transcribe(src, lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%"), content)
+        segments, lang = tr["segments"], tr["lang"]
     events = ai.game_events(segments, content) if content != "auto" else []
     score = ai.activity(dur, loud, motion, events)
     if content in GAMES and _use_llm() and st.get("vision", "on") == "on":

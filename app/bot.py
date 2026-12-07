@@ -51,7 +51,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0}
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "sched": "now", "yt_channel": ""}
@@ -81,6 +81,7 @@ OPTIONS = {
     "censor": [("Без цензуры", "off"), ("🤐 Запикивать мат", "on")],
     "sub_anim": [("💥 Выпрыгивают", "pop"), ("Без анимации", "none")],
     "vision": [("👁 ИИ видит килы", "on"), ("Выкл", "off")],
+    "asr": [("⚡ Быстро: только яркие места", "fast"), ("Всё видео (медленно)", "full")],
     "autostop": [("Выкл", 0), ("15 мин", 15), ("30 мин", 30), ("60 мин", 60)],
 }
 TITLES = {"content": "Что за видео", "pick": "Как резать", "clips": "Сколько клипов",
@@ -94,9 +95,9 @@ TITLES = {"content": "Что за видео", "pick": "Как резать", "c
           "pbar": "Полоска прогресса внизу", "loop": "Петля (конец → начало)",
           "censor": "Мат (для монетизации)", "sub_anim": "Анимация субтитров",
           "vision": "Поиск килов по кадрам (нужен ключ ИИ — /aikey)",
-          "director": "Камера в играх (нужен ключ ИИ — /aikey)", "autostop": "Автостоп pod'а без дела"}
+          "director": "Камера в играх (нужен ключ ИИ — /aikey)", "asr": "Распознавание речи", "autostop": "Автостоп pod'а без дела"}
 MENUS = {
-    "cut": ("✂️ Нарезка", ["content", "pick", "clips", "length", "confirm", "vision"]),
+    "cut": ("✂️ Нарезка", ["content", "pick", "clips", "length", "confirm", "asr", "vision"]),
     "look": ("🎨 Оформление", ["mode", "director", "title", "subs", "sub_words", "sub_anim", "sub_color", "sub_size", "sub_pos", "censor"]),
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
