@@ -72,10 +72,18 @@ def _channel_name(ctx) -> str:
     page = ctx.new_page()
     try:
         page.goto(STUDIO, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(5000)
-        if "/channel/" in page.url:
-            return page.title().replace("- YouTube Studio", "").strip() or "канал"
-        return ""
+        try:   # Studio переходит на страницу канала не сразу — на слабом ПК до полуминуты
+            page.wait_for_url("**/channel/**", timeout=40000)
+        except Exception:
+            return ""
+        for sel in ("#entity-name", "ytcp-navigation-drawer #entity-name", ".entity-name"):
+            try:
+                name = page.locator(sel).first.inner_text(timeout=8000).strip()
+                if name:
+                    return name
+            except Exception:
+                continue
+        return "канал подключён"
     except Exception:
         return ""
     finally:
@@ -104,14 +112,10 @@ def login_window(timeout: int = 900) -> tuple[bool, str]:
         while time.time() - t0 < timeout:
             urls = [pg.url for pg in ctx.pages]   # вход мог пройти в другой вкладке
             if any("studio.youtube.com" in u and "/channel/" in u for u in urls):
-                name = ""
-                try:
-                    name = page.title().replace("- YouTube Studio", "").strip()
-                except Exception:
-                    pass
                 time.sleep(3)
+                name = _channel_name(ctx)
                 ctx.close()
-                return True, name or "канал"
+                return True, name or "канал подключён"
             if _has_cookies(ctx):
                 logged = logged or time.time()
                 # вход уже есть: даём минуту выбрать канал в окне, потом проверяем Studio сами
