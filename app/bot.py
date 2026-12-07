@@ -1547,6 +1547,8 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
     opts = {
         "outtmpl": str(outdir / "source.%(ext)s"),
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+        # H.264 вместо AV1/VP9: на процессоре без видеокарты декодируется в разы быстрее (анализ и монтаж)
+        "format_sort": ["vcodec:h264", "res:1080", "acodec:m4a"],
         "merge_output_format": "mp4", "noplaylist": True, "quiet": True, "no_warnings": True,
         "progress_hooks": [hook],
     }

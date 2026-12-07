@@ -145,8 +145,9 @@ def analyze(src: Path, st: dict, progress) -> dict:
     info = media.probe(src)
     dur = info["duration"]
     segments, lang = [], None
-    progress("🎞 Ищу смены сцен, экшен и пики звука…")
-    mot, cuts = media.scan_video(src)
+    progress("🎞 Просматриваю видео: сцены и экшен… 0%")
+    mot, cuts = media.scan_video(src, dur, lambda f: progress(f"🎞 Просматриваю видео: сцены и экшен… {int(f * 100)}%"))
+    progress("🔊 Ищу пики звука…")
     loud = media.loudness_per_sec(src) if info["audio"] else np.zeros(1)
     motion = mot if content != "auto" and not seq else np.zeros(1)
     if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):

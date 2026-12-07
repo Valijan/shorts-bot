@@ -203,12 +203,14 @@ def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: i
     ], cwd=cwd)
 
 
-def scan_video(path: Path) -> tuple[np.ndarray, list[float]]:
+def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.ndarray, list[float]]:
     """Один быстрый проход ffmpeg по маленьким серым кадрам (10 к/с, 96×54): сразу и движение по секундам,
     и смены сцен. Раньше смены сцен искал PySceneDetect по каждому кадру в полном размере — на часовом
     стриме это занимало десятки минут."""
     fps, w, h = 10, 96, 54
-    cmd = ["ffmpeg", "-v", "error", "-hwaccel", "auto", "-i", str(path), "-an", "-sn",
+    # быстрые настройки декодера: без деблокинга и с упрощёнными приёмами — для серых 96×54 качество не важно
+    cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-skip_loop_filter", "all", "-flags2", "fast",
+           "-hwaccel", "auto", "-i", str(path), "-an", "-sn",
            "-vf", f"fps={fps},scale={w}:{h}:flags=fast_bilinear,format=gray", "-f", "rawvideo", "-"]
     size, prev, diffs = w * h, None, []
     for attempt in range(2):   # аппаратное декодирование есть не везде — без него второй попыткой
@@ -220,6 +222,8 @@ def scan_video(path: Path) -> tuple[np.ndarray, list[float]]:
             f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
             if prev is not None:
                 diffs.append((float(np.mean(np.abs(f - prev))), abs(float(f.mean() - prev.mean()))))
+                if progress and duration and len(diffs) % (fps * 60) == 0:   # раз в минуту видео
+                    progress(min(len(diffs) / fps / duration, 1.0))
             prev = f
         proc.wait()
         if diffs or attempt:
