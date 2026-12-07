@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -24,7 +25,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, fx, live, night, pipeline, safety, ytupload
+from . import ai, chatmood, digest, fx, live, night, pipeline, safety, ytupload
 from . import config as cfg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -51,7 +52,8 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
             "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0}
-GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC"}
+GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
+                   "digest_chat": 0, "digest_last": ""}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
@@ -98,7 +100,7 @@ MENUS = {
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
-GLOBAL_KEYS = {"autostop", "yt_mode", "yt_vis"}
+GLOBAL_KEYS = {"autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last"}
 PRESETS = {
     "mlbb": ("⚔️ MLBB-стрим", {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game",
                                "title": "hook", "sub_words": "1", "sub_pos": "bottom", "fx": "auto",
@@ -307,6 +309,7 @@ HELP = (
     "• <code>топ</code> — один шортс «Топ-5 моментов»\n\n"
     "🔴 <code>/live канал</code> — резать эфир Twitch или YouTube прямо во время стрима по всплескам чата\n"
     "🌙 <code>/night ник1 ник2 ник3</code> — на ночь: записи эфиров нескольких стримеров по очереди\n"
+    "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
     "/settings — настройки · /watermark @ник — ник на видео\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /cancel — отмена\n"
@@ -317,6 +320,7 @@ HELP = (
 MENU_COMMANDS = [
     ("start", "Справка и текущие настройки"), ("live", "Резать эфир Twitch/YouTube: /live канал"),
     ("night", "Ночью: несколько стримеров по очереди"), ("youtube", "Публикация на YouTube"),
+    ("digest", "Подборка лучших клипов за неделю"),
     ("settings", "Настройки нарезки"), ("queue", "Очередь задач"), ("cancel", "Отменить текущую задачу"),
     ("campaigns", "Кампании блогеров"), ("addcampaign", "Добавить кампанию"), ("music", "Фоновая музыка"),
     ("watermark", "Ник на видео: /watermark @ник"), ("stop", "Остановить всю работу"),
@@ -973,6 +977,12 @@ YT_LABELS = {"off": "выкл", "button": "кнопка под клипом", "a
 VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PRIVATE": "приватно"}
 
 
+def clip_safety(r: dict, A: dict) -> dict:
+    speech = " ".join(sg.get("text", "") for sg in A.get("segments", [])
+                      if sg.get("end", 0) >= r["start"] and sg.get("start", 0) <= r["end"])
+    return safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
+
+
 def yt_prepare(r: dict, A: dict) -> dict | None:
     """Кладёт клип в «исходящие» для YouTube: название, описание, проверка 18+."""
     g = get_global()
@@ -983,10 +993,7 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     ytupload.cleanup_old(OUTBOX)
     cid = uuid.uuid4().hex[:10]
     shutil.copy(r["path"], OUTBOX / f"{cid}.mp4")
-    speech = " ".join(sg.get("text", "") for sg in A.get("segments", [])
-                      if sg.get("end", 0) >= r["start"] and sg.get("start", 0) <= r["end"])
-    md = r.get("mood") or {}
-    chk = safety.check(speech, None, md.get("adult", 0.0))
+    chk = clip_safety(r, A)
     base = (r.get("text") or r.get("title") or "Момент со стрима").replace("*", "").strip()
     title = f"{base} #shorts"[:100]
     tags = TAGS.get(r.get("content", "auto"), "#shorts")
@@ -1111,6 +1118,113 @@ async def on_ytno(c: CallbackQuery):
     except TelegramBadRequest:
         pass
     await c.answer("Не публикую")
+
+
+# ---------- Подборка за неделю (длинное видео 16:9) ----------
+
+DIGEST_HELP = (
+    "🎞 <b>Подборка</b> — все готовые клипы бот складывает в архив, а отсюда собирает из них одно "
+    "горизонтальное видео 16:9 с таймкодами. Длинные видео набирают часы просмотра для монетизации, "
+    "а клипы, вошедшие в подборку, второй раз не повторяются.\n"
+    "<code>/digest</code> — меню · <code>/digest 3</code> — за 3 дня · <code>/digest mlbb</code> — только MLBB")
+
+
+def digest_kb() -> InlineKeyboardMarkup:
+    auto = get_global().get("digest_auto") == "on"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎞 Собрать за 7 дней", callback_data="dg:go:7"),
+         InlineKeyboardButton(text="за 3 дня", callback_data="dg:go:3")],
+        [InlineKeyboardButton(text=("✅ " if auto else "") + "Авто: воскресенье 21:00",
+                              callback_data="dg:auto")]])
+
+
+def digest_text() -> str:
+    return f"{DIGEST_HELP}\n\nЗа 7 дней: <b>{digest.stats(7)}</b>"
+
+
+async def enqueue_digest(bot: Bot, chat: int, uid: int, days: int, game: str = ""):
+    st = await bot.send_message(chat, f"🎞 Подборка за {days} дн. в очереди…")
+    await queue.put({"type": "digest", "days": days, "game": game, "chat_id": chat, "uid": uid,
+                     "status_id": st.message_id})
+
+
+@router.message(Command("digest"))
+async def digest_cmd(m: Message, command: CommandObject, bot: Bot):
+    args = (command.args or "").lower().split()
+    if not args:
+        await m.answer(digest_text(), reply_markup=digest_kb())
+        return
+    days = next((int(a) for a in args if a.isdigit()), 7)
+    game = next((a for a in args if a in digest.GAME_NAMES), "")
+    await enqueue_digest(bot, m.chat.id, m.from_user.id, max(1, min(days, digest.KEEP_DAYS)), game)
+
+
+@router.callback_query(F.data.startswith("dg:"))
+async def on_digest(c: CallbackQuery, bot: Bot):
+    parts = c.data.split(":")
+    if parts[1] == "go":
+        await c.answer("Ставлю в очередь")
+        await enqueue_digest(bot, c.message.chat.id, c.from_user.id, int(parts[2]))
+        return
+    on = get_global().get("digest_auto") != "on"
+    set_setting(c.from_user.id, "digest_auto", "on" if on else "off")
+    set_setting(c.from_user.id, "digest_chat", c.message.chat.id)
+    try:
+        await c.message.edit_text(digest_text(), reply_markup=digest_kb())
+    except TelegramBadRequest:
+        pass
+    await c.answer("Каждое воскресенье в 21:00 соберу подборку" if on else "Автоподборка выключена")
+
+
+async def _do_digest(bot: Bot, job: dict, progress, set_status):
+    chat = job["chat_id"]
+    await set_status(f"🎞 Собираю подборку за {job['days']} дн…", force=True)
+    res = await asyncio.to_thread(digest.build, job["days"], job.get("game", ""), progress)
+    digest.mark_used(res["ids"])
+    OUTBOX.mkdir(parents=True, exist_ok=True)
+    cid = uuid.uuid4().hex[:10]
+    f = OUTBOX / f"{cid}.mp4"
+    shutil.move(str(res["path"]), f)
+    shutil.rmtree(res["path"].parent, ignore_errors=True)
+    (OUTBOX / f"{cid}.json").write_text(json.dumps(
+        {"title": res["title"], "desc": res["desc"], "adult": res["adult"],
+         "reasons": ["в подборке есть клипы 18+"] if res["adult"] else []}, ensure_ascii=False))
+    mode = get_global().get("yt_mode", "off")
+    kb = yt_kb(cid, res["adult"]) if ytupload.available() and mode != "auto" else None
+    cap = (f"🎞 <b>{html.escape(res['title'])}</b>\n{res['count']} клипов · {fmt_hms(res['dur'])}\n\n"
+           f"<code>{html.escape(res['desc'][:700])}</code>")[:1024]
+    if f.stat().st_size <= UPLOAD_LIMIT:
+        await bot.send_video(chat, FSInputFile(f), caption=cap, width=1920, height=1080,
+                             duration=int(res["dur"]), supports_streaming=True, request_timeout=1800,
+                             reply_markup=kb)
+    else:
+        await bot.send_message(chat, cap + f"\n\n📁 Файл большой для Telegram, лежит на ПК: {html.escape(str(f))}",
+                               reply_markup=kb)
+    if ytupload.available() and mode == "auto":
+        await YTQ.put((cid, chat))
+    await set_status(f"✅ Подборка готова: {res['count']} клипов, {fmt_hms(res['dur'])}.", force=True)
+
+
+async def digest_scheduler(bot: Bot):
+    """Автоподборка: каждое воскресенье после 21:00 по Ташкенту, один раз в день."""
+    while True:
+        await asyncio.sleep(600)
+        try:
+            g = get_global()
+            now = datetime.now(timezone(timedelta(hours=cfg.TZ_OFFSET)))
+            today = now.strftime("%Y-%m-%d")
+            if g.get("digest_auto") != "on" or now.weekday() != 6 or now.hour < 21 or g.get("digest_last") == today:
+                continue
+            chat = g.get("digest_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+            if not chat:
+                continue
+            set_setting(chat, "digest_last", today)
+            if len(digest.pending(7)) < 3:
+                await bot.send_message(chat, "🎞 Автоподборка: за неделю меньше 3 новых клипов — пропускаю.")
+                continue
+            await enqueue_digest(bot, chat, chat, 7)
+        except Exception:
+            log.exception("digest scheduler")
 
 
 @router.callback_query(F.data == "noop")
@@ -1561,6 +1675,8 @@ async def worker(bot: Bot):
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=1080, height=1920,
                                  duration=int(r["end"] - r["start"]), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
+            adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
+            await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
             if yt and yt["block"]:
                 await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")
@@ -1624,6 +1740,8 @@ async def worker(bot: Bot):
                 await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                         on_clip_factory(st, A), cancelled)
                 await set_status(f"✅ Клип из эфира <b>{job['channel']}</b> готов.", force=True)
+            elif job["type"] == "digest":
+                await _do_digest(bot, job, progress, set_status)
             else:
                 sid = job["sid"]
                 s = SESSIONS.get(sid)
@@ -1806,6 +1924,7 @@ async def main():
     asyncio.create_task(janitor())
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))
+    asyncio.create_task(digest_scheduler(bot))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
         cmds = [BotCommand(command=c, description=d) for c, d in MENU_COMMANDS]
