@@ -46,6 +46,10 @@ def _context(p, headless: bool):
             prof = PROFILE if channel != "chromium" else PROFILE.parent / "yt-profile-chromium"
             prof.mkdir(parents=True, exist_ok=True)
             kw = dict(opts, channel=channel) if channel != "chromium" else opts
+            if headless:   # без окна браузер называет себя HeadlessChrome — Studio такому не открывает канал
+                ua = _real_ua(p, prof, kw, channel)
+                if ua:
+                    kw = dict(kw, user_agent=ua)
             ctx = p.chromium.launch_persistent_context(str(prof), **kw)
             log.info("youtube: браузер %s", channel)
             last.write_text(channel)
@@ -54,6 +58,29 @@ def _context(p, headless: bool):
             errors.append(f"{channel}: {str(e)[:400]}")
             log.warning("browser %s: %s", channel, str(e)[:600])
     raise RuntimeError("не запустился браузер для YouTube: " + " | ".join(x[:150] for x in errors))
+
+
+def _real_ua(p, prof, kw, channel) -> str:
+    """User-Agent как у обычного Chrome той же версии (без слова Headless). Узнаём один раз и запоминаем."""
+    f = PROFILE.parent / f"yt-ua-{channel}.txt"
+    if f.exists() and f.read_text().strip():
+        return f.read_text().strip()
+    try:
+        ctx = p.chromium.launch_persistent_context(str(prof), **kw)
+        try:
+            pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+            ua = pg.evaluate("navigator.userAgent")
+        finally:
+            ctx.close()
+        ua = ua.replace("HeadlessChrome", "Chrome")
+        f.write_text(ua)
+        return ua
+    except Exception as e:
+        log.warning("не узнал user-agent: %s", e)
+        return ""
+
+
+LAST_URL = {"url": ""}   # где остановилась Studio при проверке — для подсказки
 
 
 def _logged_in(page) -> bool:
@@ -75,6 +102,13 @@ def _channel_name(ctx) -> str:
         try:   # Studio переходит на страницу канала не сразу — на слабом ПК до полуминуты
             page.wait_for_url("**/channel/**", timeout=40000)
         except Exception:
+            LAST_URL["url"] = page.url
+            try:
+                d = cfg.DATA_DIR / "yt-shots"
+                d.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(d / "status_last.png"))
+            except Exception:
+                pass
             return ""
         for sel in ("#entity-name", "ytcp-navigation-drawer #entity-name", ".entity-name"):
             try:
@@ -137,7 +171,8 @@ def status() -> tuple[bool, str]:
         try:
             if not _has_cookies(ctx):
                 return False, "вход не выполнен"
-            return True, _channel_name(ctx) or NO_CHANNEL
+            name = _channel_name(ctx)
+            return True, name or f"{NO_CHANNEL} (Studio остановилась на {LAST_URL['url'][:80]})"
         finally:
             ctx.close()
 
