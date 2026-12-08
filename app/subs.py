@@ -19,6 +19,16 @@ def _esc(text: str) -> str:
     return text.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
+# libass не рисует цветные эмодзи: вместо них выходят чужие значки. Убираем их из текста на видео
+# (в названии ролика на YouTube эмодзи остаются).
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿️‍⃣\U000E0020-\U000E007F]")
+
+
+def no_emoji(text: str) -> str:
+    t = re.sub(r"\s{2,}", " ", _EMOJI.sub("", text))
+    return re.sub(r"\s+([!?.,…])", r"\1", t).strip()
+
+
 COLORS = {"yellow": "&H00E5FF&", "green": "&H66FF33&", "cyan": "&HFFE500&", "pink": "&HB04DFF&"}
 SIZES = {"s": 64, "m": 76, "l": 90}  # 60–75 px — норма для 1080x1920
 # позиция: (выравнивание ASS, отступ по вертикали)
@@ -190,7 +200,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         if st.get("part_label"):   # маленькая плашка «Часть 2» сверху слева — всё время
             lines.append(f"Dialogue: 4,{_ts(0)},{_ts(dur)},Part,,0,0,0,,{_esc(st['part_label'].upper())}")
         if st.get("movie_hook"):   # крючок в первые 2 секунды
-            txt = _esc(st["movie_hook"].replace("*", "").strip())
+            txt = _esc(no_emoji(st["movie_hook"].replace("*", "")))
             lines.append(f"Dialogue: 5,{_ts(0)},{_ts(min(dur, 2.2))},MHook,,0,0,0,,"
                          r"{\fscx85\fscy85\t(0,120,\fscx100\fscy100)}" + txt)
         path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, st.get("res_h", 1350)))
