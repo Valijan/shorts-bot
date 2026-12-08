@@ -14,8 +14,8 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (90, 170)}
-# игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–3 мин (как у топовых кино-каналов)
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (85, 130)}
+# игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–2 мин, её режем на 3–4 части по ~30 с
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 
 # Нарезки фильмов: кадр 4:5 без размытого фона, родной звук без музыки и эффектов, паузы не режем.
@@ -28,7 +28,7 @@ MOVIE_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate",
 MOVIE_POST = "unsharp=5:5:0.45:5:5:0,vignette=angle=PI/5"
 
 # Сцену фильма выдаём сериалом из 3–4 частей примерно по 30 с (режем по смене плана или паузе в речи).
-PART_TARGET, PART_LO, PART_HI, PART_MAX = 30.0, 25.0, 40.0, 60.0
+PART_TARGET, PART_LO, PART_HI, PART_MAX = 30.0, 24.0, 36.0, 60.0
 PART_MIN = 15.0   # короче — не отдельная часть, а хвост предыдущей
 
 
