@@ -32,10 +32,20 @@ def transcribe(path, progress=None, content: str = "auto") -> dict:
     if cfg.ASR_SUBPROCESS and cfg.WHISPER_DEVICE == "cpu":
         from . import asr
         last = [0.0]
+        # быстрый (пакетный) режим не сообщает прогресс до самого конца — показываем оценку по времени:
+        # на этом ПК ~0.25 с работы на секунду звука (+ загрузка модели)
+        t0 = time.time()
+        try:
+            from .media import probe
+            est = 60 + probe(path)["duration"] * float(os.getenv("ASR_SPEED", "0.25"))
+        except Exception:
+            est = 0
 
         def prog(f):   # None = «ничего нового», но даём боту проверить отмену
             if f is not None:
                 last[0] = f
+            elif est and last[0] < 0.95:
+                last[0] = max(last[0], min(0.95, (time.time() - t0) / est))
             progress(last[0])
         return asr.run(path, prog if progress else None, content, log)
     try:
@@ -132,8 +142,21 @@ def llm(blocks, max_tokens: int = 4000) -> str:
                                      messages=[{"role": "user", "content": blocks}])
         return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     if cfg.GEMINI_API_KEY:
-        return _gemini(blocks, max_tokens)
+        global _gem_off_until
+        if time.time() < _gem_off_until:   # лимит исчерпан — не ждём минутами, сразу работаем без ИИ
+            raise RuntimeError("Gemini 429: лимит исчерпан, ИИ на паузе")
+        try:
+            return _gemini(blocks, max_tokens)
+        except RuntimeError as e:
+            if "Gemini 429" in str(e):
+                _gem_off_until = time.time() + GEM_COOLDOWN
+                log.warning("gemini: лимит исчерпан на всех моделях — %d мин режу без ИИ", GEM_COOLDOWN // 60)
+            raise
     raise RuntimeError("не задан ключ ИИ (ANTHROPIC_API_KEY или GEMINI_API_KEY)")
+
+
+GEM_COOLDOWN = 20 * 60
+_gem_off_until = 0.0
 
 
 _GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -218,9 +241,14 @@ def _gemini(blocks: list, max_tokens: int) -> str:
                         continue
                     log.warning("gemini: %s перегружена, пробую другую", model)
                     break
-                if "Gemini 429" in t and attempt < 2:
-                    time.sleep(20 * (attempt + 1))   # лимит в минуту — ждём
-                    continue
+                if "Gemini 429" in t:
+                    # лимит у бесплатного уровня свой на каждую модель: одна короткая пауза
+                    # (вдруг это лимит в минуту), потом пробуем следующую модель
+                    if attempt == 0:
+                        time.sleep(15)
+                        continue
+                    log.warning("gemini: у %s исчерпан лимит, пробую другую", model)
+                    break
                 raise
             if model != _gem_model:
                 _gem_model = model
@@ -694,12 +722,14 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
 
 
 GAME_TITLE = {"mlbb": re.compile(r"mlbb|mobile ?legends|млбб|мобайл ?легенд|bang ?bang", re.I),
-              "pubg": re.compile(r"pubg|пубг|пабг|battlegrounds", re.I)}
+              "pubg": re.compile(r"pubg|пубг|пабг|battlegrounds", re.I),
+              "movie": re.compile(r"фильм|сериал|кино\b|\bсерия\b|сезон|full movie|\bmovie\b|\bfilm\b|"
+                                  r"episode|\bs\d{1,2}e\d{1,2}\b|трейлер|сцена из", re.I)}
 
 
 def detect_content(src, dur: float, title: str = "") -> str:
     """Режим «auto»: понять, не игра ли это (тогда резать как игру, а не как разговор).
-    Сначала название видео, потом ИИ смотрит 6 кадров. Возвращает mlbb / pubg / auto."""
+    Сначала название видео, потом ИИ смотрит 6 кадров. Возвращает mlbb / pubg / movie / auto."""
     import base64
     import subprocess
 
@@ -725,11 +755,12 @@ def detect_content(src, dur: float, title: str = "") -> str:
                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                 "data": base64.b64encode(img).decode()}}]
     blocks.append({"type": "text", "text": """Что это за видео? Если на большинстве кадров геймплей
-Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой) — "mlbb"; если PUBG Mobile — "pubg"; иначе — "auto".
+Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой) — "mlbb"; если PUBG Mobile — "pubg";
+если это художественный фильм или сериал (актёры, кино-съёмка, часто чёрные полосы) — "movie"; иначе — "auto".
 Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
     try:
         c = str((_json(llm(blocks, 200)) or {}).get("content", "auto")).lower()
-        return c if c in ("mlbb", "pubg") else "auto"
+        return c if c in ("mlbb", "pubg", "movie") else "auto"
     except Exception as e:
         log.warning("detect_content failed: %s", e)
         return "auto"

@@ -38,6 +38,7 @@ def lengths_for(st):
         lmin, lmax = need, max(lmax, need + 10)
     return lmin, lmax
 GAMES = ("mlbb", "pubg")
+DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
 H_OUT = 1920
 
 
@@ -178,10 +179,12 @@ def analyze(src: Path, st: dict, progress) -> dict:
         # описание писалось по болтовне. Узнаём игру и дальше работаем как с игрой.
         progress("🎮 Определяю, что за видео…")
         found = ai.detect_content(src, dur, src_title)
-        if found in GAMES:
+        if found in DETECTABLE:
             log.info("auto → %s", found)
             content = found
-            progress(f"🎮 Это {'Mobile Legends' if found == 'mlbb' else 'PUBG Mobile'} — режу как игру")
+            st = {**st, "content": found}   # дальше в анализе (окна речи и т.п.) — как для этого типа
+            progress({"mlbb": "🎮 Это Mobile Legends — режу как игру", "pubg": "🎮 Это PUBG Mobile — режу как игру",
+                      "movie": "🎥 Это фильм/сериал — режу законченными сценами"}[found])
     progress("🎞 Просматриваю видео: сцены и экшен… 0%")
     mot, cuts = media.scan_video(src, dur, lambda f: progress(f"🎞 Просматриваю видео: сцены и экшен… {int(f * 100)}%"))
     progress("🔊 Ищу пики звука…")
@@ -248,7 +251,7 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
 
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
-    if A.get("content") in GAMES and st.get("content", "auto") == "auto":
+    if A.get("content") in DETECTABLE and st.get("content", "auto") == "auto":
         return {**st, "content": A["content"]}
     return st
 

@@ -83,7 +83,14 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int):
     q = _q()
     q.append([cid, chat])
     _q_save(q)
-    await bot.send_message(chat, f"🗓 В очереди на публикацию: {len(q)}-й. Ближайший слот — {next_slot()}.")
+    chan = B.yt_chan(cid)
+    n = sum(1 for c, _ in q if B.yt_chan(c) == chan)
+    await bot.send_message(chat, f"🗓 В очереди {B.CHAN_ICON[chan]}: {n}-й. Ближайший слот — {next_slot()}.")
+
+
+def q_counts() -> str:
+    q = _q()
+    return " · ".join(f"{B.CHAN_ICON[ch]} {sum(1 for c, _ in q if B.yt_chan(c) == ch)}" for ch in B.CHAN_ICON)
 
 
 async def scheduler(bot: Bot):
@@ -104,9 +111,13 @@ async def scheduler(bot: Bot):
             last = SCHED_STATE.read_text() if SCHED_STATE.exists() else ""
             if n.hour in slots and last != key:
                 SCHED_STATE.write_text(key)
-                cid, chat = q.pop(0)
+                # у каждого канала своя очередь: в слот выходит по одному клипу на каждый канал
+                for chan in B.CHAN_ICON:
+                    i = next((k for k, (c, _) in enumerate(q) if B.yt_chan(c) == chan), None)
+                    if i is not None:
+                        cid, chat = q.pop(i)
+                        await B.YTQ.put((cid, chat))
                 _q_save(q)
-                await B.YTQ.put((cid, chat))
         except Exception:
             log.exception("scheduler")
 
@@ -124,9 +135,13 @@ async def publish(bot: Bot, cid: str, chat: int):
         return
     meta = json.loads(mf.read_text())
     g = B.get_global()
+    chan = B.meta_chan(meta)
     plats = meta.get("only") or g.get("platforms") or ["yt"]
+    if chan == "kino":   # TikTok/Instagram подключены игровые — фильмы туда не льём, чтобы не смешивать ниши
+        plats = [p for p in plats if p == "yt"] or ["yt"]
     names = ", ".join(PLAT_NAMES[p] for p in plats)
-    msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names}…")
+    msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
+                                       f"({ytupload.CHANNELS[chan]['name']})…")
     lines, failed = [], []
     for p in plats:
         if p != "yt" and meta.get("adult"):
@@ -134,7 +149,7 @@ async def publish(bot: Bot, cid: str, chat: int):
             continue
         if p == "yt":
             res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
-                                          g.get("yt_vis", "PUBLIC"))
+                                          g.get("yt_vis", "PUBLIC"), None, chan)
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
         _log_pub(p, meta["title"], res)
@@ -220,7 +235,7 @@ def home_view():
     text = ("🎬 <b>Главное меню</b>\n\n"
             f"🤖 Автопилот: <b>{auto}</b> · сейчас режу: {html.escape(watching)}\n"
             f"📤 Публикация: {B.YT_LABELS[g['yt_mode']]} → {plats} · {SCHED_LABELS[g.get('sched', 'now')]}"
-            f" · в очереди {len(_q())}\n"
+            f" · в очереди {q_counts()}\n"
             f"🎞 Для подборки: {digest.stats(7)}\n\n"
             "Чтобы нарезать видео — просто пришли файл или ссылку.")
     return text, kb(
@@ -277,7 +292,9 @@ def pub_view():
             "<b>Куда:</b> отметь соцсети. Вход в каждую — один раз, на ПК откроется окно.\n"
             "<b>Расписание:</b> одобренные клипы встают в очередь и выходят в лучшее время, "
             "а не все разом.\n"
-            "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n\n"
+            "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n"
+            "<b>Два канала:</b> фильмы и сериалы → 🎥 «Хроногейт Кино», игры и стримы → 🎮 «FRAGMENT Clips». "
+            "У каждого своя очередь и свой вход. Фильмы идут только на YouTube.\n\n"
             f"Сейчас: {B.YT_LABELS[mode]} → {', '.join(PLAT_NAMES[p] for p in plats)} · "
             f"{SCHED_LABELS[sched]}" + (f" (ближайший слот {next_slot()})" if sched != "now" else ""))
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
@@ -287,7 +304,8 @@ def pub_view():
     vis = [Btn(text=("✅ " if g["yt_vis"] == k else "") + v, callback_data=f"ui:g:yt_vis:{k}")
            for k, v in B.VIS_LABELS.items()]
     return text, kb(modes, pl, sc, vis,
-                    [Btn(text="🔑 Войти: YouTube", callback_data="ytlogin")],
+                    [Btn(text="🔑 YouTube: Игры", callback_data="ytlogin:game"),
+                     Btn(text="🔑 YouTube: Кино", callback_data="ytlogin:kino")],
                     [Btn(text="🔑 TikTok", callback_data="ui:login:tt"),
                      Btn(text="🔑 Instagram", callback_data="ui:login:ig")],
                     [Btn(text="🔎 Проверить входы", callback_data="ui:logins")], [back()])
@@ -334,7 +352,7 @@ def stats_view_sync():
             lines.append(f"• {n}: {d} за сутки · {w} за неделю")
     text = ("📊 <b>Статистика</b>\n\n"
             f"✂️ Нарезано: <b>{made_d}</b> за сутки · <b>{made_w}</b> за неделю\n"
-            f"🗓 Ждут публикации по расписанию: {len(_q())}\n\n"
+            f"🗓 Ждут публикации по расписанию: {q_counts()}\n\n"
             "📤 Выложено:\n" + ("\n".join(lines) or "• пока ничего") + "\n\n"
             f"📺 Канал YouTube: {_channel_stats()}")
     return text, kb([Btn(text="🔄 Обновить", callback_data="ui:stats_r"),
@@ -471,8 +489,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await c.answer("Проверяю…")
         out = []
         try:
-            ok, info = await asyncio.to_thread(ytupload.status)
-            out.append(f"{'✅' if ok else '❌'} YouTube: {html.escape(info)}")
+            out += await B.yt_status_lines()
             for k in ("tt", "ig"):
                 out.append(f"{'✅' if await asyncio.to_thread(social.status, k) else '❌'} "
                            f"{social.SITES[k]['name']}")

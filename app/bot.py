@@ -994,17 +994,48 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     cid = uuid.uuid4().hex[:10]
     shutil.copy(r["path"], OUTBOX / f"{cid}.mp4")
     chk = clip_safety(r, A)
-    base = (r.get("text") or r.get("title") or "Момент со стрима").replace("*", "").strip()
+    content = r.get("content", "auto")
+    chan = "kino" if content == "movie" else "game"
+    base = (r.get("text") or r.get("title") or ("Момент из фильма" if chan == "kino" else "Момент со стрима"))
+    base = base.replace("*", "").strip()
     title = f"{base} #shorts"[:100]
-    tags = TAGS.get(r.get("content", "auto"), "#shorts")
+    tags = YT_TAGS.get(content) or YT_TAGS[chan]
     desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
-    meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"]}
+    meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
+            "content": content, "chan": chan}
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
     return {"id": cid, "mode": mode, **chk}
 
 
+# теги в описании YouTube — под нишу канала
+YT_TAGS = {"kino": "#фильм #кино #сериал #моменты #shorts",
+           "game": "#gaming #игры #shorts",
+           "mlbb": "#mlbb #mobilelegends #gaming #shorts",
+           "pubg": "#pubg #pubgmobile #gaming #shorts",
+           "gta": "#gta #gta5 #gaming #shorts",
+           "cs2": "#cs2 #counterstrike #gaming #shorts"}
+CHAN_ICON = {"kino": "🎥 Кино", "game": "🎮 Игры"}
+
+
+def yt_chan(cid: str) -> str:
+    """На какой канал идёт клип: 'kino' (Хроногейт Кино) или 'game' (FRAGMENT Clips)."""
+    try:
+        meta = json.loads((OUTBOX / f"{cid}.json").read_text())
+    except Exception:
+        return "game"
+    return meta_chan(meta)
+
+
+def meta_chan(meta: dict) -> str:
+    if meta.get("chan") in ytupload.CHANNELS:
+        return meta["chan"]
+    if meta.get("content") == "movie" or "#фильм" in meta.get("desc", ""):   # клипы, сделанные до разделения
+        return "kino"
+    return "game"
+
+
 def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
-    t = "📤 Выложить (18+)" if adult else "📤 Выложить"
+    t = ("📤 Выложить (18+)" if adult else "📤 Выложить") + " → " + CHAN_ICON[yt_chan(cid)]
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
                                                   InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]])
 
@@ -1029,7 +1060,8 @@ def yt_menu_kb() -> InlineKeyboardMarkup:
     vis = [InlineKeyboardButton(text=("✅ " if g["yt_vis"] == k else "") + v, callback_data=f"ytset:yt_vis:{k}")
            for k, v in VIS_LABELS.items()]
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔑 Войти в YouTube (окно на ПК)", callback_data="ytlogin")],
+        [InlineKeyboardButton(text="🔑 Войти: FRAGMENT (игры)", callback_data="ytlogin:game")],
+        [InlineKeyboardButton(text="🔑 Войти: Хроногейт (кино)", callback_data="ytlogin:kino")],
         [InlineKeyboardButton(text="🔎 Проверить вход", callback_data="ytcheck")], modes, vis])
 
 
@@ -1059,23 +1091,34 @@ async def on_ytset(c: CallbackQuery):
     await c.answer("Сохранено")
 
 
-@router.callback_query(F.data == "ytlogin")
+@router.callback_query(F.data.startswith("ytlogin"))
 async def on_ytlogin(c: CallbackQuery):
+    chan = c.data.split(":", 1)[1] if ":" in c.data else "game"
+    name = ytupload._chan(chan)["name"]
     await c.answer()
-    await c.message.answer("🔑 На ПК открывается окно Chrome с YouTube Studio. Войди в свой Google-аккаунт "
-                           "(через AnyDesk) — жду до 15 минут.")
-    ok, info = await asyncio.to_thread(ytupload.login_window)
-    await c.message.answer(f"✅ Вход выполнен: {html.escape(info)}" if ok else f"❌ {html.escape(info)}")
+    await c.message.answer(f"🔑 На ПК открывается окно YouTube Studio для канала «{name}» (зайди через AnyDesk).\n"
+                           "Если откроется другой канал — нажми на аватар справа вверху → «Сменить аккаунт» → "
+                           f"«{name}». Если просит вход — войди в Google сам. Жду до 15 минут.")
+    ok, info = await asyncio.to_thread(ytupload.login_window, chan)
+    await c.message.answer(f"✅ Подключён канал: {html.escape(info)}" if ok else f"❌ {html.escape(info)}")
+
+
+async def yt_status_lines() -> list[str]:
+    out = []
+    for chan, ch in ytupload.CHANNELS.items():
+        try:
+            ok, info = await asyncio.to_thread(ytupload.status, chan)
+        except Exception as e:
+            ok, info = False, str(e)[:200]
+        out.append(f"{'✅' if ok else '❌'} YouTube {CHAN_ICON[chan]} ({ch['name']}): "
+                   + ("подключён" if ok else html.escape(info)))
+    return out
 
 
 @router.callback_query(F.data == "ytcheck")
 async def on_ytcheck(c: CallbackQuery):
     await c.answer("Проверяю…")
-    try:
-        ok, info = await asyncio.to_thread(ytupload.status)
-    except Exception as e:
-        ok, info = False, str(e)[:200]
-    await c.message.answer(f"✅ YouTube подключён: {html.escape(info)}" if ok else f"❌ {html.escape(info)}")
+    await c.message.answer("\n".join(await yt_status_lines()))
 
 
 @router.callback_query(F.data.startswith("ytup:"))
@@ -1167,8 +1210,10 @@ async def _do_digest(bot: Bot, job: dict, progress, set_status):
     f = OUTBOX / f"{cid}.mp4"
     shutil.move(str(res["path"]), f)
     shutil.rmtree(res["path"].parent, ignore_errors=True)
+    kinds = {i.get("content") for i in digest._load() if i.get("id") in set(res["ids"])}
     (OUTBOX / f"{cid}.json").write_text(json.dumps(
         {"title": res["title"], "desc": res["desc"], "adult": res["adult"],
+         "chan": "kino" if (job.get("game") == "movie" or kinds == {"movie"}) else "game",
          "reasons": ["в подборке есть клипы 18+"] if res["adult"] else []}, ensure_ascii=False))
     mode = get_global().get("yt_mode", "off")
     kb = yt_kb(cid, res["adult"]) if ytupload.available() and mode != "auto" else None
@@ -1349,7 +1394,7 @@ async def on_file(m: Message):
                       "over": parse_overrides(m.caption or "")})
 
 
-@router.message(F.text.regexp(URL_RE))
+@router.message(F.text.regexp(URL_RE, mode=RegexpMode.SEARCH))   # «фильм 3 https://…», «/film https://…»
 async def on_link(m: Message, bot: Bot):
     url = URL_RE.search(m.text).group(0)
     src = live.parse_source(url)

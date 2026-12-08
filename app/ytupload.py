@@ -18,6 +18,44 @@ PROFILE = cfg.DATA_DIR / "yt-profile"
 STUDIO = "https://studio.youtube.com"
 UPLOAD = "https://www.youtube.com/upload"
 
+# Два канала одного Google-аккаунта: у каждого свой профиль браузера (в нём выбран свой канал).
+# Перед загрузкой сверяем ID канала в Studio — фильм никогда не уйдёт на игровой канал и наоборот.
+CHANNELS = {
+    "game": {"id": "UCYVOjmL8AUSexAePgxlyDng", "name": "FRAGMENT Clips", "profile": "yt-profile"},
+    "kino": {"id": "UCNJFDMa1rQmgpycq_NCeB0A", "name": "Хроногейт Кино", "profile": "yt-profile-kino"},
+}
+CHAN_RE = re.compile(r"/channel/(UC[\w-]{22})")
+
+
+def _chan(chan: str) -> dict:
+    return CHANNELS.get(chan) or CHANNELS["game"]
+
+
+def _profiles(chan: str) -> tuple[Path, Path]:
+    """(профиль для Chrome/Edge, профиль для своего Chromium) этого канала."""
+    base = cfg.DATA_DIR / _chan(chan)["profile"]
+    return base, base.parent / (base.name + "-chromium")
+
+
+def _seed_profile(chan: str):
+    """Новый канал: копируем вход из игрового профиля, чтобы не вводить пароль заново —
+    останется только выбрать нужный канал в окне. Не вышло — просто войдёшь в окне сам."""
+    if chan == "game":
+        return
+    junk = shutil.ignore_patterns("Singleton*", "lockfile", "*.lock", "LOCK", "Cache", "Code Cache",
+                                  "GPUCache", "GrShaderCache", "ShaderCache", "DawnCache", "Crashpad")
+    for src, dst in zip(_profiles("game"), _profiles(chan)):
+        if src.exists() and not dst.exists():
+            try:
+                shutil.copytree(src, dst, ignore=junk)
+            except Exception as e:   # часть файлов могла быть занята — копия всё равно годится
+                log.warning("копия профиля %s → %s: %s", src.name, dst.name, str(e)[:300])
+
+
+def _page_channel(page) -> str:
+    m = CHAN_RE.search(page.url or "")
+    return m.group(1) if m else ""
+
 
 def _ensure_chromium():
     """Свой Chromium для Playwright (≈150 МБ). Ставим один раз, если его нет."""
@@ -28,8 +66,9 @@ def _ensure_chromium():
     log.info("playwright install chromium: %s %s", r.returncode, (r.stdout + r.stderr)[-300:])
 
 
-def _context(p, headless: bool):
-    PROFILE.mkdir(parents=True, exist_ok=True)
+def _context(p, headless: bool, chan: str = "game"):
+    main_prof, chromium_prof = _profiles(chan)
+    main_prof.mkdir(parents=True, exist_ok=True)
     opts = dict(headless=headless, viewport=None if not headless else {"width": 1400, "height": 900},
                 locale="ru-RU", args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
                 ignore_default_args=["--enable-automation"])
@@ -43,7 +82,7 @@ def _context(p, headless: bool):
             if channel == "chromium-install":   # своего Chromium нет — скачиваем и пробуем ещё раз
                 _ensure_chromium()
                 channel = "chromium"
-            prof = PROFILE if channel != "chromium" else PROFILE.parent / "yt-profile-chromium"
+            prof = main_prof if channel != "chromium" else chromium_prof
             prof.mkdir(parents=True, exist_ok=True)
             kw = dict(opts, channel=channel) if channel != "chromium" else opts
             if headless:   # без окна браузер называет себя HeadlessChrome — Studio такому не открывает канал
@@ -124,55 +163,88 @@ def _channel_name(ctx) -> str:
         page.close()
 
 
-NO_CHANNEL = ("вход есть, но YouTube Studio не открыла канал. Зайди на ПК в окно бота (/youtube → «Войти»), "
-              "нажми на аватар → «Сменить аккаунт» и выбери канал FRAGMENT, затем закрой окно")
+def no_channel(chan: str) -> str:
+    return (f"вход есть, но в этом окне выбран не тот канал. Нажми «Войти: {_chan(chan)['name']}», "
+            f"в окне на ПК нажми на аватар → «Сменить аккаунт» и выбери канал «{_chan(chan)['name']}», "
+            "подожди, пока откроется его Studio")
 
 
-def login_window(timeout: int = 900) -> tuple[bool, str]:
-    """Открывает окно на ПК: владелец входит в Google, бот ждёт до timeout секунд."""
+NO_CHANNEL = no_channel("game")   # для старого кода
+
+
+def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
+    """Открывает окно на ПК: владелец входит в Google и выбирает канал, бот ждёт до timeout секунд.
+    Успех — только когда в Studio открыт именно нужный канал (по его ID)."""
     from playwright.sync_api import sync_playwright
+    want = _chan(chan)
+    _seed_profile(chan)
     with sync_playwright() as p:
-        ctx = _context(p, headless=False)
+        ctx = _context(p, headless=False, chan=chan)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(STUDIO, wait_until="domcontentloaded")
+        # если аккаунт уже вошёл, Studio сама переключится на канал по ссылке (у владельца есть к нему доступ)
+        page.goto(f"{STUDIO}/channel/{want['id']}", wait_until="domcontentloaded")
         if cfg.YT_EMAIL and not _logged_in(page):
             # почта уже подставлена — печатать почти ничего не нужно: «Далее» и подтверждение на телефоне
             from urllib.parse import quote
             page.goto("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&hl=ru"
                       f"&Email={quote(cfg.YT_EMAIL)}&login_hint={quote(cfg.YT_EMAIL)}"
-                      f"&continue={quote(STUDIO)}", wait_until="domcontentloaded")
+                      f"&continue={quote(STUDIO + '/channel/' + want['id'])}", wait_until="domcontentloaded")
         t0 = time.time()
-        logged = 0.0
+        checked = 0.0
         while time.time() - t0 < timeout:
-            urls = [pg.url for pg in ctx.pages]   # вход мог пройти в другой вкладке
-            if any("studio.youtube.com" in u and "/channel/" in u for u in urls):
-                time.sleep(3)
-                name = _channel_name(ctx)
-                ctx.close()
-                return True, name or "канал подключён"
-            if _has_cookies(ctx):
-                logged = logged or time.time()
-                # вход уже есть: даём минуту выбрать канал в окне, потом проверяем Studio сами
-                if time.time() - logged > 60:
-                    name = _channel_name(ctx)
-                    ctx.close()
-                    return True, name or NO_CHANNEL
+            try:
+                if not ctx.pages:   # окно закрыли руками
+                    break
+                # раз в 20 с: вход есть → какой канал Studio открывает по умолчанию? Нужный — готово.
+                # Не тот — ждём дальше: владелец переключает канал через аватар.
+                if time.time() - checked > 20 and _has_cookies(ctx):
+                    checked = time.time()
+                    if _channel_id(ctx) == want["id"]:
+                        ctx.close()
+                        return True, want["name"]
+            except Exception as e:
+                log.warning("login_window: %s", str(e)[:200])
             time.sleep(2)
-        ctx.close()
-        return False, "не дождался входа (15 минут)"
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        return False, f"не дождался, пока откроется Studio канала «{want['name']}» (15 минут)"
 
 
-def status() -> tuple[bool, str]:
+def _channel_id(ctx) -> str:
+    """ID канала, который Studio открывает в этом профиле по умолчанию; пусто — не открыла."""
+    page = ctx.new_page()
+    try:
+        page.goto(STUDIO, wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_url(CHAN_RE, timeout=40000)
+        except Exception:
+            LAST_URL["url"] = page.url
+            return ""
+        return _page_channel(page)
+    except Exception:
+        return ""
+    finally:
+        page.close()
+
+
+def status(chan: str = "game") -> tuple[bool, str]:
     from playwright.sync_api import sync_playwright
-    if not PROFILE.exists() and not (PROFILE.parent / "yt-profile-chromium").exists():
+    want = _chan(chan)
+    if not any(pr.exists() for pr in _profiles(chan)):
         return False, "вход не выполнен"
     with sync_playwright() as p:
-        ctx = _context(p, headless=True)
+        ctx = _context(p, headless=True, chan=chan)
         try:
             if not _has_cookies(ctx):
                 return False, "вход не выполнен"
-            name = _channel_name(ctx)
-            return True, name or f"{NO_CHANNEL} (Studio остановилась на {LAST_URL['url'][:80]})"
+            cid = _channel_id(ctx)
+            if cid == want["id"]:
+                return True, want["name"]
+            if not cid:
+                return False, f"{no_channel(chan)} (Studio остановилась на {LAST_URL['url'][:80]})"
+            return False, f"выбран чужой канал {cid}. " + no_channel(chan)
         finally:
             ctx.close()
 
@@ -199,20 +271,29 @@ def _type_box(page, sel: str, text: str):
 
 
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
-           shot_dir: Path | None = None) -> dict:
+           shot_dir: Path | None = None, chan: str = "game") -> dict:
     """{'ok', 'url', 'error', 'shot', 'private_fallback'}"""
     from playwright.sync_api import sync_playwright
+    want = _chan(chan)
     shot_dir = shot_dir or (cfg.DATA_DIR / "yt-shots")
     shot_dir.mkdir(parents=True, exist_ok=True)
     res = {"ok": False, "url": "", "error": "", "shot": None, "private_fallback": False}
     with sync_playwright() as p:
-        ctx = _context(p, headless=True)
+        ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
             page.goto(UPLOAD, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
             if not _logged_in(page) or not _has_cookies(ctx):
-                raise RuntimeError("не выполнен вход в YouTube — нажми «Войти» в меню публикации")
+                raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации")
+            try:   # youtube.com/upload переводит в Studio выбранного канала: /channel/UC…/videos/upload
+                page.wait_for_url(CHAN_RE, timeout=60000)
+            except Exception:
+                pass
+            got = _page_channel(page)
+            if got != want["id"]:
+                raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
+                                   f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))
             page.locator("input[type=file]").first.set_input_files(str(path))
             _type_box(page, "#title-textarea #textbox", title[:100])
             try:
