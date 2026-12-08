@@ -172,6 +172,30 @@ def no_channel(chan: str) -> str:
 NO_CHANNEL = no_channel("game")   # для старого кода
 
 
+VERIFY_RE = re.compile(r"Подтверждение личности|подтвердите личность|Verify it.s you|confirm it.s you", re.I)
+
+
+def _verify_flag(chan: str) -> Path:
+    return cfg.DATA_DIR / f"yt-verify-{chan}.txt"
+
+
+def needs_verify(chan: str = "game") -> bool:
+    return _verify_flag(chan).exists()
+
+
+def _verify_visible(page) -> bool:
+    try:
+        return bool(VERIFY_RE.search(page.locator("body").inner_text(timeout=3000)))
+    except Exception:
+        return False
+
+
+def verify_msg(chan: str) -> str:
+    return (f"Google просит подтвердить личность для канала «{_chan(chan)['name']}». Загрузки на этот канал "
+            "поставлены на паузу, чтобы не злить YouTube. Нажми «🔑 Войти» для этого канала: на ПК откроется окно "
+            "загрузки, нажми там «Далее» и подтверди (пароль или телефон). После этого бот продолжит сам.")
+
+
 def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
     """Открывает окно на ПК: владелец входит в Google и выбирает канал, бот ждёт до timeout секунд.
     Успех — только когда в Studio открыт именно нужный канал (по его ID)."""
@@ -189,6 +213,24 @@ def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
             page.goto("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&hl=ru"
                       f"&Email={quote(cfg.YT_EMAIL)}&login_hint={quote(cfg.YT_EMAIL)}"
                       f"&continue={quote(STUDIO + '/channel/' + want['id'])}", wait_until="domcontentloaded")
+        if needs_verify(chan):   # Google просил подтвердить личность — открываем загрузку, там всплывёт окно
+            page.goto(UPLOAD, wait_until="domcontentloaded")
+            t0, seen = time.time(), False
+            while time.time() - t0 < timeout and ctx.pages:
+                vis = _verify_visible(page) or "accounts.google.com" in page.url
+                seen = seen or vis
+                # окно проверки было и пропало (или не появилось за минуту) — проверка пройдена
+                if (seen and not vis and "upload" in page.url) or (not seen and time.time() - t0 > 60):
+                    _verify_flag(chan).unlink(missing_ok=True)
+                    time.sleep(3)
+                    ctx.close()
+                    return True, f"{want['name']}: личность подтверждена, загрузки продолжатся"
+                time.sleep(2)
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            return False, "не дождался подтверждения личности (15 минут)"
         t0 = time.time()
         checked = 0.0
         while time.time() - t0 < timeout:
@@ -278,6 +320,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
     shot_dir = shot_dir or (cfg.DATA_DIR / "yt-shots")
     shot_dir.mkdir(parents=True, exist_ok=True)
     res = {"ok": False, "url": "", "error": "", "shot": None, "private_fallback": False}
+    if needs_verify(chan):   # пока владелец не подтвердил личность — даже не открываем браузер
+        res["error"] = verify_msg(chan)
+        return res
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
@@ -346,6 +391,10 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             res["ok"] = True
         except Exception as e:
             res["error"] = str(e)[:300]
+            if _verify_visible(page):
+                _verify_flag(chan).write_text(time.strftime("%Y-%m-%d %H:%M"))
+                res["error"] = verify_msg(chan) + (" Это видео осталось черновиком в Studio — "
+                                                   "его можно удалить или опубликовать вручную.")
             shot = shot_dir / f"fail_{int(time.time())}.png"
             try:
                 page.screenshot(path=str(shot), full_page=False)

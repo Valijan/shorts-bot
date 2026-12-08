@@ -1098,6 +1098,13 @@ async def on_ytlogin(c: CallbackQuery):
     chan = c.data.split(":", 1)[1] if ":" in c.data else "game"
     name = ytupload._chan(chan)["name"]
     await c.answer()
+    if ytupload.needs_verify(chan):
+        await c.message.answer(f"🔑 На ПК открывается окно загрузки YouTube для «{name}» (зайди через AnyDesk). "
+                               "Когда появится «Подтверждение личности» — нажми «Далее» и подтверди пароль или код "
+                               "с телефона. Окно закроется само. Жду до 15 минут.")
+        ok, info = await asyncio.to_thread(ytupload.login_window, chan)
+        await c.message.answer(f"✅ {html.escape(info)}" if ok else f"❌ {html.escape(info)}")
+        return
     await c.message.answer(f"🔑 На ПК открывается окно YouTube Studio для канала «{name}» (зайди через AnyDesk).\n"
                            "Если откроется другой канал — нажми на аватар справа вверху → «Сменить аккаунт» → "
                            f"«{name}». Если просит вход — войди в Google сам. Жду до 15 минут.")

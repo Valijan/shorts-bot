@@ -179,8 +179,13 @@ async def publish(bot: Bot, cid: str, chat: int):
     if failed:
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
-        await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — можно повторить кнопкой.",
-                            reply_markup=B.yt_kb(cid, meta["adult"]))
+        markup = B.yt_kb(cid, meta["adult"])
+        if "yt" in failed and ytupload.needs_verify(chan):
+            markup = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🔑 Подтвердить личность (окно на ПК)",
+                                                                callback_data=f"ytlogin:{chan}")]]
+                                          + markup.inline_keyboard)
+        await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — после подтверждения повтори кнопкой.",
+                            reply_markup=markup)
     else:
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
