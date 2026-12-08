@@ -98,6 +98,46 @@ def split_scene(c, segments, cuts):
     return parts
 
 
+# Настроение музыки без ИИ (ИИ перегружен или ответил не то): по словам сцены и её «энергии».
+MOOD_WORDS = {
+    "action": re.compile(r"стреля|огонь|беги|бежим|взрыв|ложись|драк|гони|погон|быстрее|вали|автомат|"
+                         r"shoot|fire|run|go go|move|get down", re.I),
+    "tension": re.compile(r"убь|убью|убить|пистолет|ствол|деньг|долг|сделк|кто ты|не двигай|тихо|молчи|"
+                          r"угрож|предат|мафи|бандит|полиц|фсб|провер|ловушк|опасн|миллион|доллар|выбор|"
+                          r"авторитет|чужак|заложник|kill|gun|money|deal|police", re.I),
+    "sad": re.compile(r"умер|умерл|смерт|похорон|прости|плач|сл[её]з|прощай|больниц|мама|одинок|"
+                      r"потерял|скучаю|не уходи|sorry|goodbye|died|miss you", re.I),
+    "calm": re.compile(r"спасибо|красив|отдых|улыб|смешн|доброе утро|thank|beautiful", re.I),
+}
+
+
+def _z(arr, a, b):
+    """Насколько участок [a, b) громче/динамичнее всего видео (z-оценка среднего)."""
+    x = np.asarray(arr, dtype=float)
+    if x.size < 4:
+        return 0.0
+    seg = x[int(max(0, a)):int(max(a + 1, b))]
+    sd = float(x.std()) or 1.0
+    return float((seg.mean() - x.mean()) / sd) if seg.size else 0.0
+
+
+def guess_mood(A, a, b) -> str:
+    text = " ".join(w for _, _, w in _words_in(A["segments"], a, b))
+    sc = {m: float(len(rx.findall(text))) for m, rx in MOOD_WORDS.items()}
+    sc["calm"] *= 0.3   # «спасибо», «красиво» звучат в любом разговоре — спокойствие решает в основном тишина
+    energy = (_z(A.get("loud", []), a, b) + _z(A.get("motion", []), a, b)) / 2
+    if energy > 0.6:
+        sc["action"] += 2.0
+    elif energy > 0.2:
+        sc["tension"] += 1.0
+    words_per_min = len(text.split()) / max(1.0, (b - a) / 60)
+    if energy < -0.4 and words_per_min < 60:
+        sc["calm"] += 1.5
+    order = ("tension", "action", "sad", "calm")   # при равенстве — более «киношное» настроение
+    best = max(order, key=lambda m: (sc[m], -order.index(m)))
+    return best if sc[best] >= 1.0 else "drama"
+
+
 def movie_parts(clips, A, st):
     """Режет сцены на части и подбирает к каждой части крючок, а к сцене — настроение музыки."""
     out, scenes = [], []
@@ -125,6 +165,9 @@ def movie_parts(clips, A, st):
         m = meta[i] if i < len(meta) and isinstance(meta[i], dict) else {}
         hooks = m.get("hooks") or []
         mood = m.get("mood") if m.get("mood") in fx.MOODS else ""
+        if not mood:   # ИИ не ответил — подбираем сами, а не случайный трек
+            mood = guess_mood(A, ps[0]["start"], ps[-1]["end"])
+        log.info("movie music mood: %s (%s)", mood, "ИИ" if m.get("mood") in fx.MOODS else "по словам и энергии")
         for k, p in enumerate(ps):
             hook = hooks[k] if k < len(hooks) and hooks[k] else ""
             if not hook:
@@ -539,7 +582,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
              "part": c.get("part", 0), "parts": c.get("parts", 1), "series": c.get("series", ""),
              "end": c.get("orig_end", c["end"]),
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
-             "text": c.get("text", ""), "mood": c.get("mood"),
+             "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": MOVIE_W if movie else 1080, "h": MOVIE_H if movie else 1920,
              "film": st.get("film") or A.get("src_title", "")}
         if on_clip:
