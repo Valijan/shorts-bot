@@ -32,6 +32,7 @@ PLAT_NAMES = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram"}
 SLOTS = {"now": [], "3": [12, 16, 20], "5": [10, 13, 16, 19, 22]}
 SCHED_LABELS = {"now": "сразу", "3": "3 раза в день", "5": "5 раз в день"}
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
+RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
 PUBLOG = cfg.DATA_DIR / "publog.jsonl"
 SCHED_STATE = cfg.DATA_DIR / "sched_state.txt"
 AWAIT: dict[int, str] = {}          # ждём от пользователя текст: ник стримера, ссылку на канал, ник на видео
@@ -108,9 +109,25 @@ def q_counts() -> str:
     return " · ".join(f"{B.CHAN_ICON[ch]} {sum(1 for c, _ in q if B.yt_chan(c) == ch)}" for ch in B.CHAN_ICON)
 
 
+def _retry_load() -> list:
+    try:
+        return json.loads(RETRYQ.read_text())
+    except Exception:
+        return []
+
+
 async def scheduler(bot: Bot):
     while True:
         await asyncio.sleep(60)
+        try:   # отложенные из-за лимита — когда время пришло, снова в публикацию (по одному в минуту)
+            rq = _retry_load()
+            due = [x for x in rq if x[2] <= time.time()]
+            if due:
+                rq.remove(due[0])
+                RETRYQ.write_text(json.dumps(rq))
+                await B.YTQ.put((due[0][0], due[0][1]))
+        except Exception:
+            log.exception("retry queue")
         try:
             slots = SLOTS.get(B.get_global().get("sched", "now")) or []
             q = _q()
@@ -157,7 +174,7 @@ async def publish(bot: Bot, cid: str, chat: int):
     names = ", ".join(PLAT_NAMES[p] for p in plats)
     msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
                                        f"({ytupload.CHANNELS[chan]['name']})…")
-    lines, failed = [], []
+    lines, failed, limited = [], [], 0.0
     for p in plats:
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
@@ -173,9 +190,17 @@ async def publish(bot: Bot, cid: str, chat: int):
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
         else:
             failed.append(p)
-            lines.append(f"❌ {PLAT_NAMES[p]}: {html.escape(res['error'])}")
-            if res.get("shot"):
+            limited = res.get("limit") or limited
+            lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(res['error'])}")
+            if res.get("shot") and not res.get("limit"):
                 await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
+    if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
+        meta["only"] = failed
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        rq = [x for x in _retry_load() if x[0] != cid] + [[cid, chat, limited + 60]]
+        RETRYQ.write_text(json.dumps(rq))
+        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Отложенных клипов: {len(rq)}.")
+        return
     if failed:
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))

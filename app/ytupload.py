@@ -5,6 +5,7 @@
 загружаем приватно, чтобы ничего не нарушить. При любой ошибке сохраняем скриншот для владельца.
 """
 import logging
+import json
 import re
 import shutil
 import time
@@ -190,6 +191,33 @@ def _verify_visible(page) -> bool:
         return False
 
 
+LIMIT_RE = re.compile(r"Загрузка недоступна|через 24 час|daily upload limit|Upload limit", re.I)
+LIMIT_HOURS = 24
+
+
+def _limit_flag(chan: str) -> Path:
+    return cfg.DATA_DIR / f"yt-limit-{chan}.txt"
+
+
+def limit_until(chan: str = "game") -> float:
+    """До какого времени (unix) канал упёрся в суточный лимит загрузок; 0 — лимита нет."""
+    try:
+        t = float(_limit_flag(chan).read_text())
+    except Exception:
+        return 0.0
+    if t <= time.time():
+        _limit_flag(chan).unlink(missing_ok=True)
+        return 0.0
+    return t
+
+
+def limit_msg(chan: str) -> str:
+    t = time.strftime("%d.%m %H:%M", time.localtime(limit_until(chan) or time.time() + LIMIT_HOURS * 3600))
+    return (f"Канал «{_chan(chan)['name']}» упёрся в суточный лимит загрузок YouTube (у неподтверждённых каналов "
+            f"он маленький). Клип отложен — бот сам загрузит его после {t}. Чтобы лимит стал больше, подтверди "
+            "канал по телефону: youtube.com/verify (войди в аккаунт этого канала).")
+
+
 def verify_msg(chan: str) -> str:
     return (f"Google просит подтвердить личность для канала «{_chan(chan)['name']}». Загрузки на этот канал "
             "поставлены на паузу, чтобы не злить YouTube. Нажми «🔑 Войти» для этого канала: на ПК откроется окно "
@@ -323,6 +351,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
     if needs_verify(chan):   # пока владелец не подтвердил личность — даже не открываем браузер
         res["error"] = verify_msg(chan)
         return res
+    if limit_until(chan):    # суточный лимит — ждём, не дёргаем YouTube
+        res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
+        return res
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
@@ -391,7 +422,18 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             res["ok"] = True
         except Exception as e:
             res["error"] = str(e)[:300]
-            if _verify_visible(page):
+            try:
+                body = page.locator("body").inner_text(timeout=3000)
+            except Exception:
+                body = ""
+            if LIMIT_RE.search(body):
+                _limit_flag(chan).write_text(str(time.time() + LIMIT_HOURS * 3600 + 600))
+                res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
+                try:   # закрываем окно загрузки, чтобы в Studio не копились пустые черновики
+                    _click_first(page, ["#close-button", "ytcp-button#close-button"], 3000)
+                except Exception:
+                    pass
+            elif _verify_visible(page):
                 _verify_flag(chan).write_text(time.strftime("%Y-%m-%d %H:%M"))
                 res["error"] = verify_msg(chan) + (" Это видео осталось черновиком в Studio — "
                                                    "его можно удалить или опубликовать вручную.")
@@ -419,6 +461,14 @@ def cleanup_old(outbox: Path, days: int = 3):
     if not outbox.exists():
         return
     cutoff = time.time() - days * 86400
+    keep = set()   # отложенные из-за лимита YouTube и стоящие в расписании клипы не удаляем
+    for q in ("pubretry.json", "pubqueue.json"):
+        try:
+            keep |= {x[0] for x in json.loads((cfg.DATA_DIR / q).read_text())}
+        except Exception:
+            pass
     for f in outbox.iterdir():
+        if f.stem in keep:
+            continue
         if f.stat().st_mtime < cutoff:
             f.unlink(missing_ok=True) if f.is_file() else shutil.rmtree(f, ignore_errors=True)
