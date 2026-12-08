@@ -177,6 +177,27 @@ def movie_parts(clips, A, st):
     return out
 
 
+def cap_film(clips, st):
+    """Защита от страйков: из одного фильма — не больше kino_cap минут (по умолчанию 5).
+    Выкладывать фильм целиком «по частям» — самый частый повод для жалобы правообладателя.
+    Сцены берём по порядку и целиком; последнюю, если не влезает, — только первые части."""
+    cap = float(st.get("kino_cap", 5) or 0) * 60
+    if not cap:
+        return clips
+    out, total = [], 0.0
+    for c in clips:
+        d = c["end"] - c["start"]
+        if total + d > cap and out:
+            if c.get("part", 1) == 1:   # новая сцена уже не влезает — дальше не берём
+                break
+            continue                     # хвост текущей сцены не влезает
+        out.append(c)
+        total += d
+    if len(out) < len(clips):
+        log.info("kino cap: оставил %d из %d клипов (%.0f с, лимит %.0f с)", len(out), len(clips), total, cap)
+    return out
+
+
 def lengths_for(st):
     key = st.get("length", "auto")
     if key == "auto":
@@ -479,9 +500,10 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
     if content in GAMES and st.get("mode", "auto") == "auto":
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
-        st = {**st, **MOVIE_FORCE}
+        st = {**st, **MOVIE_FORCE, "review": "on" if st.get("kino_review") == "on" else "off"}
         if st.get("movie_parts", "on") == "on":
             clips = movie_parts(clips, A, st)
+        clips = cap_film(clips, st)
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
     lb = A.get("letterbox") if movie else None
     if lb:   # дальше работаем с картинкой без чёрных полос

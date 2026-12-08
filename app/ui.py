@@ -116,9 +116,75 @@ def _retry_load() -> list:
         return []
 
 
+CLAIMS = cfg.DATA_DIR / "yt-claims.json"
+
+
+async def _quiet_watch(bot: Bot):
+    """Ежедневная проверка: сообщение только если есть новые заявки или страйк."""
+    try:
+        before = json.loads(CLAIMS.read_text()) if CLAIMS.exists() else {}
+    except Exception:
+        before = {}
+    chat = B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+    paused_before = {c for c in ytupload.CHANNELS if ytupload.paused(c)}
+
+    class _Mute:   # копим текст, отправляем сами только при тревоге
+        async def send_message(self, *a, **k):
+            pass
+    text = await copyright_watch(_Mute(), chat)
+    try:
+        after = json.loads(CLAIMS.read_text())
+    except Exception:
+        after = {}
+    new_pause = {c for c in ytupload.CHANNELS if ytupload.paused(c)} - paused_before
+    if chat and (new_pause or any(after.get(c, 0) > before.get(c, 0) for c in after)):
+        await bot.send_message(chat, text)
+
+
+async def copyright_watch(bot: Bot, chat: int = 0) -> str:
+    """Проверка заявок и страйков по всем каналам. При страйке — пауза загрузок на этот канал."""
+    try:
+        last = json.loads(CLAIMS.read_text())
+    except Exception:
+        last = {}
+    chat = chat or B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+    lines, alert = [], False
+    for chan, ch in ytupload.CHANNELS.items():
+        r = await asyncio.to_thread(ytupload.copyright_check, chan)
+        if not r["ok"]:
+            lines.append(f"⚠️ {ch['name']}: не проверил ({html.escape(r['error'])})")
+            continue
+        new = r["claims"] - last.get(chan, r["claims"])   # первая проверка — только запоминаем
+        last[chan] = r["claims"]
+        if r["strike"]:
+            alert = True
+            ytupload.set_pause(chan, "в Studio найдено предупреждение за авторские права")
+            lines.append(f"🛑 {ch['name']}: похоже на СТРАЙК. Загрузки на этот канал остановлены. Открой Studio → "
+                         "«Авторские права» и посмотри, какое видео и от кого. Не загружай этот фильм снова.")
+        elif new > 0:
+            alert = True
+            lines.append(f"⚠️ {ch['name']}: новых заявок Content ID: {new} (всего {r['claims']}). Это ещё не страйк: "
+                         "обычно правообладатель просто забирает доход с ролика. Но этот фильм лучше больше не резать.")
+        else:
+            lines.append(f"✅ {ch['name']}: страйков нет, заявок Content ID: {r['claims']}")
+    CLAIMS.write_text(json.dumps(last))
+    text = "🛡 <b>Авторские права</b>\n" + "\n".join(lines)
+    if chat:
+        await bot.send_message(chat, text)
+    return text
+
+
 async def scheduler(bot: Bot):
     while True:
         await asyncio.sleep(60)
+        try:   # раз в день в 10:00 — проверка авторских прав; пишем только если что-то нашлось
+            n = now_local()
+            f = cfg.DATA_DIR / "yt-claims-day.txt"
+            if n.hour == 10 and (f.read_text() if f.exists() else "") != n.strftime("%Y-%m-%d"):
+                f.write_text(n.strftime("%Y-%m-%d"))
+                asyncio.create_task(_quiet_watch(bot))
+        except Exception:
+            log.exception("copyright daily")
         try:   # отложенные из-за лимита — когда время пришло, снова в публикацию (по одному в минуту)
             rq = _retry_load()
             due = [x for x in rq if x[2] <= time.time()]
@@ -400,8 +466,14 @@ def stats_view_sync():
             f"🗓 Ждут публикации по расписанию: {q_counts()}\n\n"
             "📤 Выложено:\n" + ("\n".join(lines) or "• пока ничего") + "\n\n"
             f"📺 Канал YouTube: {_channel_stats()}")
-    return text, kb([Btn(text="🔄 Обновить", callback_data="ui:stats_r"),
-                     Btn(text="🔗 Указать канал", callback_data="ui:chan")], [back()])
+    pz = [(c, ytupload.paused(c)) for c in ytupload.CHANNELS]
+    text += "".join(f"\n🛑 {ytupload.CHANNELS[c]['name']}: загрузки на паузе — {html.escape(r)}" for c, r in pz if r)
+    rows = [[Btn(text="🔄 Обновить", callback_data="ui:stats_r"),
+             Btn(text="🔗 Указать канал", callback_data="ui:chan")],
+            [Btn(text="🛡 Проверить авторские права", callback_data="ui:cr")]]
+    rows += [[Btn(text=f"▶️ Снять паузу: {ytupload.CHANNELS[c]['name']}", callback_data=f"ui:unpause:{c}")]
+             for c, r in pz if r]
+    return text, kb(*rows, [back()])
 
 
 GAME_PRESETS = (("mlbb", "⚔️ MLBB"), ("pubg", "🔫 PUBG"), ("movie", "🎥 Фильм"), ("talk", "🎙 Разговор"))
@@ -415,6 +487,9 @@ def set_view(uid: int):
             "<b>Шт.</b> — сколько шортсов делать из одного видео.\n"
             "<b>Субтитры</b> — на каком языке подписывать речь в клипе.\n"
             "<b>Ник на видео</b> — твой @ник поверх клипа (защита от перезаливов).\n"
+            "<b>🎥 Кино: защита</b> — сколько минут максимум брать из одного фильма (целый фильм «по частям» — "
+            "главная причина страйков) и свой ИИ-комментарий с озвучкой поверх клипа: так ролик становится "
+            "вашим разбором, а не перезаливом.\n"
             "<b>Речь</b> — «быстро»: бот сначала находит яркие места по звуку и движению и распознаёт "
             "речь только в них (в разы быстрее); «всё видео» — дольше, но ничего не пропустит.\n\n"
             f"Ник сейчас: {html.escape(st['mark']) or 'нет'}")
@@ -425,7 +500,11 @@ def set_view(uid: int):
             for t, v in (("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Как в видео", "orig"), ("Нет", "none"))]
     asr = [Btn(text=("✅ " if st.get("asr", "fast") == k else "") + t, callback_data=f"ui:s:asr:{k}")
            for k, t in (("fast", "⚡ Речь: быстро"), ("full", "Речь: всё видео"))]
-    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:], asr,
+    cap = [Btn(text=("✅ " if int(st.get("kino_cap", 5) or 0) == n else "") + (f"Фильм: ≤{n} мин" if n else "без лимита"),
+               callback_data=f"ui:s:kino_cap:{n}") for n in (3, 5, 10, 0)]
+    rev = [Btn(text=("✅ " if st.get("kino_review", "off") == v else "") + t, callback_data=f"ui:s:kino_review:{v}")
+           for v, t in (("off", "Комментарий: выкл"), ("on", "🎙 Комментарий: вкл"))]
+    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:], asr, cap[:2], cap[2:], rev,
                     [Btn(text="✏️ Изменить ник на видео", callback_data="ui:mark")],
                     [Btn(text="🔧 Все настройки (для опытных)", callback_data="menu:root")], [back()])
 
@@ -548,6 +627,15 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await c.answer("Считаю…")
         await show(c, await asyncio.to_thread(stats_view_sync))
         return
+    elif act == "cr":
+        await c.answer("Проверяю Studio, это около минуты…")
+        await copyright_watch(bot, c.message.chat.id)
+        return
+    elif act == "unpause":
+        ytupload.set_pause(parts[2], "")
+        await c.answer("Пауза снята")
+        await show(c, await asyncio.to_thread(stats_view_sync))
+        return
     elif act == "chan":
         AWAIT[uid] = "chan"
         await c.message.answer("Пришли ссылку на свой YouTube-канал или @ник канала.")
@@ -562,7 +650,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, set_view(uid))
     elif act == "s":
         key, val = parts[2], parts[3]
-        B.set_setting(uid, key, int(val) if key == "clips" else val)
+        B.set_setting(uid, key, int(val) if key in ("clips", "kino_cap") else val)
         await show(c, cut_view(uid) if key == "confirm" else set_view(uid))
     elif act == "mark":
         AWAIT[uid] = "mark"

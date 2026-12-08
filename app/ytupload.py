@@ -218,6 +218,56 @@ def limit_msg(chan: str) -> str:
             "канал по телефону: youtube.com/verify (войди в аккаунт этого канала).")
 
 
+def _pause_flag(chan: str) -> Path:
+    return cfg.DATA_DIR / f"yt-pause-{chan}.txt"
+
+
+def paused(chan: str = "game") -> str:
+    """Причина паузы канала (страйк за авторские права) или пусто."""
+    f = _pause_flag(chan)
+    return f.read_text(encoding="utf-8") if f.exists() else ""
+
+
+def set_pause(chan: str, reason: str = ""):
+    if reason:
+        _pause_flag(chan).write_text(reason, encoding="utf-8")
+    else:
+        _pause_flag(chan).unlink(missing_ok=True)
+
+
+CLAIM_RE = re.compile(r"Авторские права|Заявка Content ID|Copyright claim|Copyright", re.I)
+STRIKE_RE = re.compile(r"предупреждени\w* о нарушении авторских прав|copyright strike|удален\w* по жалобе|"
+                       r"takedown", re.I)
+
+
+def copyright_check(chan: str = "game") -> dict:
+    """Смотрит Studio канала: сколько роликов с отметкой «Авторские права» (заявки Content ID)
+    и нет ли предупреждений (страйков). {'ok', 'claims', 'strike', 'error'}"""
+    from playwright.sync_api import sync_playwright
+    want = _chan(chan)
+    res = {"ok": False, "claims": 0, "strike": False, "error": ""}
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            texts = []
+            for path in ("videos/short", "videos/upload", ""):   # Shorts, длинные видео, главная (там страйки)
+                page.goto(f"{STUDIO}/channel/{want['id']}/{path}", wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(7000)
+                if "accounts.google.com" in page.url:
+                    raise RuntimeError("не выполнен вход")
+                texts.append(page.locator("body").inner_text(timeout=10000))
+            res["claims"] = sum(len(re.findall(r"^\s*(Авторские права|Copyright)\s*$", tx, re.M | re.I))
+                                for tx in texts[:2])
+            res["strike"] = any(STRIKE_RE.search(tx) for tx in texts)
+            res["ok"] = True
+        except Exception as e:
+            res["error"] = str(e)[:200]
+        finally:
+            ctx.close()
+    return res
+
+
 def verify_msg(chan: str) -> str:
     return (f"Google просит подтвердить личность для канала «{_chan(chan)['name']}». Загрузки на этот канал "
             "поставлены на паузу, чтобы не злить YouTube. Нажми «🔑 Войти» для этого канала: на ПК откроется окно "
@@ -350,6 +400,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
     res = {"ok": False, "url": "", "error": "", "shot": None, "private_fallback": False}
     if needs_verify(chan):   # пока владелец не подтвердил личность — даже не открываем браузер
         res["error"] = verify_msg(chan)
+        return res
+    if paused(chan):         # страйк за авторские права — владелец разбирается, бот ничего не грузит
+        res["error"] = f"загрузки на «{want['name']}» на паузе: {paused(chan)}. Снять паузу — в 📊 Статистике."
         return res
     if limit_until(chan):    # суточный лимит — ждём, не дёргаем YouTube
         res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
