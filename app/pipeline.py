@@ -27,6 +27,112 @@ MOVIE_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate",
              "-bufsize", "4000k"]
 MOVIE_POST = "unsharp=5:5:0.45:5:5:0,vignette=angle=PI/5"
 
+# Сцену фильма выдаём сериалом из 3–4 частей примерно по 30 с (режем по смене плана или паузе в речи).
+PART_TARGET, PART_LO, PART_HI, PART_MAX = 30.0, 25.0, 40.0, 60.0
+PART_MIN = 15.0   # короче — не отдельная часть, а хвост предыдущей
+
+
+def _words_in(segments, a, b):
+    return sorted((w["s"], w["e"], w["w"]) for s in segments for w in (s.get("words") or [])
+                  if w["e"] > a and w["s"] < b)
+
+
+def _split_points(words, cuts, a, b):
+    """Кандидаты на границу части: (время, вес). Смена плана — лучше всего, пауза после точки — тоже."""
+    def in_word(t):
+        return any(ws + 0.05 < t < we - 0.05 for ws, we, _ in words)
+    pts = []
+    for x in cuts:
+        if a + PART_MIN < x < b - PART_MIN and not in_word(x):
+            pts.append((x, 3.0))
+    for (s1, e1, w1), (s2, _, _) in zip(words, words[1:]):
+        gap = s2 - e1
+        if gap >= 0.35 and a + PART_MIN < e1 < b - PART_MIN:
+            sentence = w1.strip()[-1:] in ".!?…"
+            pts.append((e1 + min(gap / 2, 0.4), 1.0 + min(gap, 1.5) + (1.5 if sentence else 0.0)))
+    return pts
+
+
+def split_scene(c, segments, cuts):
+    """Одна сцена → список частей. Короткая сцена (до ~45 с) остаётся целой."""
+    a, b = c["start"], c["end"]
+    L = b - a
+    n = max(1, min(4, round(L / PART_TARGET)))
+    n = max(n, int(np.ceil(L / PART_MAX)))
+    if n == 1 or L < 2 * PART_LO:
+        return [c]
+    words = _words_in(segments, a, b)
+    pts = _split_points(words, cuts, a, b)
+    bounds, cur = [a], a
+    hi_ok = max(PART_HI, L / n + 5)   # длинная сцена на 4 части — части чуть длиннее, но ровные
+    for k in range(n - 1):
+        left = n - k
+        ideal = cur + (b - cur) / left
+        lo, hi = cur + 20.0, min(cur + PART_MAX, b - 20.0 * (left - 1))
+        best, best_sc = None, -1e9
+        for t, w in pts:
+            if not lo <= t <= hi:
+                continue
+            ln = t - cur
+            sc = w - abs(t - ideal) / 3.0 - (3.0 if not PART_LO <= ln <= hi_ok else 0.0)
+            if sc > best_sc:
+                best, best_sc = t, sc
+        if best is None:   # ни смены плана, ни паузы — не режем посреди слова
+            best = min(max(ideal, lo), hi)
+            for ws, we, _ in words:
+                if ws < best < we:
+                    best = we + 0.02
+                    break
+        if b - best < PART_MIN:
+            break
+        bounds.append(best)
+        cur = best
+    bounds.append(b)
+    if len(bounds) == 2:
+        return [c]
+    series = f"{int(a)}-{int(b)}-{abs(hash((a, b, c.get('title', '')))) % 10000:04d}"
+    parts = []
+    for k, (s, e) in enumerate(zip(bounds, bounds[1:]), 1):
+        parts.append({**c, "start": s, "end": e, "part": k, "parts": len(bounds) - 1, "series": series,
+                      "scene_title": c.get("title", "")})
+    return parts
+
+
+def movie_parts(clips, A, st):
+    """Режет сцены на части и подбирает к каждой части крючок, а к сцене — настроение музыки."""
+    out, scenes = [], []
+    for c in clips:
+        if c.get("labels") or c.get("part"):
+            out.append(c)
+            continue
+        ps = split_scene(c, A["segments"], A["cuts"])
+        scenes.append(ps)
+        out += ps
+    if not scenes:
+        return out
+    sub_lang, lang = st.get("subs", "orig"), A.get("lang")
+    title_lang = sub_lang if sub_lang in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
+    meta = []
+    if _use_llm():
+        try:
+            items = [{"title": ps[0].get("scene_title") or ps[0].get("title", ""),
+                      "parts": [" ".join(w for _, _, w in _words_in(A["segments"], p["start"], p["end"]))[:900]
+                                for p in ps]} for ps in scenes]
+            meta = ai.movie_parts_meta(items, title_lang)
+        except Exception as e:
+            log.warning("movie parts meta failed: %s", e)
+    for i, ps in enumerate(scenes):
+        m = meta[i] if i < len(meta) and isinstance(meta[i], dict) else {}
+        hooks = m.get("hooks") or []
+        mood = m.get("mood") if m.get("mood") in fx.MOODS else ""
+        for k, p in enumerate(ps):
+            hook = hooks[k] if k < len(hooks) and hooks[k] else ""
+            if not hook:
+                hook = (p.get("scene_title") or p.get("title", "")) if k == 0 else ai.PART_HOOKS[k % len(ai.PART_HOOKS)]
+            p["hook"] = str(hook)[:60]
+            p["music"] = mood
+    return out
+
 
 def lengths_for(st):
     key = st.get("length", "auto")
@@ -331,6 +437,8 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
         st = {**st, **MOVIE_FORCE}
+        if st.get("movie_parts", "on") == "on":
+            clips = movie_parts(clips, A, st)
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
     lb = A.get("letterbox") if movie else None
     if lb:   # дальше работаем с картинкой без чёрных полос
@@ -380,7 +488,8 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         lay = None if movie else _game_layout(raw, c, info, st)
         style = style_of(st, lay)
         if movie:
-            style.update(movie=True, res_h=MOVIE_H)
+            style.update(movie=True, res_h=MOVIE_H, movie_hook=c.get("hook", ""),
+                         part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "")
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
                        style=style, labels=c.get("labels"))
@@ -423,7 +532,11 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)
-        r = {"path": final, "title": c.get("title", ""), "start": c.get("orig_start", c["start"]),
+        title = c.get("title", "")
+        if c.get("parts", 1) > 1:
+            title = f"{title} | Часть {c['part']}" if title else f"Часть {c['part']}"
+        r = {"path": final, "title": title, "start": c.get("orig_start", c["start"]),
+             "part": c.get("part", 0), "parts": c.get("parts", 1), "series": c.get("series", ""),
              "end": c.get("orig_end", c["end"]),
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"),
@@ -575,6 +688,14 @@ def _finish(out, d, c, st, info, progress, i, total):
                 out = dst
         except Exception as e:
             log.warning("music failed: %s", e)
+    elif st.get("content") == "movie" and st.get("movie_music", "on") == "on":
+        # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
+        try:
+            dst = d / "music.mp4"
+            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"]):
+                out = dst
+        except Exception as e:
+            log.warning("movie music failed: %s", e)
     return out
 
 

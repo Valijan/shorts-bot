@@ -1003,6 +1003,8 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
             "content": content, "chan": chan}
+    if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
+        meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
     return {"id": cid, "mode": mode, **chk}
 

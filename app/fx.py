@@ -7,6 +7,8 @@ from .media import H, W, run
 
 MUSIC_DIR = (cfg.DATA_DIR / "music").resolve()
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+for _m in ("drama", "tension", "sad", "action", "calm"):   # папки для музыки к кино
+    (MUSIC_DIR / _m).mkdir(exist_ok=True)
 
 
 def _bumps(times, width):
@@ -78,6 +80,47 @@ def slowmo(src: Path, out: Path, at: float, has_audio=True, length=0.7, factor=2
 def music_files() -> list[Path]:
     return sorted(p for p in MUSIC_DIR.iterdir() if p.suffix.lower() in
                   (".mp3", ".m4a", ".ogg", ".wav", ".aac", ".opus", ".flac"))
+
+
+# Музыка для кино: data/music/<настроение>/ — бот берёт папку по настроению сцены.
+MOODS = ("drama", "tension", "sad", "action", "calm")
+AUDIO_EXT = (".mp3", ".m4a", ".ogg", ".wav", ".aac", ".opus", ".flac")
+
+
+def mood_files(mood: str) -> list[Path]:
+    d = MUSIC_DIR / mood
+    return sorted(p for p in d.iterdir() if p.suffix.lower() in AUDIO_EXT) if d.is_dir() else []
+
+
+def pick_mood_track(mood: str) -> Path | None:
+    """Трек из папки настроения; папка пустая/настроение неизвестно — из любой непустой папки настроений."""
+    files = mood_files(mood) if mood in MOODS else []
+    if not files:
+        files = [f for m in MOODS for f in mood_files(m)]
+    return random.choice(files).resolve() if files else None
+
+
+def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16) -> bool:
+    """Тихая музыка под сцену фильма: приглушается под речью, плавно входит и уходит. Нет треков — False."""
+    track = pick_mood_track(mood)
+    if not track:
+        return False
+    from .media import probe
+    dur = probe(src)["duration"]
+    fade = f"afade=t=in:d=1.5,afade=t=out:st={max(0.0, dur - 1.5):.2f}:d=1.5"
+    if has_audio:
+        g = (f"[1:a]aformat=channel_layouts=stereo:sample_rates=44100,volume={volume},{fade}[m];"
+             f"[0:a]aformat=channel_layouts=stereo:sample_rates=44100,asplit=2[k][o];"
+             f"[m][k]sidechaincompress=threshold=0.015:ratio=12:attack=20:release=500[d];"
+             f"[o][d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
+    else:
+        g = f"[1:a]aformat=channel_layouts=stereo,volume={volume * 2},{fade}[a]"
+    cwd = src.parent
+    (cwd / "mus.txt").write_text(g)
+    run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
+         "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name], cwd=cwd)
+    return True
 
 
 def add_music(src: Path, out: Path, has_audio=True, volume=0.22) -> bool:

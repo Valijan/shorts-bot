@@ -187,6 +187,12 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         words = [{**w, "w": censor_word(w["w"])} for w in words]
     if st.get("movie"):
         lines = [ln for ln in lines if ",Mark," in ln]   # у кино-нарезок нет плашек, только водяной знак
+        if st.get("part_label"):   # маленькая плашка «Часть 2» сверху слева — всё время
+            lines.append(f"Dialogue: 4,{_ts(0)},{_ts(dur)},Part,,0,0,0,,{_esc(st['part_label'].upper())}")
+        if st.get("movie_hook"):   # крючок в первые 2 секунды
+            txt = _esc(st["movie_hook"].replace("*", "").strip())
+            lines.append(f"Dialogue: 5,{_ts(0)},{_ts(min(dur, 2.2))},MHook,,0,0,0,,"
+                         r"{\fscx85\fscy85\t(0,120,\fscx100\fscy100)}" + txt)
         path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, st.get("res_h", 1350)))
                         + "\n",
                         encoding="utf-8")
@@ -242,6 +248,8 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
 Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,60,60,60,1
+Style: Part,{f},50,&H00FFFFFF,&H000000FF,&H40000000,&H40000000,0,0,0,0,100,100,1,0,3,12,0,7,48,48,48,1
+Style: MHook,{f},76,&H00FFFFFF,&H000000FF,&H002020E8,&H002020E8,0,0,0,0,100,100,0,0,3,16,0,8,90,90,{int(h * 0.12)},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

@@ -378,6 +378,37 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
     return clips
 
 
+# крючки для частей 2, 3, 4, если ИИ недоступен
+PART_HOOKS = ["Что будет дальше? 👀", "Смотри, что он сделал дальше 😱", "Чем всё закончится? 🤯",
+              "Развязка тебя удивит 🫡"]
+
+
+def movie_parts_meta(items: list[dict], lang: str = "ru") -> list[dict]:
+    """items: [{'title', 'parts': [текст части 1, ...]}] → [{'mood', 'hooks': [...]}] в том же порядке.
+    mood — папка музыки: drama, tension, sad, action, calm."""
+    lang_name = LANG_NAMES.get(lang, "русский")
+    body = "\n\n".join(
+        f"СЦЕНА {i + 1}: «{it['title']}»\n" + "\n".join(f"  часть {k + 1}: {t or '(без речи)'}"
+                                                     for k, t in enumerate(it["parts"]))
+        for i, it in enumerate(items))
+    prompt = f"""Ты — монтажёр кино-канала в YouTube Shorts. Каждая сцена фильма разрезана на части по ~30 секунд,
+части выходят отдельными роликами по порядку. Для каждой сцены:
+1) выбери настроение фоновой музыки — одно слово из: drama, tension, sad, action, calm;
+2) для каждой части напиши крючок — текст на экране в первые 2 секунды ({lang_name} язык, до 35 символов):
+   интрига о том, что происходит именно в этой части, без спойлера развязки, можно 1 эмодзи в конце.
+   Для частей 2+ крючок должен тянуть смотреть дальше, напр. «Он не ожидал такого ответа 😱».
+Ответь ТОЛЬКО JSON: {{"scenes":[{{"mood":"tension","hooks":["...","..."]}}]}}
+
+{body}"""
+    data = _json(llm(prompt, 1500)) or {}
+    out = []
+    for s in data.get("scenes", []):
+        if isinstance(s, dict):
+            out.append({"mood": str(s.get("mood", "")).strip().lower(),
+                        "hooks": [str(h)[:60] for h in (s.get("hooks") or []) if h]})
+    return out
+
+
 def translate(segments, target: str) -> list[dict]:
     """Переводит тексты сегментов, тайминги сохраняются."""
     out = []

@@ -75,13 +75,28 @@ def next_slot() -> str:
     return "—"
 
 
+def _meta(cid: str) -> dict:
+    try:
+        return json.loads((B.OUTBOX / f"{cid}.json").read_text())
+    except Exception:
+        return {}
+
+
 async def pub_enqueue(bot: Bot, cid: str, chat: int):
     """Одобренный клип: сразу в публикацию или в очередь по расписанию."""
     if B.get_global().get("sched", "now") == "now":
         await B.YTQ.put((cid, chat))
         return
     q = _q()
-    q.append([cid, chat])
+    pos = len(q)
+    me = _meta(cid)
+    if me.get("series"):   # часть сцены фильма встаёт перед своими более поздними частями
+        for i, (c, _) in enumerate(q):
+            o = _meta(c)
+            if o.get("series") == me["series"] and o.get("part", 0) > me.get("part", 0):
+                pos = i
+                break
+    q.insert(pos, [cid, chat])
     _q_save(q)
     chan = B.yt_chan(cid)
     n = sum(1 for c, _ in q if B.yt_chan(c) == chan)
