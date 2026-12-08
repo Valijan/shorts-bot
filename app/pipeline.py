@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, fx, gamecam, media, reframe, review, subs, outro
+from . import ai, fx, gamecam, media, reframe, review, subs
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -18,14 +18,16 @@ LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (85, 1
 # игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–2 мин, её режем на 3–4 части по ~30 с
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 
-# Нарезки фильмов: кадр 4:5 без размытого фона, родной звук без музыки и эффектов, паузы не режем.
-MOVIE_W, MOVIE_H = 1080, 1350
+# Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
+MOVIE_W, MOVIE_H = 1080, 1080
 MOVIE_FORCE = {"jumpcut": "off", "fx": "off", "music": "off", "teaser": "off", "loop": "off",
                "pbar": "off", "title": "off", "review": "off", "mode": "movie"}
 # битрейт под лимит Telegram 50 МБ: 3 минуты × (2.0 + 0.16) Мбит/с ≈ 48 МБ
 MOVIE_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "2000k",
              "-bufsize", "4000k"]
-MOVIE_POST = "unsharp=5:5:0.45:5:5:0,vignette=angle=PI/5"
+# цвет как у референса: контрастнее, холоднее (бирюзовые тени), чуть резче
+MOVIE_POST = ("eq=contrast=1.08:saturation=1.08,"
+              "colorbalance=rs=-0.03:bs=0.05:bm=0.03:rh=0.02,unsharp=5:5:0.6:5:5:0")
 
 # Сцену фильма выдаём сериалом из 3–4 частей примерно по 30 с (режем по смене плана или паузе в речи).
 PART_TARGET, PART_LO, PART_HI, PART_MAX = 30.0, 24.0, 36.0, 60.0
@@ -94,7 +96,7 @@ def split_scene(c, segments, cuts):
     parts = []
     for k, (s, e) in enumerate(zip(bounds, bounds[1:]), 1):
         parts.append({**c, "start": s, "end": e, "part": k, "parts": len(bounds) - 1, "series": series,
-                      "scene_title": c.get("title", ""), "scene_a": a, "scene_b": b})
+                      "scene_title": c.get("title", "")})
     return parts
 
 
@@ -174,27 +176,6 @@ def movie_parts(clips, A, st):
                 hook = (p.get("scene_title") or p.get("title", "")) if k == 0 else ai.PART_HOOKS[k % len(ai.PART_HOOKS)]
             p["hook"] = str(hook)[:60]
             p["music"] = mood
-    return out
-
-
-def cap_film(clips, st):
-    """Защита от страйков: из одного фильма — не больше kino_cap минут (по умолчанию 5).
-    Выкладывать фильм целиком «по частям» — самый частый повод для жалобы правообладателя.
-    Сцены берём по порядку и целиком; последнюю, если не влезает, — только первые части."""
-    cap = float(st.get("kino_cap", 5) or 0) * 60
-    if not cap:
-        return clips
-    out, total = [], 0.0
-    for c in clips:
-        d = c["end"] - c["start"]
-        if total + d > cap and out:
-            if c.get("part", 1) == 1:   # новая сцена уже не влезает — дальше не берём
-                break
-            continue                     # хвост текущей сцены не влезает
-        out.append(c)
-        total += d
-    if len(out) < len(clips):
-        log.info("kino cap: оставил %d из %d клипов (%.0f с, лимит %.0f с)", len(out), len(clips), total, cap)
     return out
 
 
@@ -500,10 +481,9 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
     if content in GAMES and st.get("mode", "auto") == "auto":
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
-        st = {**st, **MOVIE_FORCE, "review": "on" if st.get("kino_review") == "on" else "off"}
+        st = {**st, **MOVIE_FORCE}
         if st.get("movie_parts", "on") == "on":
             clips = movie_parts(clips, A, st)
-        clips = cap_film(clips, st)
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
     lb = A.get("letterbox") if movie else None
     if lb:   # дальше работаем с картинкой без чёрных полос
@@ -594,8 +574,6 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 out = pb
             except Exception as e:
                 log.warning("progress bar failed: %s", e)
-        if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
-            out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips))
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)
@@ -722,7 +700,7 @@ def _frame(raw, d, local_cuts, dur, info, st, lay=None):
 
 
 def _frame_movie(raw, d, local_cuts, dur, info):
-    """Кадр 4:5: в каждом плане камера держит лицо (плавно, без дёрганий), без размытого фона."""
+    """Кадр кино (1:1): в каждом плане камера держит лицо (плавно, без дёрганий), без размытого фона."""
     out = d / "framed.mp4"
     try:
         shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=MOVIE_W / MOVIE_H)
@@ -733,26 +711,6 @@ def _frame_movie(raw, d, local_cuts, dur, info):
     reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=MOVIE_W / MOVIE_H,
                    out_w=MOVIE_W, out_h=MOVIE_H, enc=MOVIE_ENC, post=MOVIE_POST)
     return out
-
-
-def _hero_outro(src, out, d, c, A, info, progress, i, total):
-    """Последняя часть сцены: в конце — короткий эдит про героя (крупные планы, slow-mo, бас)."""
-    a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
-    try:
-        progress(f"🎬 Эдит про героя {i}/{total}…")
-        track, first, piece = outro.plan_music()   # склейки в долю бита
-        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece)
-        if not picks:
-            log.info("hero outro: крупных планов лица не нашёл — без эдита")
-            return out
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece)
-        dst = d / "hero.mp4"
-        outro.attach(out, edit, dst, MOVIE_ENC, track, first)
-        edit.unlink(missing_ok=True)
-        return dst
-    except Exception as e:
-        log.warning("hero outro failed: %s", e)
-        return out
 
 
 def _finish(out, d, c, st, info, progress, i, total):

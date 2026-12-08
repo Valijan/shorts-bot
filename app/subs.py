@@ -197,14 +197,26 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         words = [{**w, "w": censor_word(w["w"])} for w in words]
     if st.get("movie"):
         lines = [ln for ln in lines if ",Mark," in ln]   # у кино-нарезок нет плашек, только водяной знак
-        if st.get("part_label"):   # маленькая плашка «Часть 2» сверху слева — всё время
-            lines.append(f"Dialogue: 4,{_ts(0)},{_ts(dur)},Part,,0,0,0,,{_esc(st['part_label'].upper())}")
-        if st.get("movie_hook"):   # крючок в первые 2 секунды
-            txt = _esc(no_emoji(st["movie_hook"].replace("*", "")))
-            lines.append(f"Dialogue: 5,{_ts(0)},{_ts(min(dur, 2.2))},MHook,,0,0,0,,"
-                         r"{\fscx85\fscy85\t(0,120,\fscx100\fscy100)}" + txt)
-        path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, st.get("res_h", 1350)))
-                        + "\n",
+        h = st.get("res_h", 1080)
+        bar_h = 0
+        if st.get("movie_hook"):   # белая шапка с заголовком сцены сверху — первые ~11 с, как у референса
+            txt = no_emoji(st["movie_hook"].replace("*", ""))
+            rows = _wrap2(txt, 30)
+            bar_h = 48 + 66 * len(rows)
+            end = _ts(min(dur, HEAD_SECONDS))
+            fade = r"{\fad(250,300)}"
+            lines.append(f"Dialogue: 5,{_ts(0)},{end},Head,,0,0,0,,{fade}"
+                         rf"{{\an7\pos(0,0)\p1}}m 0 0 l 1080 0 l 1080 {bar_h} l 0 {bar_h}{{\p0}}")
+            lines.append(f"Dialogue: 6,{_ts(0)},{end},HeadText,,0,0,0,,{fade}"
+                         rf"{{\an8\pos(540,22)}}" + r"\N".join(_esc(r) for r in rows))
+        if st.get("part_label"):   # маленькая плашка «Часть 2»: под шапкой, а когда шапка ушла — в углу
+            lab = _esc(st["part_label"].upper())
+            cut = min(dur, HEAD_SECONDS) if bar_h else 0.0
+            if cut:
+                lines.append(f"Dialogue: 4,{_ts(0)},{_ts(cut)},Part,,0,0,0,,{{\\an7\\pos(36,{bar_h + 24})}}{lab}")
+            if cut < dur:
+                lines.append(f"Dialogue: 4,{_ts(cut)},{_ts(dur)},Part,,0,0,0,,{{\\an7\\pos(36,36)}}{lab}")
+        path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, h)) + "\n",
                         encoding="utf-8")
         return
     one = st.get("words") == 1
@@ -228,12 +240,29 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     path.write_text(_header(st) + "\n".join(lines) + "\n", encoding="utf-8")
 
 
-# ---------- Нарезки фильмов: стиль популярных кино-каналов ----------
-# По 1–2 слова в центре кадра, узкий жирный шрифт заглавными, у каждой фразы свой яркий цвет,
-# ещё не произнесённое слово — полупрозрачное. Кадр 4:5 (1080x1350).
-MOVIE_COLORS = ["&H00FFFFFF&", "&H0000D4FF&", "&H00FFB040&", "&H003B3BFF&", "&H001E9BFF&",
-                "&H00FFE23F&", "&H0050FF7A&", "&H00FF8AD8&"]   # белый, жёлтый, голубой, красный,
-#                                                                  оранжевый, бирюзовый, зелёный, сиреневый
+# ---------- Нарезки фильмов: стиль кино-каналов-референсов ----------
+# Кадр 1:1 (1080x1080). Сверху белая шапка с чёрным заголовком первые ~11 с. Субтитры по 1–2 слова
+# заглавными чуть ниже центра, со свечением (чаще «огонь», иногда неон), следующее слово — полупрозрачное.
+HEAD_SECONDS = 11.0
+# (заливка, свечение) в формате ASS &HBBGGRR&
+GLOW_FIRE = ("&H004AD8FF&", "&H00006AFF&")   # жёлтый текст, оранжевое свечение
+GLOW_BLUE = ("&H00FFF4E0&", "&H00FF8B2E&")   # почти белый, синее свечение
+GLOW_PINK = ("&H00F5E6FF&", "&H00A43FFF&")   # почти белый, розовое свечение
+MOVIE_GLOWS = [GLOW_FIRE, GLOW_FIRE, GLOW_FIRE, GLOW_BLUE, GLOW_FIRE, GLOW_FIRE, GLOW_FIRE, GLOW_PINK]
+
+
+def _wrap2(text: str, width: int) -> list[str]:
+    """Заголовок шапки: 1 строка, если короткий, иначе 2 строки примерно поровну."""
+    text = " ".join(text.split())
+    if len(text) <= width:
+        return [text]
+    words, best, best_d = text.split(), None, 1e9
+    for i in range(1, len(words)):
+        a, b = " ".join(words[:i]), " ".join(words[i:])
+        d = max(len(a), len(b))
+        if d < best_d:
+            best, best_d = [a, b], d
+    return best or [text]
 
 
 def movie_font() -> str:
@@ -245,8 +274,8 @@ def movie_font() -> str:
 
 def _movie_header(st) -> str:
     f = movie_font()
-    h = st.get("res_h", 1350)
-    size = {"s": 84, "m": 100, "l": 116}.get(st.get("size", "m"), 100)
+    h = st.get("res_h", 1080)
+    size = {"s": 76, "m": 88, "l": 102}.get(st.get("size", "m"), 88)
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -258,20 +287,21 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
 Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,60,60,60,1
-Style: Part,{f},50,&H00FFFFFF,&H000000FF,&H40000000,&H40000000,0,0,0,0,100,100,1,0,3,12,0,7,48,48,48,1
-Style: MHook,{f},76,&H00FFFFFF,&H000000FF,&H002020E8,&H002020E8,0,0,0,0,100,100,0,0,3,16,0,8,90,90,{int(h * 0.12)},1
+Style: Part,{f},40,&H00FFFFFF,&H000000FF,&H50000000,&H50000000,0,0,0,0,100,100,1,0,3,10,0,7,36,36,36,1
+Style: Head,Arial,20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: HeadText,Arial,56,&H00000000,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
-def _movie_lines(words, dur, h: int = 1350) -> list[str]:
-    y = int(h * 0.53)   # чуть ниже центра — на уровне груди/лица, как у кино-каналов
+def _movie_lines(words, dur, h: int = 1080) -> list[str]:
+    y = int(h * 0.68)   # ниже центра, на уровне подбородка/груди — как у референса
     out = []
     chunks = _chunks_from_words(words, max_words=2, max_chars=15)
     for ci, ch in enumerate(chunks):
-        col = MOVIE_COLORS[ci % len(MOVIE_COLORS)]
+        fill, glow = MOVIE_GLOWS[ci % len(MOVIE_GLOWS)]
         nxt = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else dur
         ch_end = min(nxt, ch[-1]["e"] + 0.3)
         texts = [_esc(w["w"].upper().strip(",.")) for w in ch]
@@ -280,10 +310,20 @@ def _movie_lines(words, dur, h: int = 1350) -> list[str]:
             if w_end <= w["s"]:
                 continue
             # сказанные слова — ярко, следующее — полупрозрачное (зритель видит, что будет дальше)
-            parts = [t if i <= wi else r"{\alpha&HA0&}" + t + r"{\alpha&H00&}" for i, t in enumerate(texts)]
-            pop = r"{\fscx80\fscy80\t(0,80,\fscx100\fscy100)}" if wi == 0 else ""
-            out.append(f"Dialogue: 0,{_ts(w['s'])},{_ts(w_end)},Movie,,0,0,0,,"
-                       f"{{\\an5\\pos(540,{y})\\c{col}}}{pop}{' '.join(parts)}")
+            # следующее (ещё не сказанное) слово — полупрозрачное; у слоя свечения меняем только обводку,
+            # чтобы его заливка оставалась прозрачной
+            glow_parts = [t if i <= wi else r"{\3a&HD8&}" + t + r"{\3a&H00&}" for i, t in enumerate(texts)]
+            text_parts = [t if i <= wi else r"{\alpha&HC0&}" + t + r"{\alpha&H00&}" for i, t in enumerate(texts)]
+            pop = r"{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}" if wi == 0 else ""
+            t0, t1 = _ts(w["s"]), _ts(w_end)
+            # 1) мягкое свечение: размытая толстая обводка цвета свечения, заливка прозрачная
+            out.append(f"Dialogue: 0,{t0},{t1},Movie,,0,0,0,,"
+                       f"{{\\an5\\pos(540,{y})\\1a&HFF&\\3c{glow}\\bord14\\blur12\\shad0}}{pop}"
+                       + " ".join(glow_parts))
+            # 2) сам текст: яркая заливка и тонкая обводка того же цвета
+            out.append(f"Dialogue: 1,{t0},{t1},Movie,,0,0,0,,"
+                       f"{{\\an5\\pos(540,{y})\\c{fill}\\3c{glow}\\bord2.5\\blur1.5\\shad0}}{pop}"
+                       + " ".join(text_parts))
     return out
 
 
