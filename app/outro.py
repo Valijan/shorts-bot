@@ -1,6 +1,6 @@
-"""Эдит про героя сцены в конце клипа (как в кино-шортсах): 2 крупных плана того, кто выделился,
-замедление ×0.5, медленный наезд, контрастный «холодный» цвет, оригинальный звук обрывается —
-вступает бас/фонк, в конце затемнение.
+"""Эдит про героя сцены в конце клипа. Стиль по референсу владельца: 3 плана героя по ~2 с,
+склейки точно в долю бита, чёрно-белая картинка с высоким контрастом, виньетка, плёночное зерно,
+без замедления и зума. Оригинальный звук обрывается — вступает хип-хоп/трэп-бит, в конце затемнение.
 
 Герой = персонаж с самыми крупными планами лица в сцене (чаще всего это и есть главный в этом
 фрагменте). Ищем лица по уменьшенной копии сцены тем же детектором, что и для кадрирования.
@@ -15,10 +15,27 @@ from . import fx, media, reframe
 
 log = logging.getLogger(__name__)
 
-PIECE_SRC = 1.1      # сколько секунд оригинала на один план (после замедления ×2 → ~2.2 с)
-SLOW = 2.0
-N_SHOTS = 2
+N_SHOTS = 3
+BEATS_PER_SHOT = 3   # при ~92 BPM это ~2 с на план, как в референсе
 EDIT_DIR = fx.MUSIC_DIR / "edit"
+DEFAULT_MUSIC_URL = "https://youtu.be/AvXRRSVjtQ4"   # музыка из референса владельца
+PIECE_MAX = 2.6
+
+
+def plan_music() -> tuple[Path | None, float, float]:
+    """Трек для эдита, где в нём первая сильная доля и длина плана (BEATS_PER_SHOT долей)."""
+    track = _edit_track()
+    if not track:
+        return None, 0.0, 2.0
+    try:
+        first, beat = beat_info(track)
+    except Exception as e:
+        log.warning("beat detect failed: %s", e)
+        first, beat = 0.0, 60 / 92
+    piece = beat * BEATS_PER_SHOT
+    while piece < 1.4:
+        piece += beat
+    return track, first, min(piece, PIECE_MAX)
 
 
 def _edit_track() -> Path | None:
@@ -28,7 +45,77 @@ def _edit_track() -> Path | None:
     return random.choice(files).resolve() if files else None
 
 
-def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path) -> list[float]:
+def beat_info(track: Path) -> tuple[float, float]:
+    """(первая сильная доля, длина доли в сек.) — по огибающей громкости низких частот, без librosa."""
+    import numpy as np
+    sr = 11025
+    r = subprocess.run(["ffmpeg", "-v", "error", "-t", "30", "-i", str(track), "-ac", "1", "-ar", str(sr),
+                        "-af", "lowpass=f=180", "-f", "f32le", "-"], capture_output=True)
+    x = np.frombuffer(r.stdout, dtype=np.float32)
+    if len(x) < sr * 4:
+        return 0.0, 60 / 92
+    hop = 256
+    env = np.sqrt(np.convolve(x * x, np.ones(hop) / hop, mode="same")[::hop])
+    on = np.maximum(np.diff(env, prepend=env[0]), 0)
+    on = (on - on.mean()) / (on.std() + 1e-9)
+    fr = sr / hop
+    lags = np.arange(int(fr * 60 / 160), int(fr * 60 / 70))   # 70–160 BPM
+    ac = [float(np.dot(on[:-L], on[L:])) for L in lags]
+    beat = lags[int(np.argmax(ac))] / fr
+    first = float(np.argmax(on[: int(fr * 3)] > 2.0)) / fr if (on[: int(fr * 3)] > 2.0).any() else 0.0
+    return first, float(beat)
+
+
+def _adur(f: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def import_music(url: str = DEFAULT_MUSIC_URL, minutes: int = 12, chunk: int = 40) -> int:
+    """Скачивает звук (первые N минут) и режет на треки по chunk секунд в data/music/edit. Сколько треков."""
+    from yt_dlp import YoutubeDL
+    from yt_dlp.utils import download_range_func
+    from . import config as cfg
+    EDIT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = EDIT_DIR / "_dl"
+    tmp.mkdir(exist_ok=True)
+    opts = {"format": "ba/b", "outtmpl": str(tmp / "src.%(ext)s"), "quiet": True, "noplaylist": True,
+            "download_ranges": download_range_func([], [(0, minutes * 60)]), "force_keyframes_at_cuts": False}
+    if getattr(cfg, "YTDLP_COOKIES", "") and Path(cfg.YTDLP_COOKIES).exists():
+        opts["cookiefile"] = cfg.YTDLP_COOKIES
+    with YoutubeDL(opts) as y:
+        y.download([url])
+    src = next(iter(sorted(tmp.iterdir())), None)
+    if not src:
+        return 0
+    vid = url.rstrip("/").split("/")[-1].split("=")[-1][:11]
+    media.run(["ffmpeg", "-y", "-v", "error", "-ss", "3", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100",
+               "-c:a", "libmp3lame", "-b:a", "192k", "-f", "segment", "-segment_time", str(chunk),
+               str(EDIT_DIR / f"{vid}_%02d.mp3")])
+    import shutil
+    shutil.rmtree(tmp, ignore_errors=True)
+    for f in EDIT_DIR.glob(f"{vid}_*.mp3"):   # хвостик короче 15 с не нужен
+        if _adur(f) < 15:
+            f.unlink(missing_ok=True)
+    return len(list(EDIT_DIR.glob(f"{vid}_*.mp3")))
+
+
+def ensure_music():
+    """При старте бота: папка эдита пустая — сами качаем музыку из референса."""
+    try:
+        if not fx.mood_files("edit") if EDIT_DIR.is_dir() else True:
+            n = import_music()
+            log.info("edit music: скачал %d треков в %s", n, EDIT_DIR)
+    except Exception as e:
+        log.warning("edit music import failed: %s", e)
+
+
+def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path,
+                    piece: float = 2.0) -> list[float]:
     """Моменты (сек. исходника) с самыми крупными лицами, по одному на план, с разных частей сцены."""
     proxy = work / "hero_proxy.mp4"
     media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src),
@@ -55,8 +142,8 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
         # кусок не должен перескакивать через склейку
         nxt = min([c for c in cuts if c > t] or [b])
         prv = max([c for c in cuts if c <= t] or [a])
-        s0 = max(prv + 0.05, min(t - PIECE_SRC / 2, nxt - PIECE_SRC - 0.05))
-        if nxt - prv < PIECE_SRC + 0.1:
+        s0 = max(prv + 0.05, min(t - piece / 2, nxt - piece - 0.05))
+        if nxt - prv < piece + 0.1:
             continue
         picked.append((s0, x))
         used.add(sh)
@@ -65,7 +152,8 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
     return sorted(picked)   # по времени — как в фильме
 
 
-def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str]) -> Path | None:
+def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str],
+          piece: float = 2.0) -> Path | None:
     """Склеивает эдит из найденных планов. picks: [(старт, x центра лица 0..1)]."""
     if not picks:
         return None
@@ -75,17 +163,14 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
         p = work / f"hero_{k}.mp4"
         cw = min(info["w"], int(info["h"] * out_w / out_h)) // 2 * 2   # кадр 4:5 по высоте исходника
         cx = int(min(max(xr * info["w"] - cw / 2, 0), info["w"] - cw))
-        frames = int(PIECE_SRC * SLOW * fps)
+        frames = int(round(piece * fps))
         last = k == len(picks) - 1
-        fade = f",fade=t=out:st={PIECE_SRC * SLOW - 0.7:.2f}:d=0.7" if last else ""
-        vf = (f"crop={cw}:{info['h']}:{cx}:0,setpts={SLOW}*PTS,fps={fps},"
-              f"scale={out_w}:{out_h}:flags=lanczos,"
-              # медленный наезд: от 100% до ~108% за план
-              f"zoompan=z='1+0.08*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
-              f"s={out_w}x{out_h}:fps={fps},"
-              f"eq=contrast=1.2:saturation=0.82:brightness=-0.03,colorbalance=bs=0.10:bm=0.04:rh=-0.03,"
-              f"unsharp=5:5:0.6:5:5:0,vignette=angle=PI/4,setsar=1,format=yuv420p{fade}")
-        media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{PIECE_SRC:.3f}", "-i", str(src),
+        fade = f",fade=t=out:st={piece - 0.6:.2f}:d=0.6" if last else ""
+        # ч/б, жёсткий контраст, глубокие тени, виньетка, плёночное зерно
+        vf = (f"crop={cw}:{info['h']}:{cx}:0,fps={fps},scale={out_w}:{out_h}:flags=lanczos,"
+              f"hue=s=0,eq=contrast=1.45:brightness=-0.04:gamma=0.92,"
+              f"unsharp=5:5:0.5:5:5:0,vignette=angle=PI/3.6,noise=alls=10:allf=t,setsar=1,format=yuv420p{fade}")
+        media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece:.3f}", "-i", str(src),
                    "-an", "-vf", vf, "-frames:v", str(frames), *enc, str(p)])
         parts.append(p)
     lst = work / "hero_list.txt"
@@ -98,15 +183,16 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
     return out
 
 
-def attach(clip: Path, edit: Path, out: Path, enc: list[str]) -> bool:
-    """Клип + эдит. Звук клипа обрывается на склейке, на эдите — бас-трек (быстрый вход, затухание)."""
-    track = _edit_track()
+def attach(clip: Path, edit: Path, out: Path, enc: list[str], track: Path | None = None,
+           start: float = 0.0) -> bool:
+    """Клип + эдит. Звук клипа обрывается на склейке, на эдите — бит с первой сильной доли."""
+    track = track or _edit_track()
     cd = media.probe(clip)["duration"]
     ed = media.probe(edit)["duration"]
     has_a = media.probe(clip).get("audio")
     if track:
-        music = (f"[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{ed:.2f},"
-                 f"afade=t=in:d=0.15,afade=t=out:st={max(0.0, ed - 0.9):.2f}:d=0.9,volume=0.9[m]")
+        music = (f"[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim={start:.3f}:{start + ed:.3f},"
+                 f"asetpts=PTS-STARTPTS,afade=t=in:d=0.03,afade=t=out:st={max(0.0, ed - 0.9):.2f}:d=0.9,volume=0.9[m]")
         inputs = ["-i", str(clip), "-i", str(edit), "-i", str(track)]
     else:   # нет треков — тишина (лучше, чем обрывок диалога)
         music = f"anullsrc=r=44100:cl=stereo,atrim=0:{ed:.2f}[m]"

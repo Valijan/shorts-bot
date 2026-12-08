@@ -740,13 +740,14 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total):
     a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
     try:
         progress(f"🎬 Эдит про героя {i}/{total}…")
-        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d)
+        track, first, piece = outro.plan_music()   # склейки в долю бита
+        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece)
         if not picks:
             log.info("hero outro: крупных планов лица не нашёл — без эдита")
             return out
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC)
+        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece)
         dst = d / "hero.mp4"
-        outro.attach(out, edit, dst, MOVIE_ENC)
+        outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)
         return dst
     except Exception as e:
