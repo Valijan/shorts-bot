@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, fx, live, night, pipeline, safety, ytupload
+from . import ai, chatmood, digest, fx, live, night, pipeline, safety, ytupload, outro
 from . import config as cfg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -51,7 +51,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast"}
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "sched": "now", "yt_channel": ""}
@@ -1181,6 +1181,25 @@ async def enqueue_digest(bot: Bot, chat: int, uid: int, days: int, game: str = "
                      "status_id": st.message_id})
 
 
+@router.message(Command("editmusic"))
+async def editmusic_cmd(m: Message, command: CommandObject):
+    """Музыка для эдита про героя: /editmusic ссылка — скачать звук и нарезать на треки (старые удаляются)."""
+    url = (command.args or "").strip()
+    if not url.startswith("http"):
+        n = len(fx.mood_files("edit")) if outro.EDIT_DIR.is_dir() else 0
+        await m.answer(f"🎵 Треков для эдита: {n} (папка data/music/edit).\n"
+                       "Сменить музыку: <code>/editmusic ссылка</code> — бот скачает первые 12 минут и нарежет.")
+        return
+    await m.answer("🎵 Скачиваю музыку для эдита…")
+    for f in outro.EDIT_DIR.glob("*.mp3") if outro.EDIT_DIR.is_dir() else []:
+        f.unlink(missing_ok=True)
+    try:
+        n = await asyncio.to_thread(outro.import_music, url)
+        await m.answer(f"✅ Готово: {n} треков для эдита.")
+    except Exception as e:
+        await m.answer(f"❌ Не скачалось: {html.escape(str(e)[:200])}")
+
+
 @router.message(Command("digest"))
 async def digest_cmd(m: Message, command: CommandObject, bot: Bot):
     args = (command.args or "").lower().split()
@@ -1975,6 +1994,7 @@ async def main():
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))
     asyncio.create_task(digest_scheduler(bot))
+    asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
     asyncio.create_task(ui.autopilot(bot))
     try:   # команды в меню «/» — чтобы не набирать их руками
