@@ -490,6 +490,8 @@ def set_view(uid: int):
             "<b>🎥 Кино: защита</b> — сколько минут максимум брать из одного фильма (целый фильм «по частям» — "
             "главная причина страйков) и свой ИИ-комментарий с озвучкой поверх клипа: так ролик становится "
             "вашим разбором, а не перезаливом.\n"
+            "<b>🎬 Эдит про героя</b> — в конце сцены 4–5 с: крупные планы того, кто выделился, замедление, "
+            "наезд, бас. Свои треки для эдита клади в папку data/music/edit.\n"
             "<b>Речь</b> — «быстро»: бот сначала находит яркие места по звуку и движению и распознаёт "
             "речь только в них (в разы быстрее); «всё видео» — дольше, но ничего не пропустит.\n\n"
             f"Ник сейчас: {html.escape(st['mark']) or 'нет'}")
@@ -504,7 +506,9 @@ def set_view(uid: int):
                callback_data=f"ui:s:kino_cap:{n}") for n in (3, 5, 10, 0)]
     rev = [Btn(text=("✅ " if st.get("kino_review", "off") == v else "") + t, callback_data=f"ui:s:kino_review:{v}")
            for v, t in (("off", "Комментарий: выкл"), ("on", "🎙 Комментарий: вкл"))]
-    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:], asr, cap[:2], cap[2:], rev,
+    hero = [Btn(text=("✅ " if st.get("kino_outro", "on") == k else "") + t, callback_data=f"ui:s:kino_outro:{k}")
+            for k, t in (("on", "🎬 Эдит про героя: вкл"), ("off", "выкл"))]
+    return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:], asr, cap[:2], cap[2:], rev, hero,
                     [Btn(text="✏️ Изменить ник на видео", callback_data="ui:mark")],
                     [Btn(text="🔧 Все настройки (для опытных)", callback_data="menu:root")], [back()])
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, fx, gamecam, media, reframe, review, subs
+from . import ai, fx, gamecam, media, reframe, review, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ def split_scene(c, segments, cuts):
     parts = []
     for k, (s, e) in enumerate(zip(bounds, bounds[1:]), 1):
         parts.append({**c, "start": s, "end": e, "part": k, "parts": len(bounds) - 1, "series": series,
-                      "scene_title": c.get("title", "")})
+                      "scene_title": c.get("title", ""), "scene_a": a, "scene_b": b})
     return parts
 
 
@@ -594,6 +594,8 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 out = pb
             except Exception as e:
                 log.warning("progress bar failed: %s", e)
+        if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
+            out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips))
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)
@@ -731,6 +733,25 @@ def _frame_movie(raw, d, local_cuts, dur, info):
     reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=MOVIE_W / MOVIE_H,
                    out_w=MOVIE_W, out_h=MOVIE_H, enc=MOVIE_ENC, post=MOVIE_POST)
     return out
+
+
+def _hero_outro(src, out, d, c, A, info, progress, i, total):
+    """Последняя часть сцены: в конце — короткий эдит про героя (крупные планы, slow-mo, бас)."""
+    a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
+    try:
+        progress(f"🎬 Эдит про героя {i}/{total}…")
+        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d)
+        if not picks:
+            log.info("hero outro: крупных планов лица не нашёл — без эдита")
+            return out
+        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC)
+        dst = d / "hero.mp4"
+        outro.attach(out, edit, dst, MOVIE_ENC)
+        edit.unlink(missing_ok=True)
+        return dst
+    except Exception as e:
+        log.warning("hero outro failed: %s", e)
+        return out
 
 
 def _finish(out, d, c, st, info, progress, i, total):
