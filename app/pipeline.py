@@ -4,6 +4,8 @@
 дорезать «ещё 3» без повторного анализа и собрать «Топ-5».
 """
 import logging
+import subprocess
+import json
 import re
 from pathlib import Path
 
@@ -597,6 +599,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 log.warning("progress bar failed: %s", e)
         if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
             out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips))
+        out = _loudnorm(out, d)   # −14 LUFS, как у YouTube/TikTok: клип не тише соседних
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)
@@ -734,6 +737,30 @@ def _frame_movie(raw, d, local_cuts, dur, info):
     reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=MOVIE_W / MOVIE_H,
                    out_w=MOVIE_W, out_h=MOVIE_H, enc=MOVIE_ENC, post=MOVIE_POST)
     return out
+
+
+def _loudnorm(out, d):
+    """Выравнивание громкости до −14 LUFS (норма YouTube/TikTok), пик не выше −1.5 dBTP.
+    Два прохода loudnorm: сначала замер, потом точная подгонка. Видео не перекодируем."""
+    try:
+        if not media.probe(out).get("audio"):
+            return out
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
+                            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
+        if abs(float(m["input_i"]) + 14) < 1.0:   # и так в норме
+            return out
+        af = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+              f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:offset={m['target_offset']}"
+              ":linear=true")
+        dst = d / "loud.mp4"
+        media.run(["ffmpeg", "-y", "-v", "error", "-i", str(out), "-c:v", "copy", "-af", af, "-ar", "48000",
+                   "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)])
+        return dst
+    except Exception as e:
+        log.warning("loudnorm failed: %s", e)
+        return out
 
 
 def _hero_outro(src, out, d, c, A, info, progress, i, total):
