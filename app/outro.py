@@ -290,7 +290,8 @@ def attach(clip: Path, edit: Path, out: Path, enc: list[str], track: Path | None
     has_a = media.probe(clip).get("audio")
     if track:
         music = (f"[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim={start:.3f}:{start + ed:.3f},"
-                 f"asetpts=PTS-STARTPTS,afade=t=in:d=0.03,afade=t=out:st={max(0.0, ed - 0.9):.2f}:d=0.9,volume=0.9[m]")
+                 f"asetpts=PTS-STARTPTS,loudnorm=I=-15:TP=-2:LRA=7,aformat=sample_rates=44100:channel_layouts=stereo,"
+                 f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, ed - 0.9):.2f}:d=0.9[m]")   # треки часто сведены в −8 LUFS
         inputs = ["-i", str(clip), "-i", str(edit), "-i", str(track)]
     else:   # нет треков — тишина (лучше, чем обрывок диалога)
         music = f"anullsrc=r=44100:cl=stereo,atrim=0:{ed:.2f}[m]"
