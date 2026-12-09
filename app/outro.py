@@ -114,46 +114,143 @@ def ensure_music():
         log.warning("edit music import failed: %s", e)
 
 
-def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path,
-                    piece: float = 2.0) -> list[float]:
-    """Моменты (сек. исходника) с самыми крупными лицами, по одному на план, с разных частей сцены."""
+SFACE_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
+             "face_recognition_sface/face_recognition_sface_2021dec.onnx")
+_sface = None
+
+
+def _recognizer():
+    """SFace — «отпечаток» лица, чтобы отличать одного актёра от другого. Модель качаем один раз (~38 МБ)."""
+    global _sface
+    if _sface is None:
+        import cv2
+        f = reframe.MODELS / "face_sface.onnx"
+        try:
+            if not f.exists() or f.stat().st_size < 1_000_000:
+                import urllib.request
+                urllib.request.urlretrieve(SFACE_URL, f)
+            _sface = cv2.FaceRecognizerSF.create(str(f), "")
+        except Exception as e:
+            log.warning("sface недоступен (%s) — герой по самому крупному лицу", e)
+            _sface = False
+    return _sface
+
+
+def find_hero(src: Path, a: float, b: float, work: Path) -> list[dict]:
+    """Все появления героя в сцене: [{'t', 'x' (0..1), 'w' (доля ширины кадра)}].
+    Герой = человек, который больше всех занимает экран (сумма площадей его лица по кадрам)."""
+    import cv2
+    import numpy as np
     proxy = work / "hero_proxy.mp4"
     media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src),
-               "-an", "-vf", "scale=640:-2,fps=6", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+               "-an", "-vf", "scale=640:-2,fps=4", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
                str(proxy)])
-    samples, scale = reframe._analyze(proxy)
+    yunet, _, _ = reframe._detectors()
+    rec = _recognizer()
+    cap = cv2.VideoCapture(str(proxy))
+    dets, k = [], 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        t = a + k / 4.0
+        k += 1
+        if not yunet:
+            continue
+        h, w = fr.shape[:2]
+        yunet.setInputSize((w, h))
+        _, faces = yunet.detect(fr)
+        for f in faces if faces is not None else []:
+            if f[14] < 0.7 or f[2] < w * 0.06:   # уверенность и не крошечное лицо
+                continue
+            feat = None
+            if rec:
+                try:
+                    feat = rec.feature(rec.alignCrop(fr, f)).flatten()
+                    feat = feat / (np.linalg.norm(feat) + 1e-9)
+                except Exception:
+                    feat = None
+            dets.append({"t": t, "x": float((f[0] + f[2] / 2) / w), "w": float(f[2] / w), "feat": feat})
+    cap.release()
     proxy.unlink(missing_ok=True)
-    cand = []
-    for s in samples:
-        if not s["faces"]:
-            continue
-        x, w, conf = max(s["faces"], key=lambda f: f[1])
-        if conf < 0.6:
-            continue
-        cand.append((w, a + s["t"], x / (640 * scale) if scale else 0.5))   # ширина лица, время, x 0..1
-    if not cand:
+    if not dets:
         return []
-    shot_of = lambda t: sum(1 for c in cuts if c <= t)   # номер плана
+    if not rec or any(d["feat"] is None for d in dets):
+        return [{k_: d[k_] for k_ in ("t", "x", "w")} for d in dets]
+    # жадная кластеризация по сходству лиц (свой ≈ 0.75–0.85, чужой ≈ 0.3 — порог 0.5)
+    clusters = []   # [centroid, [dets]]
+    for d in sorted(dets, key=lambda d: -d["w"]):
+        best, bs = None, 0.5
+        for c in clusters:
+            sim = float(np.dot(c[0], d["feat"]))
+            if sim > bs:
+                best, bs = c, sim
+        if best is None:
+            clusters.append([d["feat"].copy(), [d]])
+        else:
+            best[1].append(d)
+            m = np.mean([x["feat"] for x in best[1]], axis=0)
+            best[0] = m / (np.linalg.norm(m) + 1e-9)
+    hero = max(clusters, key=lambda c: sum(x["w"] ** 2 for x in c[1]))
+    log.info("hero: %d человек в сцене, у героя %d появлений", len(clusters), len(hero[1]))
+    return [{k_: d[k_] for k_ in ("t", "x", "w")} for d in hero[1]]
+
+
+def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path,
+                    piece: float = 2.0) -> list[tuple[float, float]]:
+    """3 плана героя: самые крупные его появления, по одному на план (между склейками), по времени."""
+    seen = find_hero(src, a, b, work)
+    if not seen:
+        return []
+    shot_of = lambda t: sum(1 for c in cuts if c <= t)
     picked, used = [], set()
-    for w, t, x in sorted(cand, reverse=True):
-        sh = shot_of(t)
-        if sh in used or any(abs(t - p[0]) < 3 for p in picked):
+    for d in sorted(seen, key=lambda d: -d["w"]):
+        t, sh = d["t"], shot_of(d["t"])
+        if sh in used or any(abs(t - p[0]) < 2.5 for p in picked):
             continue
-        # кусок не должен перескакивать через склейку
         nxt = min([c for c in cuts if c > t] or [b])
         prv = max([c for c in cuts if c <= t] or [a])
-        s0 = max(prv + 0.05, min(t - piece / 2, nxt - piece - 0.05))
-        if nxt - prv < piece + 0.1:
+        if nxt - prv < piece + 0.1:   # план короче куска — склейка внутри, не берём
             continue
-        picked.append((s0, x))
+        s0 = max(prv + 0.05, min(t - piece / 2, nxt - piece - 0.05))
+        picked.append((s0, d["x"]))
         used.add(sh)
         if len(picked) >= N_SHOTS:
             break
-    return sorted(picked)   # по времени — как в фильме
+    if len(picked) < N_SHOTS:   # мало отдельных планов — добираем из длинных планов героя
+        for d in sorted(seen, key=lambda d: -d["w"]):
+            if len(picked) >= N_SHOTS:
+                break
+            if all(abs(d["t"] - p[0]) >= piece + 0.5 for p in picked):
+                s0 = max(a, min(d["t"] - piece / 2, b - piece))
+                picked.append((s0, d["x"]))
+    return sorted(picked)
+
+
+def _font() -> str:
+    from . import config as cfg
+    for f in ([Path(cfg.FONTS_DIR) / "Montserrat-Black.ttf"] if cfg.FONTS_DIR else []) + [
+            Path("C:/Windows/Fonts/impact.ttf"), Path("C:/Windows/Fonts/arialbd.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")]:
+        if f.exists():
+            return str(f).replace("\\", "/").replace(":", "\\:")
+    return ""
+
+
+def _label(text: str, piece: float, out_h: int) -> str:
+    """Имя героя крупно внизу кадра — появляется на втором плане эдита."""
+    font = _font()
+    if not text or not font:
+        return ""
+    t = text.upper().replace("\\", "").replace("'", "’").replace(":", "\\:").replace("%", "")
+    size = int(out_h * 0.075)
+    return (f",drawtext=fontfile='{font}':text='{t}':fontcolor=white:fontsize={size}:"
+            f"x=(w-text_w)/2:y=h*0.80:borderw={max(2, size // 14)}:bordercolor=black@0.85:"
+            f"alpha='min(1,max(0,(t-0.15)/0.25))'")
 
 
 def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str],
-          piece: float = 2.0) -> Path | None:
+          piece: float = 2.0, hero: str = "") -> Path | None:
     """Склеивает эдит из найденных планов. picks: [(старт, x центра лица 0..1)]."""
     if not picks:
         return None
@@ -168,8 +265,9 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
         fade = f",fade=t=out:st={piece - 0.6:.2f}:d=0.6" if last else ""
         # ч/б, жёсткий контраст, глубокие тени, виньетка, плёночное зерно
         vf = (f"crop={cw}:{info['h']}:{cx}:0,fps={fps},scale={out_w}:{out_h}:flags=lanczos,"
-              f"hue=s=0,eq=contrast=1.45:brightness=-0.04:gamma=0.92,"
-              f"unsharp=5:5:0.5:5:5:0,vignette=angle=PI/3.6,noise=alls=10:allf=t,setsar=1,format=yuv420p{fade}")
+              f"hue=s=0,eq=contrast=1.3:brightness=0.03:gamma=1.12,"
+              f"unsharp=5:5:0.5:5:5:0,vignette=angle=PI/5,noise=alls=9:allf=t,setsar=1,format=yuv420p"
+              f"{_label(hero, piece, out_h) if k >= 1 else ''}{fade}")
         media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece:.3f}", "-i", str(src),
                    "-an", "-vf", vf, "-frames:v", str(frames), *enc, str(p)])
         parts.append(p)

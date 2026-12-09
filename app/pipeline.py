@@ -190,9 +190,7 @@ def cap_film(clips, st):
     for c in clips:
         d = c["end"] - c["start"]
         if total + d > cap and out:
-            if c.get("part", 1) == 1:   # новая сцена уже не влезает — дальше не берём
-                break
-            continue                     # хвост текущей сцены не влезает
+            continue   # не влезает — пробуем следующую (короче)
         out.append(c)
         total += d
     if len(out) < len(clips):
@@ -503,7 +501,8 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
         st = {**st, **MOVIE_FORCE, "review": "on" if st.get("kino_review") == "on" else "off"}
-        if st.get("movie_parts", "on") == "on":
+        # с эдитом про героя сцена идёт целиком: зритель видит, кто есть кто, а в конце — эдит про героя
+        if st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on":
             clips = movie_parts(clips, A, st)
         clips = cap_film(clips, st)
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
@@ -747,7 +746,7 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total):
         if not picks:
             log.info("hero outro: крупных планов лица не нашёл — без эдита")
             return out
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece)
+        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, c.get("hero", ""))
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)
