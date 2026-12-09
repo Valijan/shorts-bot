@@ -51,7 +51,8 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on"}
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on",
+            "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "sched": "now", "yt_channel": ""}
@@ -83,6 +84,7 @@ OPTIONS = {
     "sub_anim": [("💥 Выпрыгивают", "pop"), ("Без анимации", "none")],
     "vision": [("👁 ИИ видит килы", "on"), ("Выкл", "off")],
     "asr": [("⚡ Быстро: только яркие места", "fast"), ("Всё видео (медленно)", "full")],
+    "quality": [("Авто: эфир быстро, остальное максимум", "auto"), ("💎 Максимум", "max"), ("⚡ Быстро", "fast")],
     "autostop": [("Выкл", 0), ("15 мин", 15), ("30 мин", 30), ("60 мин", 60)],
 }
 TITLES = {"content": "Что за видео", "pick": "Как резать", "clips": "Сколько клипов",
@@ -96,10 +98,11 @@ TITLES = {"content": "Что за видео", "pick": "Как резать", "c
           "pbar": "Полоска прогресса внизу", "loop": "Петля (конец → начало)",
           "censor": "Мат (для монетизации)", "sub_anim": "Анимация субтитров",
           "vision": "Поиск килов по кадрам (нужен ключ ИИ — /aikey)",
-          "director": "Камера в играх (нужен ключ ИИ — /aikey)", "asr": "Распознавание речи", "autostop": "Автостоп pod'а без дела"}
+          "director": "Камера в играх (нужен ключ ИИ — /aikey)", "asr": "Распознавание речи",
+          "quality": "Качество видео", "autostop": "Автостоп pod'а без дела"}
 MENUS = {
     "cut": ("✂️ Нарезка", ["content", "pick", "clips", "length", "confirm", "asr", "vision"]),
-    "look": ("🎨 Оформление", ["mode", "director", "title", "subs", "sub_words", "sub_anim", "sub_color", "sub_size", "sub_pos", "censor"]),
+    "look": ("🎨 Оформление", ["mode", "director", "title", "subs", "sub_words", "sub_anim", "sub_color", "sub_size", "sub_pos", "censor", "quality"]),
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
@@ -973,7 +976,7 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
 
 OUTBOX = cfg.DATA_DIR / "outbox"
 YTQ: asyncio.Queue = asyncio.Queue()
-YT_LABELS = {"off": "выкл", "button": "кнопка под клипом", "auto": "автоматически"}
+YT_LABELS = {"off": "выкл", "button": "на проверку", "auto": "сразу"}   # как в меню ⚙️
 VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PRIVATE": "приватно"}
 
 
@@ -989,6 +992,8 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     mode = g.get("yt_mode", "off")
     if mode == "off" or not ytupload.available():
         return None
+    if mode == "auto" and g.get("auto_on") == "on":
+        mode = "button"   # автопилот: каждый клип сначала тебе на проверку, даже если в /youtube стоит «сразу»
     OUTBOX.mkdir(parents=True, exist_ok=True)
     ytupload.cleanup_old(OUTBOX)
     cid = uuid.uuid4().hex[:10]
@@ -1628,7 +1633,8 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
         "outtmpl": str(outdir / "source.%(ext)s"),
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
         # H.264 вместо AV1/VP9: на процессоре без видеокарты декодируется в разы быстрее (анализ и монтаж)
-        "format_sort": ["vcodec:h264", "res:1080", "acodec:m4a"],
+        # при равных: 60 кадр/с лучше 30 (для игр в профиле «Максимум» клипы выходят в 60)
+        "format_sort": ["vcodec:h264", "res:1080", "fps", "acodec:m4a"],
         "merge_output_format": "mp4", "noplaylist": True, "quiet": True, "no_warnings": True,
         "progress_hooks": [hook],
     }
@@ -1770,6 +1776,10 @@ async def worker(bot: Bot):
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
+                low = min(A["info"]["w"], A["info"]["h"])
+                if low < 720:
+                    await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
+                                                 "Если есть версия 720p/1080p, лучше пришли её.")
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
                      "used": [], "clips": [], "sel": set(), "local_src": local_src}
                 sid = keep_session(s)
@@ -1789,7 +1799,8 @@ async def worker(bot: Bot):
                 await _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled)
             elif job["type"] == "live":
                 workdir, src = job["workdir"], job["src"]
-                st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None}
+                st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None,
+                      "_live": job.get("live_key") != "night"}   # эфир — быстро, ночной режим — максимум
                 if st.get("mode", "auto") == "auto":
                     st["mode"] = "game"  # стрим: вебка сверху, игра снизу (нет вебки — весь кадр)
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)

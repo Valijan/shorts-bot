@@ -2,7 +2,9 @@
 import random
 from pathlib import Path
 
+from . import enc
 from . import config as cfg
+from . import media as _media
 from .media import H, W, run
 
 MUSIC_DIR = (cfg.DATA_DIR / "music").resolve()
@@ -45,8 +47,8 @@ def punch(src: Path, out: Path, times: list[float], slowmo_at: float | None = No
     (cwd / "fx.txt").write_text(";\n".join(graph))
     tmp = out if slowmo_at is None else cwd / "fx_tmp.mp4"
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-filter_complex_script", "fx.txt",
-         "-map", "[v]", *amap, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+         "-map", "[v]", *amap, *enc.MID,
+          *enc.MID_A, "-movflags", "+faststart",
          tmp.name], cwd=cwd)
     if slowmo_at is not None:
         slowmo(tmp, out, slowmo_at, has_audio)
@@ -59,7 +61,7 @@ def slowmo(src: Path, out: Path, at: float, has_audio=True, length=0.7, factor=2
     cwd = src.parent
     g = (f"[0:v]split=3[v0][v1][v2];"
          f"[v0]trim=end={a},setpts=PTS-STARTPTS[p0];"
-         f"[v1]trim=start={a}:end={b},setpts={factor}*(PTS-STARTPTS),fps=30[p1];"
+         f"[v1]trim=start={a}:end={b},setpts={factor}*(PTS-STARTPTS),fps={_media.FPS}[p1];"
          f"[v2]trim=start={b},setpts=PTS-STARTPTS[p2];")
     if has_audio:
         g += (f"[0:a]asplit=3[a0][a1][a2];"
@@ -73,8 +75,8 @@ def slowmo(src: Path, out: Path, at: float, has_audio=True, length=0.7, factor=2
         maps = ["-map", "[v]"]
     (cwd / "slow.txt").write_text(g)
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-filter_complex_script", "slow.txt",
-         *maps, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name], cwd=cwd)
+         *maps, *enc.MID, 
+         *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
 
 
 def music_files() -> list[Path]:
@@ -119,7 +121,7 @@ def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16)
     (cwd / "mus.txt").write_text(g)
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
          "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}",
-         "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name], cwd=cwd)
+         "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
     return True
 
 
@@ -139,6 +141,6 @@ def add_music(src: Path, out: Path, has_audio=True, volume=0.22) -> bool:
     (cwd / "mus.txt").write_text(g)
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
          "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-shortest",
-         "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name],
+         "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name],
         cwd=cwd)
     return True

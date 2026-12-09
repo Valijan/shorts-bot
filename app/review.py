@@ -4,6 +4,7 @@ import logging
 import subprocess
 from pathlib import Path
 
+from . import enc
 from . import ai
 
 log = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ def mix(video: Path, inserts, out: Path):
              + ";".join(parts) + ";"
              + f"[orig]{''.join(labels)}amix=inputs={len(labels) + 1}:normalize=0:duration=first[a]")
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", *args, "-filter_complex", graph,
-                        "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                        "-map", "0:v", "-map", "[a]", "-c:v", "copy", *enc.MID_A,
                         "-movflags", "+faststart", str(out)], capture_output=True, text=True)
     if r.returncode != 0:
         log.warning("voice mix failed: %s", r.stderr[-500:])

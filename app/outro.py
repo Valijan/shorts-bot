@@ -11,6 +11,7 @@ import random
 import subprocess
 from pathlib import Path
 
+from . import enc as encmod
 from . import fx, media, reframe
 
 log = logging.getLogger(__name__)
@@ -302,6 +303,6 @@ def attach(clip: Path, edit: Path, out: Path, enc: list[str], track: Path | None
          "[v0][a0][v1][m]concat=n=2:v=1:a=1[v][a]")
     (out.parent / "hero_mix.txt").write_text(g)
     media.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex_script", "hero_mix.txt",
-               "-map", "[v]", "-map", "[a]", *enc, "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+               "-map", "[v]", "-map", "[a]", *enc, *encmod.MID_A, "-movflags", "+faststart",
                out.name], cwd=out.parent)
     return True

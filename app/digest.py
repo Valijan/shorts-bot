@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import enc
 from . import config as cfg
 from . import media
 
@@ -118,7 +119,7 @@ def _landscape(src: Path, dst: Path):
         inputs = ["-i", str(src), "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
         amap = ["-map", "1:a", "-shortest"]
     media.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", g, "-map", "[v]", *amap,
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-b:a", "160k",
+               *enc.video_args("fast", 30), "-c:a", "aac", "-b:a", "256k",   # 15 мин на i5: скорость важнее
                "-ar", "48000", "-ac", "2", str(dst)])
 
 

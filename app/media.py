@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import enc
 from . import config as cfg
 
 W, H = 1080, 1920
@@ -54,7 +55,7 @@ def run(cmd, cwd=None):
 def probe(path: Path) -> dict:
     out = run([
         "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_type,width,height:stream_tags=rotate:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:format=duration",
         "-of", "json", str(path),
     ])
     data = json.loads(out)
@@ -65,7 +66,18 @@ def probe(path: Path) -> dict:
     if str(v.get("tags", {}).get("rotate", "0")) in ("90", "270", "-90"):
         w, h = h, w
     has_audio = any(s.get("codec_type") == "audio" for s in data["streams"])
-    return {"w": w, "h": h, "duration": float(data["format"]["duration"]), "audio": has_audio}
+    return {"w": w, "h": h, "duration": float(data["format"]["duration"]), "audio": has_audio,
+            "fps": _rate(v.get("avg_frame_rate")) or _rate(v.get("r_frame_rate")) or 30.0}
+
+
+def _rate(r) -> float:
+    """«60000/1001» → 59.94; мусор и 0/0 → 0."""
+    try:
+        a, _, b = str(r).partition("/")
+        f = float(a) / float(b or 1)
+        return f if 1 <= f <= 240 else 0.0
+    except (ValueError, ZeroDivisionError):
+        return 0.0
 
 
 def loudness_per_sec(path: Path) -> np.ndarray:
@@ -143,8 +155,8 @@ def extract(src: Path, start: float, end: float, dst: Path, crop: tuple | None =
         # ровно 30 кадров/с: у скачанных видео бывает «плавающая» частота, из-за неё после
         # вырезания пауз картинка уезжала от звука и субтитров всё сильнее к концу клипа
         "-vf", f"{pre}fps={FPS}",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
-        "-c:a", "aac", "-b:a", "192k", str(dst),
+        *enc.MID,
+        *enc.MID_A, str(dst),
     ])
 
 
@@ -227,9 +239,9 @@ def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: i
         )
         args = ["-filter_complex", fc, "-map", "[v]", "-map", "0:a:0?"]
     run([
-        "ffmpeg", "-y", "-v", "error", "-i", clip.name, *args, "-r", "30",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name,
+        "ffmpeg", "-y", "-v", "error", "-i", clip.name, *args, "-r", str(FPS),
+        *enc.MID, 
+        *enc.MID_A, "-movflags", "+faststart", out.name,
     ], cwd=cwd)
 
 
@@ -301,7 +313,13 @@ def motion_per_sec(path: Path) -> np.ndarray:
     return a.reshape(n, fps).max(axis=1)
 
 
-FPS = 30
+FPS = 30   # кадр/с текущей задачи: 30, у игр в профиле «Максимум» — 60 (см. set_fps)
+
+
+def set_fps(fps: int):
+    """Задачи идут по одной, поэтому частота кадров — общая на весь монтаж текущего видео."""
+    global FPS
+    FPS = int(fps)
 
 
 def snap_keep(keep: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -325,7 +343,7 @@ def jumpcut(src: Path, keep: list[tuple[float, float]], dst: Path):
         "ffmpeg", "-y", "-v", "error", "-i", str(src),
         "-vf", f"select='{expr}',setpts=N/{FPS}/TB",
         "-af", f"aselect='{aexpr}',asetpts=N/SR/TB",
-        "-r", str(FPS), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-c:a", "aac", "-b:a", "192k",
+        "-r", str(FPS), *enc.MID, *enc.MID_A,
         str(dst),
     ])
 
@@ -341,8 +359,8 @@ def teaser(src: Path, at: float, dst: Path, length: float = 1.5):
          f"[tv][ta][mv][0:a]concat=n=2:v=1:a=1[v][a]")
     run([
         "ffmpeg", "-y", "-v", "error", "-i", str(src), "-filter_complex", g,
-        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(dst),
+        "-map", "[v]", "-map", "[a]", *enc.MID,
+         *enc.MID_A, "-movflags", "+faststart", str(dst),
     ])
 
 
@@ -351,10 +369,10 @@ def progress_bar(src: Path, dst: Path, duration: float, color: str = "0xFFD400")
     d = max(duration, 0.1)
     run([
         "ffmpeg", "-y", "-v", "error", "-i", str(src),
-        "-filter_complex", f"color=c={color}:s={W}x14:r=30[c];"
+        "-filter_complex", f"color=c={color}:s={W}x14:r={FPS}[c];"
                            f"[0:v][c]overlay=x='-W+W*t/{d:.3f}':y=H-14:shortest=1[v]",
-        "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(dst),
+        "-map", "[v]", "-map", "0:a?", *enc.MID,
+         "-c:a", "copy", "-movflags", "+faststart", str(dst),
     ])
 
 
@@ -369,7 +387,7 @@ def beep(src: Path, dst: Path, spans: list[tuple[float, float]]):
         f"sine=f=1000:r=44100,volume=0.35,aformat=channel_layouts=stereo,"
         f"volume='if({en},1,0)':eval=frame[b];"
         f"[m][b]amix=inputs=2:duration=first:normalize=0[a]",
-        "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", str(dst),
+        "-map", "0:v", "-map", "[a]", "-c:v", "copy", *enc.MID_A, str(dst),
     ])
 
 
@@ -385,6 +403,6 @@ def loopify(src: Path, dst: Path, fade: float = 0.35):
         f"[1:v]trim=0:{fade + 0.05:.2f},setpts=PTS-STARTPTS[h];"
         f"[0:v][h]xfade=transition=fade:duration={fade}:offset={off:.3f}[v];"
         f"[0:a]afade=t=out:st={off:.3f}:d={fade}[a]",
-        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(dst),
+        "-map", "[v]", "-map", "[a]", *enc.MID,
+         *enc.MID_A, "-movflags", "+faststart", str(dst),
     ])

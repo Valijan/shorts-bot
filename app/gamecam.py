@@ -12,7 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
+from . import enc
 from . import config as cfg
+from . import media as _media
 from .media import H, W, ass_filter, run
 from .reframe import _detectors, _smooth
 
@@ -437,12 +439,12 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
                 f"[b{i}]scale={zw}:{zh},crop={W}:{min(zh, oh)}[fg{i}];"
                 f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[g{i}]")
         labels.append(f"[g{i}]")
-    graph = ";\n".join(parts) + f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps=30" + ("[gm]" if band else "[game]")
+    graph = ";\n".join(parts) + f";\n{''.join(labels)}concat=n={len(labels)}:v=1:a=0,fps={_media.FPS}" + ("[gm]" if band else "[game]")
     if band:
         area_h = H - (cam_h + lay.get("bar_h", 0) if stream else 0)
         bw, bh = W // 6 // 2 * 2, area_h // 6 // 2 * 2
         graph += (f";\n[s{n}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-                  f"gblur=sigma=5,eq=brightness=-0.06:saturation=1.25,scale={W}:{area_h},setsar=1,fps=30[bgall];"
+                  f"gblur=sigma=5,eq=brightness=-0.06:saturation=1.25,scale={W}:{area_h},setsar=1,fps={_media.FPS}[bgall];"
                   f"[bgall][gm]overlay=0:{lay['game_y']}:shortest=1[game]")
         if not stream:
             graph += f";\n[game]{ass_filter(ass_name)}[v]"
@@ -470,18 +472,18 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
             graph += f";\n[0:v]split={m}" + "".join(f"[c{i}]" for i in range(m))
             for i, (a, b, (qx, qy, qw, qh)) in enumerate(pieces):
                 graph += (f";\n[c{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
-                          f"crop={qw}:{qh}:{qx}:{qy},scale={W}:{cam_h},setsar=1,fps=30[cc{i}]")
+                          f"crop={qw}:{qh}:{qx}:{qy},scale={W}:{cam_h},setsar=1,fps={_media.FPS}[cc{i}]")
             graph += ";\n" + "".join(f"[cc{i}]" for i in range(m)) + f"concat=n={m}:v=1:a=0[camraw]"
             cam_src = "[camraw]"
         if bh:
-            graph += (f";\n{cam_src}{zoom}fps=30,"
+            graph += (f";\n{cam_src}{zoom}fps={_media.FPS},"
                       f"pad={W}:{cam_h + bh}:0:0:black[cam];"
                       f"[cam][game]vstack=inputs=2,"
                       f"drawbox=y={cam_h}:w=iw:h=4:color=0x37D6E0@0.95:t=fill,"
                       f"drawbox=y={cam_h + bh - 4}:w=iw:h=4:color=0x37D6E0@0.95:t=fill,"
                       f"{ass_filter(ass_name)}[v]")
         else:
-            graph += (f";\n{cam_src}{zoom}fps=30[cam];"
+            graph += (f";\n{cam_src}{zoom}fps={_media.FPS}[cam];"
                       f"[cam][game]vstack=inputs=2,"
                       f"drawbox=y={cam_h - 3}:w=iw:h=6:color=white@0.9:t=fill,{ass_filter(ass_name)}[v]")
     elif not band:
@@ -490,6 +492,6 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
     run([
         "ffmpeg", "-y", "-v", "error", "-i", clip.name, "-filter_complex_script", "graph.txt",
         "-map", "[v]", "-map", "0:a:0?", "-shortest",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out.name,
+        *enc.MID, 
+        *enc.MID_A, "-movflags", "+faststart", out.name,
     ], cwd=cwd)

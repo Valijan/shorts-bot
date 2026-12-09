@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, fx, gamecam, media, reframe, review, subs, outro
+from . import ai, enc, fx, gamecam, media, reframe, review, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -24,9 +24,8 @@ AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 MOVIE_W, MOVIE_H = 1080, 1080
 MOVIE_FORCE = {"jumpcut": "off", "fx": "off", "music": "off", "teaser": "off", "loop": "off",
                "pbar": "off", "title": "off", "review": "off", "mode": "movie"}
-# битрейт под лимит Telegram 50 МБ: 3 минуты × (2.0 + 0.16) Мбит/с ≈ 48 МБ
-MOVIE_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "2000k",
-             "-bufsize", "4000k"]
+# промежуточный кодек кино: почти без потерь; лимит Telegram 50 МБ соблюдает финальный проход (enc.finalize)
+MOVIE_ENC = enc.MID
 # цвет как у референса: контрастнее, холоднее (бирюзовые тени), чуть резче
 MOVIE_POST = ("eq=contrast=1.08:saturation=1.08,"
               "colorbalance=rs=-0.03:bs=0.05:bm=0.03:rh=0.02,unsharp=5:5:0.6:5:5:0")
@@ -494,11 +493,22 @@ def _attach(clips, A):
 
 # ---------- 3. Монтаж ----------
 
+def _quality(st: dict, A: dict) -> str:
+    """Профиль качества задачи и частота кадров монтажа (игры из 60-кадровых исходников — 60)."""
+    prof = enc.profile(st)
+    content = st.get("content", "auto")
+    kind = "game" if content in GAMES or st.get("mode") == "game" else content
+    media.set_fps(enc.pick_fps(A["info"].get("fps", 30.0), kind, prof))
+    return prof
+
+
 def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progress,
            on_clip=None, cancel=lambda: False) -> list[dict]:
     st = _with_detected(st, A)
     content = st.get("content", "auto")
     movie = content == "movie"
+    prof = _quality(st, A)
+    log.info("quality: %s, %d fps", prof, media.FPS)
     if content in GAMES and st.get("mode", "auto") == "auto":
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
@@ -599,7 +609,17 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 log.warning("progress bar failed: %s", e)
         if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
             out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips))
-        out = _loudnorm(out, d)   # −14 LUFS, как у YouTube/TikTok: клип не тише соседних
+        progress(f"💎 Финальное качество {i}/{len(clips)}…")
+        pi = media.probe(out)
+        rw, rh = pi["w"], pi["h"]
+        try:   # единственный «выдающий» проход: кодек по профилю, громкость, цвет, 1440p
+            fin = d / "fin.mp4"
+            rw, rh = enc.finalize(out, fin, prof, media.FPS, pi["w"], pi["h"], pi["audio"],
+                                  enc.tg_cap_kbps(pi["duration"]), af=_loud_filter(out) if pi["audio"] else "")
+            out = fin
+        except Exception as e:
+            log.warning("finalize failed: %s", e)
+            out = _loudnorm(out, d)   # хотя бы громкость −14 LUFS
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)
@@ -611,7 +631,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
              "end": c.get("orig_end", c["end"]),
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
-             "w": MOVIE_W if movie else 1080, "h": MOVIE_H if movie else 1920,
+             "w": rw, "h": rh,
              "film": st.get("film") or A.get("src_title", "")}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
@@ -739,6 +759,22 @@ def _frame_movie(raw, d, local_cuts, dur, info):
     return out
 
 
+def _loud_filter(out) -> str:
+    """Замер громкости (1-й проход loudnorm) → точный фильтр для финального прохода enc.finalize.
+    Громкость выравнивается там же, где кодируется картинка, — звук пережимается один раз."""
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
+                            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
+        return (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+                f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
+                f"offset={m['target_offset']}:linear=true")
+    except Exception as e:
+        log.warning("loudness measure failed: %s", e)
+        return ""   # finalize сделает однопроходное выравнивание
+
+
 def _loudnorm(out, d):
     """Выравнивание громкости до −14 LUFS (норма YouTube/TikTok), пик не выше −1.5 dBTP.
     Два прохода loudnorm: сначала замер, потом точная подгонка. Видео не перекодируем."""
@@ -824,6 +860,7 @@ def compile_top(src: Path, workdir: Path, st: dict, A: dict, progress, k=5, piec
     parts.sort(key=lambda c: c.get("score", 0))  # слабый первым, лучший — последним
     d = workdir / "top"
     d.mkdir(exist_ok=True)
+    _quality(_with_detected(st, A), A)   # кусочки и итог — с одной частотой кадров
     listing, t, segs, labels, cuts_all, fx_t = [], 0.0, [], [], [], []
     for j, c in enumerate(parts):
         p = d / f"p{j}.mp4"
