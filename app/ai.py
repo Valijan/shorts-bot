@@ -130,15 +130,27 @@ def llm_name() -> str:
     return "Claude" if cfg.ANTHROPIC_API_KEY else ("Gemini" if cfg.GEMINI_API_KEY else "")
 
 
-def llm(blocks, max_tokens: int = 4000) -> str:
+TIERS = ("fast", "smart")
+
+
+def claude_model(tier: str = "smart") -> str:
+    """Модель Claude под задачу: fast — дешёвая и быстрая (Haiku), smart — умная (Sonnet)."""
+    return cfg.CLAUDE_MODEL_FAST if tier == "fast" else cfg.CLAUDE_MODEL
+
+
+def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
     """Запрос к ИИ. blocks — строка или список блоков в формате Claude
-    ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}})."""
+    ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}}).
+    tier — тип задачи: "fast" (перевод, заголовки, проверки) или "smart" (выбор моментов);
+    по нему бот сам берёт модель Claude. Для Gemini не влияет."""
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
     if cfg.ANTHROPIC_API_KEY:
         import anthropic
         client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY)
-        msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
+        model = claude_model(tier)
+        log.info("claude: %s (%s)", model, tier)
+        msg = client.messages.create(model=model, max_tokens=max_tokens,
                                      messages=[{"role": "user", "content": blocks}])
         return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     if cfg.GEMINI_API_KEY:
@@ -265,7 +277,7 @@ def check_key() -> str:
     """Быстрая проверка ключа: Claude — коротким запросом, Gemini — списком моделей (секунды,
     не зависит от загрузки моделей). Возвращает название ИИ или бросает ошибку."""
     if cfg.ANTHROPIC_API_KEY:
-        llm("Ответь одним словом: да", 20)
+        llm("Ответь одним словом: да", 20, "fast")
         return "Claude"
     _gem_req("models?pageSize=5", timeout=30)
     return "Gemini"
@@ -291,8 +303,8 @@ def gemini_error_text(e: Exception) -> str:
     return "Ошибка Gemini: " + t[:250]
 
 
-def _claude(prompt: str, max_tokens: int = 4000) -> str:   # старое имя — для совместимости
-    return llm(prompt, max_tokens)
+def _claude(prompt: str, max_tokens: int = 4000, tier: str = "smart") -> str:   # старое имя — для совместимости
+    return llm(prompt, max_tokens, tier)
 
 
 def _json(text: str):
@@ -400,7 +412,7 @@ def movie_parts_meta(items: list[dict], lang: str = "ru") -> list[dict]:
 Ответь ТОЛЬКО JSON: {{"scenes":[{{"mood":"tension","hooks":["...","..."]}}]}}
 
 {body}"""
-    data = _json(llm(prompt, 1500)) or {}
+    data = _json(llm(prompt, 1500, "fast")) or {}
     out = []
     for s in data.get("scenes", []):
         if isinstance(s, dict):
@@ -420,7 +432,7 @@ def translate(segments, target: str) -> list[dict]:
             f"Сохрани ключи. Ответь ТОЛЬКО JSON-объектом.\n\n"
             + json.dumps(payload, ensure_ascii=False)
         )
-        res = _json(_claude(prompt)) or {}
+        res = _json(_claude(prompt, 4000, "fast")) or {}
         for j, s in enumerate(batch):
             out.append({**s, "t": str(res.get(str(j), s["t"])), "words": []})
     return out
@@ -697,7 +709,7 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
 Ответь ТОЛЬКО JSON: {{"film":"официальное название в русском прокате (коротко, без года, если не нужен)
 или пусто, если не уверен","kind":"Фильм" или "Сериал","desc":"1 предложение о сцене без спойлера развязки"}}"""
         try:
-            data = _json(_claude(prompt, 300)) or {}
+            data = _json(_claude(prompt, 300, "fast")) or {}
             film = str(data.get("film") or "").strip()[:40]
             kind = "Сериал" if str(data.get("kind", "")).lower().startswith("сериал") else "Фильм"
             desc = str(data.get("desc") or "").strip()[:300]
@@ -742,7 +754,7 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
 Ответь ТОЛЬКО JSON: {{"title":"до 70 символов, цепляет, 1 эмодзи","desc":"1–2 предложения + призыв подписаться",
 "tags":"8–12 хэштегов через пробел, популярные и нишевые, обязательно #shorts"}}"""
     try:
-        data = _json(_claude(prompt, 600)) or {}
+        data = _json(_claude(prompt, 600, "fast")) or {}
         return {"title": str(data.get("title") or base["title"])[:100],
                 "desc": str(data.get("desc") or base["desc"])[:500],
                 "tags": str(data.get("tags") or tags)[:300]}
@@ -790,7 +802,7 @@ Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой) — "m
 если это художественный фильм или сериал (актёры, кино-съёмка, часто чёрные полосы) — "movie"; иначе — "auto".
 Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
     try:
-        c = str((_json(llm(blocks, 200)) or {}).get("content", "auto")).lower()
+        c = str((_json(llm(blocks, 200, "fast")) or {}).get("content", "auto")).lower()
         return c if c in ("mlbb", "pubg", "movie") else "auto"
     except Exception as e:
         log.warning("detect_content failed: %s", e)

@@ -28,7 +28,7 @@ def write_text(segments, start, end, lang) -> dict:
 - outro: твоё мнение или вывод + вопрос зрителю для комментариев (до 15 слов).
 Живая разговорная речь, без хэштегов и эмодзи.
 Ответь ТОЛЬКО JSON: {{"intro":"...","outro":"..."}}"""
-    data = ai._json(ai._claude(prompt, 400)) or {}
+    data = ai._json(ai._claude(prompt, 400, "fast")) or {}
     return {"intro": str(data.get("intro", "")).strip(), "outro": str(data.get("outro", "")).strip()}
 
 

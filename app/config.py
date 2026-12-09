@@ -25,7 +25,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")   # «умная» модель: выбор моментов, кадры событий
+# «быстрая» дешёвая модель: переводы, заголовки, проверки. Модель под задачу бот выбирает сам.
+CLAUDE_MODEL_FAST = os.getenv("CLAUDE_MODEL_FAST", "claude-haiku-5-5")
 # вместо Claude можно ключ Gemini (Google AI Studio, есть бесплатный уровень); если заданы оба — берём Claude
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")   # пусто — бот сам выберет свежую модель Flash
