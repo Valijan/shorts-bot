@@ -22,17 +22,108 @@ EDIT_DIR = fx.MUSIC_DIR / "edit"
 DEFAULT_MUSIC_URL = "https://youtu.be/AvXRRSVjtQ4"   # музыка из референса владельца
 PIECE_MAX = 2.6
 
+# Музыка референса (канал MoviqHub, названия треков из описаний его роликов) по настроению сцены.
+# У него на каждый ролик один трек: тихо под сценой и в полный голос на эдите про героя.
+REF_DIR = fx.MUSIC_DIR / "ref"
+REF_TRACKS = {
+    "ego": "SkyCan - Ego",                                            # Топ Ган
+    "matadora": "MATADORA Extended",                                  # Волк с Уолл-стрит
+    "enigma": "UMBASA - ENIGMA slowed reverb",                        # Джон Уик, Переводчик
+    "pumpit": "Black Eyed Peas - Pump It",                            # Такси 3
+    "beggin": "Maneskin - Beggin",                                    # Гонка
+    "headlights": "Alan Walker Alok Headlights KIDDO slowed reverb",  # Тёмный рыцарь (грустное)
+}
+REF_BY_MOOD = {
+    "action": ["enigma", "ego", "pumpit"],
+    "tension": ["enigma", "matadora"],
+    "drama": ["ego", "beggin"],
+    "sad": ["headlights"],
+    "calm": ["matadora", "pumpit"],
+}
 
-def plan_music() -> tuple[Path | None, float, float]:
-    """Трек для эдита, где в нём первая сильная доля и длина плана (BEATS_PER_SHOT долей)."""
-    track = _edit_track()
+
+def _ref_file(key: str) -> Path:
+    return REF_DIR / f"{key}.mp3"
+
+
+def fetch_ref(key: str) -> Path | None:
+    """Скачивает трек референса поиском на YouTube (один раз, дальше берётся с диска)."""
+    f = _ref_file(key)
+    if f.exists() and f.stat().st_size > 200_000:
+        return f
+    from yt_dlp import YoutubeDL
+    from . import config as cfg
+    REF_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = REF_DIR / f"_{key}"
+    tmp.mkdir(exist_ok=True)
+    opts = {"format": "ba/b", "outtmpl": str(tmp / "src.%(ext)s"), "quiet": True, "no_warnings": True,
+            "noplaylist": True, "match_filter": lambda i, *a, **k: None if (i.get("duration") or 0) <= 600
+            else "слишком длинное — не песня"}
+    if getattr(cfg, "YTDLP_COOKIES", "") and Path(cfg.YTDLP_COOKIES).exists():
+        opts["cookiefile"] = cfg.YTDLP_COOKIES
+    try:
+        with YoutubeDL(opts) as y:
+            y.download([f"ytsearch1:{REF_TRACKS[key]}"])
+        src = next(iter(sorted(tmp.iterdir())), None)
+        if not src:
+            return None
+        media.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100",
+                   "-c:a", "libmp3lame", "-b:a", "256k", str(f)])
+        return f
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ref_track(mood: str) -> Path | None:
+    """Трек референса под настроение сцены. Не скачался — None (дальше обычные папки музыки)."""
+    keys = list(REF_BY_MOOD.get(mood) or REF_BY_MOOD["drama"])
+    random.shuffle(keys)
+    for k in keys:
+        try:
+            f = fetch_ref(k)
+            if f:
+                return f.resolve()
+        except Exception as e:
+            log.warning("ref track %s failed: %s", k, e)
+    return None
+
+
+def hot_start(track: Path, win: float = 20.0) -> float:
+    """С какой секунды у песни самая «жирная» часть (дроп/припев) — громкость низких частот по окнам."""
+    import numpy as np
+    sr = 2000
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(track), "-ac", "1", "-ar", str(sr),
+                        "-af", "lowpass=f=200", "-f", "f32le", "-"], capture_output=True)
+    x = np.frombuffer(r.stdout, dtype=np.float32)
+    n = int(len(x) / sr)
+    if n < win + 10:
+        return 0.0
+    per = np.sqrt(np.add.reduceat(x * x, np.arange(0, n * sr, sr)) / sr)[:n]
+    w = int(win)
+    score = np.convolve(per, np.ones(w), mode="valid")       # сумма громкости за окно
+    lim = max(1, len(score) - 1)
+    sc = score[:lim]
+    best = int(np.argmax(sc >= sc.max() * 0.97))   # самое раннее окно почти с максимумом = начало дропа
+    return float(max(0, best - 1))   # на секунду раньше — чтобы склейка попала ровно в начало дропа
+
+
+def plan_music(mood: str = "", track: Path | None = None) -> tuple[Path | None, float, float]:
+    """Трек для эдита (тот же, что под сценой, или трек референса по настроению), откуда его играть
+    (самая сильная часть песни, первая доля в ней) и длина плана (BEATS_PER_SHOT долей)."""
+    track = track or ref_track(mood) or _edit_track()
     if not track:
         return None, 0.0, 2.0
     try:
-        first, beat = beat_info(track)
+        hot = hot_start(track) if track.parent.resolve() == REF_DIR.resolve() else 0.0
+    except Exception:
+        hot = 0.0
+    try:
+        first, beat = beat_info(track, hot)
+        first += hot
     except Exception as e:
         log.warning("beat detect failed: %s", e)
-        first, beat = 0.0, 60 / 92
+        first, beat = hot, 60 / 92
     piece = beat * BEATS_PER_SHOT
     while piece < 1.4:
         piece += beat
@@ -46,11 +137,11 @@ def _edit_track() -> Path | None:
     return random.choice(files).resolve() if files else None
 
 
-def beat_info(track: Path) -> tuple[float, float]:
-    """(первая сильная доля, длина доли в сек.) — по огибающей громкости низких частот, без librosa."""
+def beat_info(track: Path, start: float = 0.0) -> tuple[float, float]:
+    """(первая сильная доля от start, длина доли в сек.) — по огибающей низких частот, без librosa."""
     import numpy as np
     sr = 11025
-    r = subprocess.run(["ffmpeg", "-v", "error", "-t", "30", "-i", str(track), "-ac", "1", "-ar", str(sr),
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", "30", "-i", str(track), "-ac", "1", "-ar", str(sr),
                         "-af", "lowpass=f=180", "-f", "f32le", "-"], capture_output=True)
     x = np.frombuffer(r.stdout, dtype=np.float32)
     if len(x) < sr * 4:
@@ -106,7 +197,12 @@ def import_music(url: str = DEFAULT_MUSIC_URL, minutes: int = 12, chunk: int = 4
 
 
 def ensure_music():
-    """При старте бота: папка эдита пустая — сами качаем музыку из референса."""
+    """При старте бота: заранее качаем треки референса (MoviqHub), чтобы монтаж их не ждал."""
+    for k in REF_TRACKS:
+        try:
+            fetch_ref(k)
+        except Exception as e:
+            log.warning("ref track %s: %s", k, e)
     try:
         if not fx.mood_files("edit") if EDIT_DIR.is_dir() else True:
             n = import_music()

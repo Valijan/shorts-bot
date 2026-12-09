@@ -102,9 +102,10 @@ def pick_mood_track(mood: str) -> Path | None:
     return random.choice(files).resolve() if files else None
 
 
-def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16) -> bool:
+def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16,
+                   track: Path | None = None) -> bool:
     """Тихая музыка под сцену фильма: приглушается под речью, плавно входит и уходит. Нет треков — False."""
-    track = pick_mood_track(mood)
+    track = track or pick_mood_track(mood)
     if not track:
         return False
     from .media import probe

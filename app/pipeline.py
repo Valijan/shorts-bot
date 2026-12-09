@@ -16,7 +16,7 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (85, 130)}
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (115, 170)}   # как у MoviqHub: ролик 2–3 мин вместе с эдитом
 # игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–2 мин, её режем на 3–4 части по ~30 с
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 
@@ -141,14 +141,15 @@ def guess_mood(A, a, b) -> str:
     return best if sc[best] >= 1.0 else "drama"
 
 
-def movie_parts(clips, A, st):
-    """Режет сцены на части и подбирает к каждой части крючок, а к сцене — настроение музыки."""
+def movie_parts(clips, A, st, split: bool = True):
+    """Режет сцены на части (split=False — сцена целиком, как у референса с эдитом про героя)
+    и подбирает к каждой части крючок (белая шапка), а к сцене — настроение музыки."""
     out, scenes = [], []
     for c in clips:
         if c.get("labels") or c.get("part"):
             out.append(c)
             continue
-        ps = split_scene(c, A["segments"], A["cuts"])
+        ps = split_scene(c, A["segments"], A["cuts"]) if split else [dict(c)]
         scenes.append(ps)
         out += ps
     if not scenes:
@@ -514,8 +515,9 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
     if movie:
         st = {**st, **MOVIE_FORCE, "review": "on" if st.get("kino_review") == "on" else "off"}
         # с эдитом про героя сцена идёт целиком: зритель видит, кто есть кто, а в конце — эдит про героя
-        if st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on":
-            clips = movie_parts(clips, A, st)
+        # шапка и настроение музыки нужны и целой сцене — раньше с эдитом их не было вовсе
+        split = st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on"
+        clips = movie_parts(clips, A, st, split=split)
         clips = cap_film(clips, st)
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
     lb = A.get("letterbox") if movie else None
@@ -804,7 +806,7 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total):
     a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
     try:
         progress(f"🎬 Эдит про героя {i}/{total}…")
-        track, first, piece = outro.plan_music()   # склейки в долю бита
+        track, first, piece = outro.plan_music(c.get("music", ""), c.get("_track"))   # склейки в долю бита
         picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece)
         if not picks:
             log.info("hero outro: крупных планов лица не нашёл — без эдита")
@@ -843,7 +845,8 @@ def _finish(out, d, c, st, info, progress, i, total):
         # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
         try:
             dst = d / "music.mp4"
-            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"]):
+            c["_track"] = outro.ref_track(c.get("music", ""))   # один трек на ролик, как у референса
+            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"]):
                 out = dst
         except Exception as e:
             log.warning("movie music failed: %s", e)
