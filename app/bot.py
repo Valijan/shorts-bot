@@ -1006,6 +1006,8 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     ytupload.cleanup_old(OUTBOX)
     cid = uuid.uuid4().hex[:10]
     shutil.copy(r["path"], OUTBOX / f"{cid}.mp4")
+    if r.get("cover") and Path(r["cover"]).exists():   # обложка уйдёт на YouTube вместе с клипом
+        shutil.copy(r["cover"], OUTBOX / f"{cid}.jpg")
     chk = clip_safety(r, A)
     content = r.get("content", "auto")
     chan = "kino" if content == "movie" else "game"

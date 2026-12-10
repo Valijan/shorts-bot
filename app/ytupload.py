@@ -391,7 +391,7 @@ def _type_box(page, sel: str, text: str):
 
 
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
-           shot_dir: Path | None = None, chan: str = "game") -> dict:
+           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None) -> dict:
     """{'ok', 'url', 'error', 'shot', 'private_fallback'}"""
     from playwright.sync_api import sync_playwright
     want = _chan(chan)
@@ -429,6 +429,15 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 _type_box(page, "#description-textarea #textbox", desc[:4900])
             except Exception as e:
                 log.warning("описание не заполнилось: %s", e)
+            if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
+                try:
+                    page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
+                                 "#file-loader, input[type=file][accept*='image']").first.set_input_files(
+                        str(thumb), timeout=15000)
+                    page.wait_for_timeout(2500)
+                    res["thumb"] = True
+                except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
+                    log.warning("обложка не поставилась: %s", e)
             _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
                                 "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"])
             if adult:

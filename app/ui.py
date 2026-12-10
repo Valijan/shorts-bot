@@ -247,12 +247,13 @@ async def publish(bot: Bot, cid: str, chat: int):
             continue
         if p == "yt":
             res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
-                                          g.get("yt_vis", "PUBLIC"), None, chan)
+                                          g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
         _log_pub(p, meta["title"], res)
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
+            note += " · с обложкой" if res.get("thumb") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
         else:
             failed.append(p)
@@ -280,6 +281,7 @@ async def publish(bot: Bot, cid: str, chat: int):
     else:
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
+        (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
         await msg.edit_text("\n".join(lines))
 
 

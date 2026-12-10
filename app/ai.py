@@ -357,8 +357,9 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                       "до 40 символов, лучше вопрос или интрига, без хэштегов; самое сильное слово выдели "
                       "звёздочками, напр. «iPhone *худшая* платформа?»)\nи тип: kill, tip, funny или best.")
     hero_field = ', "hero":"...", "cover":"..."' if content == "movie" else ""
-    length_rule = (f"от {lmin} до 60 секунд; длиннее 60 (максимум {lmax}) — только если без последних секунд "
-                   "сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
+    soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит ~6 с — весь ролик укладываем в минуту
+    length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
+                   "секунд сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
     prompt = f"""Ты — опытный монтажёр YouTube Shorts. Ниже расшифровка видео с таймкодами в секундах.
 
 {goal}
