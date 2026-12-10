@@ -88,6 +88,14 @@ def _meta(cid: str) -> dict:
 
 async def pub_enqueue(bot: Bot, cid: str, chat: int):
     """Одобренный клип: сразу в публикацию или в очередь по расписанию."""
+    mf = B.OUTBOX / f"{cid}.json"
+    try:   # пометка «одобрен» — после перезапуска бот сам доопубликует его
+        meta = json.loads(mf.read_text())
+        if not meta.get("approved"):
+            meta["approved"] = True
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
+    except Exception:
+        pass
     if B.get_global().get("sched", "now") == "now":
         await B.YTQ.put((cid, chat))
         return
@@ -151,7 +159,7 @@ async def copyright_watch(bot: Bot, chat: int = 0) -> str:
     except Exception:
         last = {}
     chat = chat or B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
-    lines, alert = [], False
+    lines = []
     for chan, ch in ytupload.CHANNELS.items():
         r = await asyncio.to_thread(ytupload.copyright_check, chan)
         if not r["ok"]:
@@ -160,12 +168,10 @@ async def copyright_watch(bot: Bot, chat: int = 0) -> str:
         new = r["claims"] - last.get(chan, r["claims"])   # первая проверка — только запоминаем
         last[chan] = r["claims"]
         if r["strike"]:
-            alert = True
             ytupload.set_pause(chan, "в Studio найдено предупреждение за авторские права")
             lines.append(f"🛑 {ch['name']}: похоже на СТРАЙК. Загрузки на этот канал остановлены. Открой Studio → "
                          "«Авторские права» и посмотри, какое видео и от кого. Не загружай этот фильм снова.")
         elif new > 0:
-            alert = True
             lines.append(f"⚠️ {ch['name']}: новых заявок Content ID: {new} (всего {r['claims']}). Это ещё не страйк: "
                          "обычно правообладатель просто забирает доход с ролика. Но этот фильм лучше больше не резать.")
         else:
@@ -624,6 +630,16 @@ def ready_clips() -> list[tuple[str, dict, str]]:
     return out
 
 
+async def resume_publishing(bot: Bot):
+    """После перезапуска: одобренные клипы, которые стояли в очереди публикации (она в памяти), — снова туда."""
+    todo = [cid for cid, meta, state in ready_clips() if state == "wait" and meta.get("approved")]
+    chat = B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+    for cid in todo:
+        await B.YTQ.put((cid, chat))
+    if todo and chat:
+        await bot.send_message(chat, f"♻️ Доопубликую клипы, не успевшие выйти до перезапуска: {len(todo)}.")
+
+
 def queue_view():
     st = B.STATE
     lines = ["📋 <b>Очередь</b>"]
@@ -795,6 +811,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             j = B.queue.get_nowait()
             B.queue.task_done()
             n += 1
+            if j.get("status_id"):
+                B.DROPPED.append((j["chat_id"], j["status_id"]))
             if j.get("live_key"):
                 shutil.rmtree(j.get("workdir", ""), ignore_errors=True)
         B.jobs_sync()

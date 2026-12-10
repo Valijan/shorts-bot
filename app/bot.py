@@ -21,7 +21,7 @@ from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError, Telegr
                                 TelegramServerError)
 from aiogram.methods import GetUpdates
 from magic_filter import RegexpMode
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
@@ -48,7 +48,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed")
+            "qid", "sent", "added", "resumed", "last_sent")
 
 
 def jobs_sync():
@@ -343,7 +343,9 @@ class AccessMiddleware(BaseMiddleware):
 
 HELP = (
     "🎬 <b>Нарезка видео в Shorts</b>\n\n"
-    "Пришли видеофайл (до 2 ГБ) или ссылку. В подписи можно указать:\n"
+    "Пришли видеофайл (до 2 ГБ) или ссылку — или сразу много ссылок одним сообщением, по одной в строке: "
+    "каждое видео встанет в очередь, тип (фильм/игра) бот определит сам. Очередь переживает перезапуск, "
+    "смотреть её — 📋 Очередь (/queue).\n\nВ подписи можно указать:\n"
     "• <code>mlbb 2</code>, <code>pubg</code>, <code>фильм 5</code> — тип видео и число клипов\n"
     "• <code>1:20-2:05</code> — вырезать именно этот кусок (можно несколько через запятую)\n"
     "• <code>топ</code> — один шортс «Топ-5 моментов»\n\n"
@@ -367,11 +369,6 @@ MENU_COMMANDS = [
 ]
 
 
-@router.message(CommandStart())
-async def start(m: Message):
-    await m.answer(HELP + "\n\n" + settings_text(m.from_user.id))
-
-
 @router.message(Command("help"))
 async def help_(m: Message):
     await m.answer(HELP)
@@ -380,11 +377,6 @@ async def help_(m: Message):
 @router.message(Command("id"))
 async def my_id(m: Message):
     await m.answer(f"Твой ID: <code>{m.from_user.id}</code>")
-
-
-@router.message(Command("settings"))
-async def settings(m: Message):
-    await m.answer(settings_text(m.from_user.id), reply_markup=menu_kb())
 
 
 @router.message(Command("watermark"))
@@ -502,17 +494,6 @@ async def music(m: Message):
                    "Включить: /settings → ✨ Эффекты и звук.\n"
                    "⚠️ Бери музыку без авторских прав (YouTube Audio Library), иначе Content ID.\n\n"
                    f"Сейчас:\n{names}\n\nУдалить всё: <code>/music clear</code>")
-
-
-@router.message(Command("queue"))
-async def show_queue(m: Message):
-    cur = STATE["job"]
-    lines = [f"▶️ Сейчас: {cur.get('label', 'видео')}" if cur else "Сейчас ничего не обрабатывается."]
-    pending = list(queue._queue)  # noqa: SLF001
-    if pending:
-        lines.append(f"⏳ В очереди: {len(pending)}")
-        lines += [f"{i}. {j.get('label', 'видео')}" for i, j in enumerate(pending, 1)]
-    await m.answer("\n".join(lines))
 
 
 @router.message(Command("cancel"))
@@ -2089,7 +2070,9 @@ async def restore_jobs(bot: Bot):
     keep = []
     for j in jobs:
         if j.pop("running", False):   # на нём бот и оборвался
-            j["resumed"] = j.get("resumed", 0) + 1
+            done = len(j.get("sent", []))   # был прогресс (новые клипы) — это не «зависшее» видео, счёт заново
+            j["resumed"] = 1 if done > j.get("last_sent", -1) else j.get("resumed", 0) + 1
+            j["last_sent"] = done
         label = html.escape(j.get("label", "видео"))
         if j.get("resumed", 0) > 3:   # видео трижды роняло бота — не крутим по кругу
             by_chat.setdefault(j["chat_id"], []).append(f"⛔ {label} — убрал: 3 раза обрывалось на нём")
@@ -2269,6 +2252,7 @@ async def main():
     asyncio.create_task(yt_worker(bot))
     await asyncio.to_thread(sweep_jobs, 0)   # после перезапуска сессий нет — все старые папки задач мусор
     await restore_jobs(bot)
+    await ui.resume_publishing(bot)
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))

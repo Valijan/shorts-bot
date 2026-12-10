@@ -4,7 +4,6 @@ from pathlib import Path
 
 from . import config as cfg
 
-HL = r"{\c&H00E5FF&}"  # жёлто-оранжевый (BGR)
 RESET = r"{\c&HFFFFFF&}"
 
 

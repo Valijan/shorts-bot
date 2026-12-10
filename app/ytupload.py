@@ -190,43 +190,12 @@ def _has_cookies(ctx) -> bool:
     return ("LOGIN_INFO", True) in names and ("SID", True) in names
 
 
-def _channel_name(ctx) -> str:
-    """Открывает Studio и возвращает название канала; пусто — канал в Studio не выбран."""
-    page = ctx.new_page()
-    try:
-        page.goto(STUDIO, wait_until="domcontentloaded", timeout=60000)
-        try:   # Studio переходит на страницу канала не сразу — на слабом ПК до полуминуты
-            page.wait_for_url("**/channel/**", timeout=40000)
-        except Exception:
-            LAST_URL["url"] = page.url
-            try:
-                d = cfg.DATA_DIR / "yt-shots"
-                d.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(d / "status_last.png"))
-            except Exception:
-                pass
-            return ""
-        for sel in ("#entity-name", "ytcp-navigation-drawer #entity-name", ".entity-name"):
-            try:
-                name = page.locator(sel).first.inner_text(timeout=8000).strip()
-                if name:
-                    return name
-            except Exception:
-                continue
-        return "канал подключён"
-    except Exception:
-        return ""
-    finally:
-        page.close()
-
-
 def no_channel(chan: str) -> str:
     return (f"вход есть, но в этом окне выбран не тот канал. Нажми «Войти: {_chan(chan)['name']}», "
             f"в окне на ПК нажми на аватар → «Сменить аккаунт» и выбери канал «{_chan(chan)['name']}», "
             "подожди, пока откроется его Studio")
 
 
-NO_CHANNEL = no_channel("game")   # для старого кода
 
 
 VERIFY_RE = re.compile(r"Подтверждение личности|подтвердите личность|Verify it.s you|confirm it.s you", re.I)
@@ -291,7 +260,6 @@ def set_pause(chan: str, reason: str = ""):
         _pause_flag(chan).unlink(missing_ok=True)
 
 
-CLAIM_RE = re.compile(r"Авторские права|Заявка Content ID|Copyright claim|Copyright", re.I)
 STRIKE_RE = re.compile(r"предупреждени\w* о нарушении авторских прав|copyright strike|удален\w* по жалобе|"
                        r"takedown", re.I)
 

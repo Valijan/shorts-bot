@@ -101,22 +101,6 @@ def loudness_per_sec(path: Path) -> np.ndarray:
     return 20 * np.log10(np.array(vals) / 32768)
 
 
-def detect_cuts(path: Path) -> list[float]:
-    """Моменты смены сцен (секунды)."""
-    try:
-        from scenedetect import SceneManager, open_video
-        from scenedetect.detectors import ContentDetector
-
-        video = open_video(str(path))
-        sm = SceneManager()
-        sm.auto_downscale = True
-        sm.add_detector(ContentDetector(threshold=27))
-        sm.detect_scenes(video, frame_skip=1)
-        return [s[0].get_seconds() for s in sm.get_scene_list()][1:]
-    except Exception:
-        return []
-
-
 def detect_letterbox(path: Path, duration: float) -> tuple[int, int, int, int] | None:
     """Чёрные полосы фильма (2.39:1 внутри 16:9): (w, h, x, y) полезной картинки или None.
     Смотрим 8 мест по всему фильму и берём самую большую найденную область — тёмная сцена
@@ -158,61 +142,6 @@ def extract(src: Path, start: float, end: float, dst: Path, crop: tuple | None =
         *enc.MID,
         *enc.MID_A, str(dst),
     ])
-
-
-def face_track(clip: Path, cuts: list[float], src_w: int, src_h: int):
-    """Возвращает (доля кадров с лицами, [(время_начала_плана, x_кропа), ...])."""
-    crop_w = int(src_h * 9 / 16) // 2 * 2
-    center = max(0, src_w - crop_w) // 2
-    try:
-        import cv2
-
-        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    except Exception:  # нет детектора лиц — используем размытый фон
-        return 0.0, [(0.0, center)]
-    cap = cv2.VideoCapture(str(clip))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25
-    step = max(1, int(round(fps / 3)))  # ~3 проверки в секунду
-    samples, idx = [], 0
-    while True:
-        ok = cap.grab()
-        if not ok:
-            break
-        if idx % step == 0:
-            ok, frame = cap.retrieve()
-            if ok:
-                fh, fw = frame.shape[:2]
-                scale = 480 / fw
-                small = cv2.resize(frame, (480, int(fh * scale)))
-                gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
-                faces = cascade.detectMultiScale(gray, 1.1, 6, minSize=(28, 28))
-                cx = None
-                if len(faces):
-                    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-                    cx = (x + w / 2) / scale * (src_w / fw)
-                samples.append((idx / fps, cx))
-        idx += 1
-    cap.release()
-
-    crop_w = int(src_h * 9 / 16) // 2 * 2
-    max_x = max(0, src_w - crop_w)
-    center = max_x // 2
-    if not samples:
-        return 0.0, [(0.0, center)]
-    face_ratio = sum(1 for _, c in samples if c is not None) / len(samples)
-
-    # Один статичный кроп на каждый план — смотрится как ручной монтаж, без «дрожания»
-    bounds = [0.0] + [c for c in cuts if 0.3 < c] + [1e9]
-    shots, last_x = [], center
-    for a, b in zip(bounds, bounds[1:]):
-        xs = [c for t, c in samples if a <= t < b and c is not None]
-        if xs:
-            x = int(np.median(xs) - crop_w / 2)
-            last_x = min(max(0, x), max_x) // 2 * 2
-        shots.append((a, last_x))
-        if b > samples[-1][0]:
-            break
-    return face_ratio, shots
 
 
 def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: int,
@@ -286,31 +215,6 @@ def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.nda
     n = len(per_frame) // fps + 1
     a2 = np.resize(np.concatenate([per_frame, np.zeros(fps)]), n * fps)[: n * fps]
     return a2.reshape(n, fps).max(axis=1), cuts
-
-
-def motion_per_sec(path: Path) -> np.ndarray:
-    """Интенсивность действия по секундам: разница соседних кадров + вспышки (скиллы, взрывы)."""
-    fps, w, h = 4, 96, 54
-    proc = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-an",
-         "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "rawvideo", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    size, prev, per_frame = w * h, None, []
-    while True:
-        buf = proc.stdout.read(size)
-        if len(buf) < size:
-            break
-        f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
-        if prev is not None:
-            per_frame.append(float(np.mean(np.abs(f - prev))) + 0.5 * abs(float(f.mean() - prev.mean())))
-        prev = f
-    proc.wait()
-    if not per_frame:
-        return np.zeros(1)
-    n = len(per_frame) // fps + 1
-    a = np.resize(np.array(per_frame + [0.0] * fps), n * fps)[: n * fps]
-    return a.reshape(n, fps).max(axis=1)
 
 
 FPS = 30   # кадр/с текущей задачи: 30, у игр в профиле «Максимум» — 60 (см. set_fps)

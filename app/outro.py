@@ -507,7 +507,6 @@ STYLES = {
     # цвет + белая вспышка и «удар» зумом на каждой склейке
     "flash": "eq=contrast=1.18:saturation=1.15:gamma=1.04,unsharp=5:5:0.7:5:5:0,vignette=angle=PI/5",
 }
-STYLE_NAMES = {"bw": "Ч/Б", "teal": "Кино-цвет", "dark": "Тёмный", "flash": "Вспышки"}
 
 
 def pick_style(setting: str) -> str:

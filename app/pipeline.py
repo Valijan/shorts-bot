@@ -49,7 +49,7 @@ def _split_points(words, cuts, a, b):
     for x in cuts:
         if a + PART_MIN < x < b - PART_MIN and not in_word(x):
             pts.append((x, 3.0))
-    for (s1, e1, w1), (s2, _, _) in zip(words, words[1:]):
+    for (_, e1, w1), (s2, _, _) in zip(words, words[1:]):
         gap = s2 - e1
         if gap >= 0.35 and a + PART_MIN < e1 < b - PART_MIN:
             sentence = w1.strip()[-1:] in ".!?…"
@@ -956,12 +956,3 @@ def compile_top(src: Path, workdir: Path, st: dict, A: dict, progress, k=5, piec
     res[0]["title"] = "🏆 Топ-5 моментов"
     return res[0]
 
-
-def process(src: Path, workdir: Path, st: dict, progress, on_clip=None) -> list[dict]:
-    """Совместимость: всё сразу."""
-    A = analyze(src, st, progress)
-    n = int(st.get("clips", 5))
-    clips = choose(A, st, n)
-    if not clips:
-        raise RuntimeError("Не удалось найти подходящие фрагменты")
-    return render(src, workdir, st, A, clips, progress, on_clip)

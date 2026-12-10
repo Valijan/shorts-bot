@@ -45,7 +45,6 @@ ALLOWED_USERS = {
 }
 
 SUB_FONT = os.getenv("SUB_FONT", "DejaVu Sans")
-SHOW_TITLE = os.getenv("SHOW_TITLE", "1") == "1"
 WATERMARK = os.getenv("WATERMARK", "")  # например @mychannel
 YTDLP_COOKIES = os.getenv("YTDLP_COOKIES", "")
 
