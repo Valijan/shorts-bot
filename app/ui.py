@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, Message
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, KeyboardButton,
+                           Message, ReplyKeyboardMarkup)
 
 from . import config as cfg
 from . import digest, live, social, ytupload
@@ -547,11 +548,57 @@ async def show(target, view, edit=True):
         await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
+# Постоянные кнопки внизу чата (вместо клавиатуры) — главные действия в одно нажатие.
+QUICK = {"🏠 Меню": "home", "✂️ Нарезать": "cut", "🤖 Автопилот": "auto", "📤 Публикация": "pub",
+         "🎞 Подборка": "digest", "📊 Статистика": "stats", "⚙️ Настройки": "set", "🛑 Стоп": "stop"}
+REPLY_KB = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text=t) for t in ("🏠 Меню", "✂️ Нарезать", "🤖 Автопилот")],
+              [KeyboardButton(text=t) for t in ("📤 Публикация", "🎞 Подборка", "📊 Статистика")],
+              [KeyboardButton(text=t) for t in ("⚙️ Настройки", "🛑 Стоп")]],
+    resize_keyboard=True, is_persistent=True, input_field_placeholder="Ссылка, файл или кнопка ниже")
+
+
+async def open_screen(m: Message, key: str):
+    uid = m.from_user.id
+    AWAIT.pop(uid, None)
+    views = {"home": home_view, "auto": auto_view, "digest": digest_view, "pub": pub_view}
+    if key in views:
+        await show(m, views[key](), edit=False)
+    elif key == "cut":
+        await show(m, cut_view(uid), edit=False)
+    elif key == "set":
+        await show(m, set_view(uid), edit=False)
+    elif key == "stats":
+        await show(m, await asyncio.to_thread(stats_view_sync), edit=False)
+    elif key == "stop":
+        await B.cancel(m)
+
+
 @router.message(CommandStart())
+async def start_cmd(m: Message):
+    AWAIT.pop(m.from_user.id, None)
+    await m.answer("👋 Кнопки управления — внизу экрана. Чтобы нарезать видео, просто пришли ссылку или файл.",
+                   reply_markup=REPLY_KB)
+    await show(m, home_view(), edit=False)
+
+
 @router.message(Command("menu"))
 async def menu_cmd(m: Message):
     AWAIT.pop(m.from_user.id, None)
+    await m.answer("🏠", reply_markup=REPLY_KB)   # вернуть кнопки внизу, если пропали
     await show(m, home_view(), edit=False)
+
+
+@router.message(Command("settings", "autopilot", "publish", "stats", "cut"))
+async def screen_cmd(m: Message):
+    cmd = (m.text or "").split()[0].lstrip("/").split("@")[0]
+    await open_screen(m, {"settings": "set", "autopilot": "auto", "publish": "pub", "stats": "stats",
+                          "cut": "cut"}[cmd])
+
+
+@router.message(F.text.in_(set(QUICK)))
+async def quick_button(m: Message):
+    await open_screen(m, QUICK[m.text])
 
 
 @router.message(F.text & ~F.text.startswith("/"), lambda m: m.from_user and m.from_user.id in AWAIT)

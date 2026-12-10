@@ -329,9 +329,11 @@ HELP = (
 
 
 MENU_COMMANDS = [
-    ("menu", "Главное меню"), ("live", "Резать эфир сейчас: /live канал"),
-    ("digest", "Подборка за неделю"), ("stop", "Остановить всю работу"),
-    ("update", "Обновить бота"), ("help", "Справка"),
+    ("menu", "🏠 Главное меню и кнопки внизу"), ("cut", "✂️ Нарезать видео"),
+    ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
+    ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
+    ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
+    ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -2147,7 +2149,7 @@ async def main():
     if SUPERVISED:   # домашний ПК: сообщаем, что бот снова в строю (после перезагрузки или /update)
         for u in cfg.ALLOWED_USERS:
             try:
-                await bot.send_message(u, "✅ Бот запущен на ПК и готов к работе.")
+                await bot.send_message(u, "✅ Бот запущен на ПК и готов к работе.", reply_markup=ui.REPLY_KB)
             except Exception:
                 pass
     await dp.start_polling(bot)
