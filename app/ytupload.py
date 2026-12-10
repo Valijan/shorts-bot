@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -68,7 +69,49 @@ def _ensure_chromium():
     log.info("playwright install chromium: %s %s", r.returncode, (r.stdout + r.stderr)[-300:])
 
 
+_CTX_BROWSER: dict[int, str] = {}   # id(контекста) → каким браузером он запущен
+
+
+def _browser_file(chan: str) -> Path:
+    return cfg.DATA_DIR / f"yt-browser-{chan}.txt"
+
+
+def _remember(ctx, chan: str):
+    """Вход в канал через этот браузер работает — в следующий раз для канала берём его первым."""
+    br = _CTX_BROWSER.get(id(ctx))
+    if br:
+        try:
+            _browser_file(chan).write_text(br)
+        except Exception:
+            pass
+
+
+_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+
+
 def _context(p, headless: bool, chan: str = "game"):
+    """Браузер с профилем канала. Один профиль — одно окно: Chrome не открывает профиль, который
+    уже занят (код 21), поэтому окно входа, проверка и загрузка одного канала ждут друг друга."""
+    lock = _PROFILE_LOCKS.setdefault(_chan(chan)["profile"], threading.Lock())
+    got = lock.acquire(timeout=900 if headless else 120)
+    try:
+        ctx = _open_context(p, headless, chan)
+    except Exception:
+        if got:
+            lock.release()
+        raise
+    if got:
+        done = threading.Event()
+
+        def _free(*_):
+            if not done.is_set():
+                done.set()
+                lock.release()
+        ctx.on("close", _free)
+    return ctx
+
+
+def _open_context(p, headless: bool, chan: str = "game"):
     main_prof, chromium_prof = _profiles(chan)
     main_prof.mkdir(parents=True, exist_ok=True)
     opts = dict(headless=headless, viewport=None if not headless else {"width": 1400, "height": 900},
@@ -78,9 +121,13 @@ def _context(p, headless: bool, chan: str = "game"):
         opts["chromium_sandbox"] = True
     errors = []
     order = ["chrome", "msedge", "chromium", "chromium-install"]
-    last = PROFILE.parent / "yt-browser.txt"   # каким браузером в прошлый раз получилось — его первым
-    if last.exists() and last.read_text().strip() in order:
-        order.insert(0, order.pop(order.index(last.read_text().strip())))
+    # каким браузером в прошлый раз ВОШЛИ в этот канал — его первым. Запоминаем только после
+    # успешного входа/загрузки (_remember): если браузер просто не запустился (профиль занят
+    # открытым окном), другой канал не должен переезжать в профиль без входа.
+    for last in (_browser_file(chan), PROFILE.parent / "yt-browser.txt"):
+        if last.exists() and last.read_text().strip() in order:
+            order.insert(0, order.pop(order.index(last.read_text().strip())))
+            break
     for channel in order:
         try:
             if channel == "chromium-install":   # своего Chromium нет — скачиваем и пробуем ещё раз
@@ -100,8 +147,8 @@ def _context(p, headless: bool, chan: str = "game"):
                     raise
                 kw = {k: v for k, v in kw.items() if k != "chromium_sandbox"}   # песочница не завелась — как раньше
                 ctx = p.chromium.launch_persistent_context(str(prof), **kw)
-            log.info("youtube: браузер %s", channel)
-            last.write_text(channel)
+            log.info("youtube: браузер %s (%s)", channel, chan)
+            _CTX_BROWSER[id(ctx)] = channel
             return ctx
         except Exception as e:
             errors.append(f"{channel}: {str(e)[:400]}")
@@ -330,6 +377,7 @@ def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
                     checked = time.time()
                     # Studio нужного канала уже открыта в окне — загрузка пойдёт по прямой ссылке на канал
                     if any(_page_channel(pg) == want["id"] for pg in ctx.pages) or _can_open(ctx, want["id"]):
+                        _remember(ctx, chan)
                         ctx.close()
                         return True, want["name"]
             except Exception as e:
@@ -388,6 +436,7 @@ def status(chan: str = "game") -> tuple[bool, str]:
                 return False, "вход не выполнен"
             cid = _channel_id(ctx)
             if cid == want["id"] or _can_open(ctx, want["id"]):
+                _remember(ctx, chan)
                 return True, want["name"]
             if not cid:
                 return False, f"{no_channel(chan)} (Studio остановилась на {LAST_URL['url'][:80]})"
@@ -553,6 +602,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     res["url"] = h if "/channel/" not in h else ""
                 except Exception:
                     pass
+            _remember(ctx, chan)
             res["ok"] = True
         except Exception as e:
             res["error"] = str(e)[:300]
