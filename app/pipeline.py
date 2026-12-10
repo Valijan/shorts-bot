@@ -519,8 +519,36 @@ def _quality(st: dict, A: dict) -> str:
     return prof
 
 
+OOM_MARKS = ("Cannot allocate memory", "malloc of size", "MemoryError", "Out of memory", "bad_alloc")
+
+
 def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progress,
            on_clip=None, cancel=lambda: False) -> list[dict]:
+    """Монтаж; если ПК упёрся в память (60 к/с в максимальном качестве на слабой машине) —
+    оставшиеся клипы доделываются в быстром качестве, а не роняют всю задачу."""
+    done: list[dict] = []
+
+    def deliver(r):
+        done.append(r)
+        if on_clip:
+            on_clip(r)
+
+    cb = deliver if on_clip else None   # без on_clip файлы клипов должны остаться на диске
+    try:
+        res = _render(src, workdir, st, A, clips, progress, cb, cancel)
+        return done if on_clip else res
+    except Exception as e:
+        if not any(m in str(e) or m in type(e).__name__ for m in OOM_MARKS) or st.get("quality") == "fast":
+            raise
+        rest = clips[len(done):]
+        log.warning("мало памяти — доделываю %d клип(ов) в быстром качестве", len(rest))
+        progress("⚠️ Компьютеру не хватило памяти — доделываю в быстром качестве…")
+        res = _render(src, workdir, {**st, "quality": "fast"}, A, rest, progress, cb, cancel)
+        return done if on_clip else res
+
+
+def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progress,
+            on_clip=None, cancel=lambda: False) -> list[dict]:
     st = _with_detected(st, A)
     content = st.get("content", "auto")
     movie = content == "movie"
