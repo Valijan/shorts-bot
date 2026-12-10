@@ -27,11 +27,12 @@ def _has_session(ctx, key: str) -> bool:
                for c in ctx.cookies())
 
 
-def login_window(key: str, timeout: int = 900) -> tuple[bool, str]:
-    """Открывает окно на ПК со страницей входа; ждём, пока появится сессия (до 15 минут)."""
+def login_window(key: str, timeout: int = 900, chan: str = "game") -> tuple[bool, str]:
+    """Открывает окно на ПК со страницей входа; ждём, пока появится сессия (до 15 минут).
+    chan: "game" — аккаунты для игр, "kino" — отдельные аккаунты для фильмов (свой профиль браузера)."""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        ctx = _context(p, headless=False)
+        ctx = _context(p, headless=False, chan=chan)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(SITES[key]["login"], wait_until="domcontentloaded")
         t0 = time.time()
@@ -45,10 +46,10 @@ def login_window(key: str, timeout: int = 900) -> tuple[bool, str]:
         return False, "не дождался входа (15 минут)"
 
 
-def status(key: str) -> bool:
+def status(key: str, chan: str = "game") -> bool:
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        ctx = _context(p, headless=True)
+        ctx = _context(p, headless=True, chan=chan)
         try:
             return _has_session(ctx, key)
         finally:
@@ -140,12 +141,12 @@ def _instagram(page, path: Path, caption: str):
         raise RuntimeError("Instagram не подтвердил публикацию за 15 минут")
 
 
-def upload(key: str, path: Path, caption: str) -> dict:
+def upload(key: str, path: Path, caption: str, chan: str = "game") -> dict:
     """{'ok', 'url', 'error', 'shot'}"""
     from playwright.sync_api import sync_playwright
     res = {"ok": False, "url": "", "error": "", "shot": None}
     with sync_playwright() as p:
-        ctx = _context(p, headless=True)
+        ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
             (_tiktok if key == "tt" else _instagram)(page, path, caption)

@@ -83,7 +83,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
-                   "auto_chat": 0, "platforms": ["yt"], "sched": "now", "yt_channel": ""}
+                   "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "now", "yt_channel": ""}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
@@ -135,7 +135,7 @@ MENUS = {
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
-GLOBAL_KEYS = {"autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
+GLOBAL_KEYS = {"platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel"}
 PRESETS = {
     "mlbb": ("⚔️ MLBB-стрим", {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game",

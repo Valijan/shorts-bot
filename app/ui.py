@@ -243,9 +243,8 @@ async def publish(bot: Bot, cid: str, chat: int):
     meta = json.loads(mf.read_text())
     g = B.get_global()
     chan = B.meta_chan(meta)
-    plats = meta.get("only") or g.get("platforms") or ["yt"]
-    if chan == "kino":   # TikTok/Instagram подключены игровые — фильмы туда не льём, чтобы не смешивать ниши
-        plats = [p for p in plats if p == "yt"] or ["yt"]
+    # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
+    plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
     names = ", ".join(PLAT_NAMES[p] for p in plats)
     msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
                                        f"({ytupload.CHANNELS[chan]['name']})…")
@@ -258,7 +257,7 @@ async def publish(bot: Bot, cid: str, chat: int):
             res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
-            res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
+            res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
@@ -409,6 +408,7 @@ def digest_view():
 def pub_view():
     g = B.get_global()
     plats = g.get("platforms") or ["yt"]
+    kplats = g.get("platforms_kino") or ["yt"]
     mode = g["yt_mode"]
     sched = g.get("sched", "now")
     text = ("📤 <b>Публикация</b>\n\n"
@@ -419,24 +419,70 @@ def pub_view():
             "а не все разом.\n"
             "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n"
             "<b>Куда что идёт:</b>\n"
-            "🎮 игры и стримы → YouTube «FRAGMENT Clips»" + (" + TikTok" if "tt" in plats else "")
-            + (" + Instagram" if "ig" in plats else "") + "\n"
-            "🎥 фильмы и сериалы → YouTube «Хроногейт Кино»\n"
-            "TikTok и Instagram включаются галочками ниже, вход в каждый — кнопкой «🔑».\n\n"
+            "🎮 игры и стримы → " + " + ".join(PLAT_NAMES[p] for p in plats) + " (игровые аккаунты)\n"
+            "🎥 фильмы и сериалы → " + " + ".join(PLAT_NAMES[p] for p in kplats) + " (свои кино-аккаунты)\n"
+            "Галочки — куда выкладывать, «🔑» — вход в аккаунт (один раз, окно на ПК).\n"
+            "«📲 Старые клипы» — выложить в Instagram/TikTok уже нарезанное за 2 недели.\n\n"
             f"Сейчас: {B.YT_LABELS[mode]} → {', '.join(PLAT_NAMES[p] for p in plats)} · "
             f"{SCHED_LABELS[sched]}" + (f" (ближайший слот {next_slot()})" if sched != "now" else ""))
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
              for k, v in (("off", "выкл"), ("button", "на проверку"), ("auto", "сразу"))]
-    pl = [Btn(text=("✅ " if p in plats else "◻️ ") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
+    pl = [Btn(text="🎮 " + ("✅" if p in plats else "◻️") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
+    kpl = [Btn(text="🎥 " + ("✅" if p in kplats else "◻️") + n, callback_data=f"ui:platk:{p}")
+           for p, n in PLAT_NAMES.items()]
     sc = [Btn(text=("✅ " if sched == k else "") + v, callback_data=f"ui:g:sched:{k}") for k, v in SCHED_LABELS.items()]
     vis = [Btn(text=("✅ " if g["yt_vis"] == k else "") + v, callback_data=f"ui:g:yt_vis:{k}")
            for k, v in B.VIS_LABELS.items()]
-    return text, kb(modes, pl, sc, vis,
+    return text, kb(modes, pl, kpl, sc, vis,
                     [Btn(text="🔑 YouTube: Игры", callback_data="ytlogin:game"),
                      Btn(text="🔑 YouTube: Кино", callback_data="ytlogin:kino")],
-                    [Btn(text="🔑 TikTok", callback_data="ui:login:tt"),
-                     Btn(text="🔑 Instagram", callback_data="ui:login:ig")],
+                    [Btn(text="🔑 🎮 TikTok", callback_data="ui:login:tt:game"),
+                     Btn(text="🔑 🎮 Instagram", callback_data="ui:login:ig:game")],
+                    [Btn(text="🔑 🎥 TikTok", callback_data="ui:login:tt:kino"),
+                     Btn(text="🔑 🎥 Instagram", callback_data="ui:login:ig:kino")],
+                    [Btn(text="📲 Старые клипы → соцсети", callback_data="ui:repost")],
                     [Btn(text="🔎 Проверить входы", callback_data="ui:logins")], [back()])
+
+
+def repost_view():
+    from . import digest
+    items = [i for i in digest.pending(14) if not i.get("adult")]
+    n = {ch: {p: sum(1 for i in items if (i["content"] == "movie") == (ch == "kino") and p not in i.get("posted", []))
+              for p in ("ig", "tt")} for ch in ("game", "kino")}
+    text = ("📲 <b>Старые клипы → Instagram / TikTok</b>\n\n"
+            "Бот хранит копии нарезанных клипов 14 дней. Их можно выложить в соцсети, даже если на YouTube "
+            "они уже вышли. Одно нажатие — 5 лучших клипов (Instagram и TikTok режут охват аккаунтам, "
+            "которые заливают пачками). Каждый клип уходит один раз, 18+ не трогаем. Выходят по расписанию "
+            "из 📤 Публикации.\n\n"
+            f"🎮 игры: Instagram {n['game']['ig']}, TikTok {n['game']['tt']}\n"
+            f"🎥 фильмы: Instagram {n['kino']['ig']}, TikTok {n['kino']['tt']}\n\n"
+            "Сначала войди в нужный аккаунт кнопкой «🔑» в Публикации.")
+    rows = [[Btn(text=f"{'🎮' if ch == 'game' else '🎥'} → {PLAT_NAMES[p]} ({n[ch][p]})",
+                 callback_data=f"ui:repost_go:{ch}:{p}") for p in ("ig", "tt")] for ch in ("game", "kino")]
+    return text, kb(*rows, [Btn(text="⬅️ Назад", callback_data="ui:pub")])
+
+
+async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
+    """Клипы из архива (14 дней) — в очередь публикации только на одну соцсеть."""
+    from . import digest
+    items = digest._load()
+    todo = [i for i in items if not i.get("adult")
+            and (i["content"] == "movie") == (chan == "kino") and plat not in i.get("posted", [])
+            and (digest.ARCHIVE / i["file"]).exists() and i["ts"] >= time.time() - 14 * 86400]
+    todo = sorted(todo, key=lambda i: -float(i.get("score") or 0))[:5]   # по 5 лучших за нажатие: соцсети не любят пачки
+    B.OUTBOX.mkdir(parents=True, exist_ok=True)
+    for i in todo:
+        cid = "r" + i["id"]
+        shutil.copy(digest.ARCHIVE / i["file"], B.OUTBOX / f"{cid}.mp4")
+        tags = B.YT_TAGS.get(i["content"]) or B.YT_TAGS[chan]
+        title = (i.get("title") or ("Момент из фильма" if chan == "kino" else "Момент со стрима")).strip()
+        meta = {"title": title, "desc": f"{title}\n\n{tags}", "adult": False, "reasons": [],
+                "content": i["content"], "chan": chan, "only": [plat], "approved": True}
+        (B.OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
+        i.setdefault("posted", []).append(plat)   # второй раз этот клип в эту соцсеть не уйдёт
+        await pub_enqueue(bot, cid, chat)
+    digest._save(items)
+    return len(todo)
 
 
 def _channel_stats() -> str:
@@ -830,14 +876,27 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         plats.remove(parts[2]) if parts[2] in plats else plats.append(parts[2])
         B.set_setting(uid, "platforms", [p for p in PLAT_NAMES if p in plats] or ["yt"])
         await show(c, pub_view())
+    elif act == "platk":
+        plats = list(B.get_global().get("platforms_kino") or ["yt"])
+        plats.remove(parts[2]) if parts[2] in plats else plats.append(parts[2])
+        B.set_setting(uid, "platforms_kino", [p for p in PLAT_NAMES if p in plats] or ["yt"])
+        await show(c, pub_view())
+    elif act == "repost":
+        await show(c, repost_view())
+    elif act == "repost_go":
+        n = await repost_old(bot, c.message.chat.id, parts[2], parts[3])
+        await c.answer(f"В очередь публикации: {n}" if n else "Нечего выкладывать", show_alert=not n)
+        await show(c, pub_view())
+        return
     elif act == "g":
         B.set_setting(uid, parts[2], parts[3])
         await show(c, pub_view())
     elif act == "login":
         await c.answer()
-        name = social.SITES[parts[2]]["name"]
-        await c.message.answer(f"🔑 На ПК открывается окно {name}. Войди в аккаунт (через AnyDesk) — жду до 15 минут.")
-        ok, info = await asyncio.to_thread(social.login_window, parts[2])
+        chan = parts[3] if len(parts) > 3 else "game"
+        name = social.SITES[parts[2]]["name"] + (" (кино-аккаунт)" if chan == "kino" else " (игровой аккаунт)")
+        await c.message.answer(f"🔑 На ПК открывается окно {name}. Войди в аккаунт — жду до 15 минут.")
+        ok, info = await asyncio.to_thread(social.login_window, parts[2], 900, chan)
         await c.message.answer(f"✅ {name}: вход выполнен" if ok else f"❌ {name}: {html.escape(info)}")
         return
     elif act == "logins":
@@ -845,9 +904,10 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         out = []
         try:
             out += await B.yt_status_lines()
-            for k in ("tt", "ig"):
-                out.append(f"{'✅' if await asyncio.to_thread(social.status, k) else '❌'} "
-                           f"{social.SITES[k]['name']}")
+            for ch, lab in (("game", "🎮"), ("kino", "🎥")):
+                for k in ("tt", "ig"):
+                    out.append(f"{'✅' if await asyncio.to_thread(social.status, k, ch) else '❌'} "
+                               f"{lab} {social.SITES[k]['name']}")
         except Exception as e:
             out.append(f"Ошибка проверки: {html.escape(str(e)[:150])}")
         await c.message.answer("\n".join(out))
