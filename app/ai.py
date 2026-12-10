@@ -139,14 +139,17 @@ def llm(blocks, max_tokens: int = 4000) -> str:
     if cfg.ANTHROPIC_API_KEY:   # основной — Claude; упал (лимит, сеть, баланс) — тот же запрос в Gemini
         try:
             import anthropic
-            client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2)
+            client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2,
+                                         base_url=cfg.ANTHROPIC_BASE_URL or None,
+                                         default_headers={"Authorization": f"Bearer {cfg.ANTHROPIC_API_KEY}"}
+                                         if cfg.ANTHROPIC_BASE_URL else None)
             msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
                                          messages=[{"role": "user", "content": blocks}])
             return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         except Exception as e:
             if not cfg.GEMINI_API_KEY:
                 raise
-            log.warning("claude: %s — запрос ушёл в Gemini", str(e)[:200])
+            log.warning("claude (%s): %s — запрос ушёл в Gemini", cfg.ANTHROPIC_BASE_URL or "anthropic", str(e)[:200])
     if cfg.GEMINI_API_KEY:
         global _gem_off_until
         if time.time() < _gem_off_until:   # лимит исчерпан — не ждём минутами, сразу работаем без ИИ

@@ -576,7 +576,7 @@ async def aikey_pasted(m: Message):
 
 @router.message(Command("aikey", ignore_case=True))
 async def aikey_cmd(m: Message, command: CommandObject):
-    key = (command.args or "").strip().split()[0] if (command.args or "").strip() else ""
+    key = " ".join((command.args or "").split()[:2])   # ключ [+ адрес посредника]
     log.info("aikey: команда получена (%s)", "с ключом" if key else "без ключа")
     await set_ai_key(m, key)
 
@@ -587,6 +587,7 @@ async def set_ai_key(m: Message, key: str):
         return await m.answer(
             f"🧠 ИИ сейчас: <b>{now}</b>.\n\nБесплатно: возьми ключ Gemini на aistudio.google.com/apikey "
             "(кнопка Create API key) и пришли сюда:\n<code>/aikey AIza…</code>\n"
+            "Ключ посредника Claude (mwapi и т.п.): <code>/aikey sk-… https://api.mwapi.dev</code>\n"
             "Ключ Claude (sk-ant-…) тоже присылай: оба работают вместе — Claude основной, Gemini запасной.\n"
             "<code>/aikey off</code> — отключить ИИ.")
     try:
@@ -599,8 +600,16 @@ async def set_ai_key(m: Message, key: str):
         cfg.GEMINI_API_KEY = cfg.ANTHROPIC_API_KEY = ""
         cfg.LLM_ON = False
         return await m.answer("🧠 ИИ отключён.")
+    base = ""
+    if " " in key:   # ключ посредника: /aikey sk-… https://api.mwapi.dev
+        key, base = key.split(None, 1)
+        base = base.strip().rstrip("/")
+        if not base.startswith("http"):
+            return await m.answer("Адрес посредника должен начинаться с https://")
     saved = (cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY)
-    if key.startswith("sk-ant-"):
+    saved_base = cfg.ANTHROPIC_BASE_URL
+    if base or key.startswith("sk-ant-"):
+        cfg.ANTHROPIC_BASE_URL = base if base else ("" if key.startswith("sk-ant-") else cfg.ANTHROPIC_BASE_URL)
         cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = key, ""   # проверяем только новый ключ
     elif key.startswith("AIza") or len(key) >= 30:
         cfg.GEMINI_API_KEY, cfg.ANTHROPIC_API_KEY = key, ""
@@ -615,6 +624,7 @@ async def set_ai_key(m: Message, key: str):
         log.warning("aikey: ключ не подошёл: %s", str(e)[:400])
         if not (is_gem and any(c in str(e) for c in ("Gemini 503", "Gemini 500", "Gemini 429"))):
             cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = saved
+            cfg.ANTHROPIC_BASE_URL = saved_base
             cfg.LLM_ON = bool(cfg.ANTHROPIC_API_KEY or cfg.GEMINI_API_KEY)
             why = ai.gemini_error_text(e) if is_gem else str(e)[:300]
             return await msg.edit_text(f"❌ Ключ не подошёл. {html.escape(why)}")
@@ -626,6 +636,7 @@ async def set_ai_key(m: Message, key: str):
         cfg.GEMINI_API_KEY = saved[1]
     cfg.LLM_ON = True
     _env_set("ANTHROPIC_API_KEY", cfg.ANTHROPIC_API_KEY)
+    _env_set("ANTHROPIC_BASE_URL", cfg.ANTHROPIC_BASE_URL)
     _env_set("GEMINI_API_KEY", cfg.GEMINI_API_KEY)
     both = cfg.ANTHROPIC_API_KEY and cfg.GEMINI_API_KEY
     tail = ("Claude работает основным, Gemini подхватывает, если Claude упал или кончился баланс."
