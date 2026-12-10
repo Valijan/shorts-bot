@@ -665,7 +665,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
-             "film": st.get("film") or A.get("src_title", ""), "cover": cov}
+             "film": st.get("film") or A.get("src_title", ""), "cover": cov, "pattern": c.get("pattern", "")}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
             final.unlink(missing_ok=True)

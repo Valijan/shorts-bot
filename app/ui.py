@@ -11,6 +11,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -221,10 +222,10 @@ async def scheduler(bot: Bot):
             log.exception("scheduler")
 
 
-def _log_pub(plat: str, title: str, res: dict):
+def _log_pub(plat: str, title: str, res: dict, pattern: str = ""):
     with PUBLOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
-                            "url": res.get("url", "")}, ensure_ascii=False) + "\n")
+                            "url": res.get("url", ""), "pattern": pattern}, ensure_ascii=False) + "\n")
 
 
 async def publish(bot: Bot, cid: str, chat: int):
@@ -251,7 +252,7 @@ async def publish(bot: Bot, cid: str, chat: int):
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
-        _log_pub(p, meta["title"], res)
+        _log_pub(p, meta["title"], res, meta.get("pattern", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             note += " · с обложкой" if res.get("thumb") else ""
@@ -449,6 +450,38 @@ def _channel_stats() -> str:
     return text
 
 
+PATTERN_NAMES = {"cliff": "🪝 Обрыв/интрига", "action": "🎯 Одно действие", "detail": "🔎 Скрытая деталь"}
+PAT_CACHE = {"t": 0.0, "text": ""}
+
+
+def _pattern_stats(pubs) -> str:
+    """Средние просмотры кино-Shorts по шаблону названия (сверяем заголовки с каналом «Кино»)."""
+    if time.time() - PAT_CACHE["t"] < 1800:
+        return PAT_CACHE["text"]
+    mine = [(x.get("title", ""), x["pattern"]) for x in pubs if x.get("pattern") and x.get("ok") and x["plat"] == "yt"]
+    text = ""
+    if mine:
+        try:
+            from yt_dlp import YoutubeDL
+            url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['kino']['id']}/shorts"
+            with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 60, "skip_download": True}) as y:
+                ents = y.extract_info(url, download=False).get("entries") or []
+            norm = lambda t: re.sub(r"\W+", "", (t or "").lower())[:30]
+            seen = {norm(e.get("title")): e.get("view_count") or 0 for e in ents}
+            agg = {}
+            for t, pat in mine:
+                v = seen.get(norm(t))
+                if v is not None:
+                    agg.setdefault(pat, []).append(v)
+            rows = sorted(((sum(v) / len(v), pat, len(v)) for pat, v in agg.items()), reverse=True)
+            text = "\n".join(f"• {PATTERN_NAMES.get(p, p)}: ~{int(a):,} просм. в среднем ({n} шт.)".replace(",", " ")
+                             for a, p, n in rows)
+        except Exception as e:
+            log.warning("pattern stats: %s", e)
+    PAT_CACHE.update(t=time.time(), text=text)
+    return text
+
+
 def stats_view_sync():
     now = time.time()
     arch = digest._load()
@@ -472,6 +505,9 @@ def stats_view_sync():
             f"🗓 Ждут публикации по расписанию: {q_counts()}\n\n"
             "📤 Выложено:\n" + ("\n".join(lines) or "• пока ничего") + "\n\n"
             f"📺 Канал YouTube: {_channel_stats()}")
+    pat = _pattern_stats(pubs)
+    if pat:
+        text += "\n\n🏷 Названия кино-клипов (какой шаблон заходит):\n" + pat
     pz = [(c, ytupload.paused(c)) for c in ytupload.CHANNELS]
     text += "".join(f"\n🛑 {ytupload.CHANNELS[c]['name']}: загрузки на паузе — {html.escape(r)}" for c, r in pz if r)
     rows = [[Btn(text="🔄 Обновить", callback_data="ui:stats_r"),

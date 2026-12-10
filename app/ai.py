@@ -350,10 +350,16 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
     sig = f"\n\nСИГНАЛЫ (секунда: громкость/действие/события, выше = ярче):\n{signals}" if signals else ""
     lang_name = LANG_NAMES.get(title_lang, 'русский')
     if content == "movie":
-        title_rule = (f"Для каждого дай заголовок в стиле кино-каналов ({lang_name} язык, до 45 символов): "
-                      "интрига о герое без спойлера развязки + 1 эмодзи в конце (🤯 😱 🫡 😂 🥲), "
-                      "напр. «Ему надо было всего 2 минуты 🫡», «Его друг детства — предатель 🤯», "
-                      "«Он решил отомстить за нее 😱». Без названия фильма и хэштегов. Тип всегда best. "
+        title_rule = (f"Для каждого дай заголовок ({lang_name} язык, до 55 символов, 1 эмодзи в конце: 🤯 😱 🫡 😬 🥲 👇). "
+                      "Выбери под сцену ОДИН из трёх шаблонов, которые сейчас набирают больше всего просмотров "
+                      "в кино-Shorts, и укажи его в поле pattern:\n"
+                      "  cliff — завязка конфликта без развязки, зритель досматривает ради ответа: "
+                      "«Учитель раскусил подставу — такого ответа не ждал никто 👇», «Они связались не с тем парнем 😬»;\n"
+                      "  action — одно конкретное действие из кульминации сцены, просто и прямо: "
+                      "«Он отомстил 😱», «Мальчик из самолёта изменил жизнь начальницы 🥲», «Сбежал из ловушки 🤯»;\n"
+                      "  detail — незаметная деталь/секрет, ТОЛЬКО если фильм известный и персонаж узнаваемый: "
+                      "«Скрытый трюк Тони Старка, который никто не заметил 🤯».\n"
+                      "Не раскрывай концовку, без названия фильма и хэштегов, без «Часть». Тип всегда best. "
                       "В поле hero — кто этот выделившийся персонаж, 1–3 слова без имени актёра, "
                       "напр. «Гений аферы», «Новичок», «Наёмник», «Детектив». "
                       "В поле cover — текст для обложки: 2–4 слова КАПСОМ, интрига без спойлера, "
@@ -362,7 +368,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
         title_rule = (f"Для каждого дай заголовок-крючок для плашки в начале ролика ({lang_name} язык,\n"
                       "до 40 символов, лучше вопрос или интрига, без хэштегов; самое сильное слово выдели "
                       "звёздочками, напр. «iPhone *худшая* платформа?»)\nи тип: kill, tip, funny или best.")
-    hero_field = ', "hero":"...", "cover":"..."' if content == "movie" else ""
+    hero_field = ', "pattern":"cliff", "hero":"...", "cover":"..."' if content == "movie" else ""
     soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит ~6 с — весь ролик укладываем в минуту
     length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
                    "секунд сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
@@ -389,7 +395,8 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
             clips.append({"start": float(c["start"]), "end": float(c["end"]),
                           "title": str(c.get("title", ""))[:60], "score": float(c.get("score", 5)),
                           "type": str(c.get("type", "best")), "hero": str(c.get("hero", ""))[:30],
-                          "cover": str(c.get("cover", ""))[:40]})
+                          "cover": str(c.get("cover", ""))[:40],
+                          "pattern": str(c.get("pattern", ""))[:10]})
         except (KeyError, ValueError, TypeError):
             continue
     return clips
@@ -723,8 +730,9 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
             desc = ""
     else:
         desc = ""
-    tags = "#фильм #кино #эдит"
-    title = " | ".join(x for x in (hook, film, kind) if x) + " " + tags
+    # как у роликов-выбросов: «Крючок 😬 | Название фильма #movies #moment» — название вместо слова «Фильм»
+    tags = "#фильм #кино #movies #moment"
+    title = " | ".join(x for x in (hook, film or kind) if x) + " " + tags
     return {"title": title[:100], "desc": (desc + "\n\n" if desc else "") + tags + " #shorts",
             "tags": tags + " #shorts" + (f" #{re.sub(r'[^\w]', '', film.lower())}" if film else "")}
 
