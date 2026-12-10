@@ -126,8 +126,16 @@ def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16,
     return True
 
 
-def add_music(src: Path, out: Path, has_audio=True, volume=0.22) -> bool:
+def any_music() -> list[Path]:
+    """Фоновая музыка: свои треки из data/music; если их нет — из папок эдита и настроений."""
     files = music_files()
+    if not files:
+        files = [p for sub in ("edit", *MOODS) for p in mood_files(sub)]
+    return files
+
+
+def add_music(src: Path, out: Path, has_audio=True, volume=0.22) -> bool:
+    files = any_music()
     if not files:
         return False
     track = random.choice(files).resolve()

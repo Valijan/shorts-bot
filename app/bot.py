@@ -456,7 +456,13 @@ async def music(m: Message):
             p.unlink(missing_ok=True)
         return await m.answer("🗑 Музыка удалена.")
     files = fx.music_files()
-    names = "\n".join(f"• {html.escape(p.name)}" for p in files[:20]) or "пока пусто"
+    names = "\n".join(f"• {html.escape(p.name)}" for p in files[:20]) or "своих треков нет"
+    extra = {sub: len(fx.mood_files(sub)) for sub in ("edit", *fx.MOODS) if fx.mood_files(sub)}
+    if extra:   # треки в подпапках тоже идут в дело, если своих нет
+        names += "\n\nЕщё в папках: " + ", ".join(
+            f"{'эдит' if k == 'edit' else k} — {v}" for k, v in extra.items())
+        if not files:
+            names += "\n(пока своих треков нет, фоновая музыка берётся отсюда)"
     await m.answer("🎵 <b>Фоновая музыка</b>\nПришли мне аудиофайлы (mp3/m4a) — они сохранятся, и "
                    "к каждому клипу будет подмешиваться случайный трек (тише голоса).\n"
                    "Включить: /settings → ✨ Эффекты и звук.\n"
@@ -1329,7 +1335,7 @@ async def on_set(c: CallbackQuery):
     if key == "pick" and val == "seq":  # по порядку: всё видео частями до минуты
         set_setting(uid, "clips", 0)
         set_setting(uid, "length", "long")
-    if key == "music" and val == "on" and not fx.music_files():
+    if key == "music" and val == "on" and not fx.any_music():
         await c.message.answer("🎵 Сначала пришли мне аудиофайлы с музыкой (см. /music).")
     try:
         await c.message.edit_text(f"{MENUS[sec][0]}\n\n" + settings_text(uid),
