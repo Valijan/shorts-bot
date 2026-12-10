@@ -41,13 +41,15 @@ def cover_text(c: dict) -> str:
     return t
 
 
-def make(src: Path, info: dict, t: float, x: float, y: float, text: str, out: Path) -> Path | None:
+def make(src: Path, info: dict, t: float, x: float, y: float, text: str, out: Path,
+         area=None, keep: float = 0.82) -> Path | None:
     """t — секунда исходника с лучшим кадром героя, x/y — центр лица (доли кадра)."""
     try:
-        ch = int(info["h"] * 0.82) // 2 * 2               # без полосы субтитров
-        cw = min(info["w"], int(ch * W / H)) // 2 * 2
-        cx = int(min(max(x * info["w"] - cw / 2, 0), info["w"] - cw))
-        cy = int(min(max(y * info["h"] - ch * 0.30, 0), max(0, info["h"] * 0.82 - ch)))
+        aw, ah, ax, ay = area or (info["w"], info["h"], 0, 0)   # без чёрных полос
+        ch = int(ah * keep) // 2 * 2                            # без полосы субтитров
+        cw = min(aw, int(ch * W / H)) // 2 * 2
+        cx = int(min(max(x * info["w"] - cw / 2, ax), ax + aw - cw))
+        cy = int(min(max(y * info["h"] - ch * 0.30, ay), ay + max(0, int(ah * keep) - ch)))
         vf = [f"crop={cw}:{ch}:{cx}:{cy}", f"scale={W}:{H}:flags=lanczos",
               "eq=contrast=1.12:saturation=1.15:gamma=1.03", "unsharp=5:5:0.8:5:5:0",
               # затемнение снизу под текст: две полупрозрачные полосы — мягкий переход

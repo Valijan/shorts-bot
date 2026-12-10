@@ -302,23 +302,29 @@ def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
     W = 640
     H = int(info["h"] * W / info["w"]) // 2 * 2
     log_f = Path(str(src) + ".kf.log")
-    # время каждого ключевого кадра — из того же прохода (showinfo), чтобы кадр и время не разъехались
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info", "-skip_frame", "nokey", "-i", str(src), "-an",
-           "-vsync", "passthrough", "-vf", f"showinfo,scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     import numpy as np
     out, frames = [], []
-    with open(log_f, "w", encoding="utf-8", errors="ignore") as lf:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf)
-        size = W * H * 3
-        while True:
-            buf = proc.stdout.read(size)
-            if len(buf) < size:
-                break
-            frames.append(len(frames))
-            fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
-            if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
-                out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
-        proc.wait()
+    # «-fps_mode» — современный флаг (ffmpeg ≥5.1); в новых сборках старого «-vsync» нет вовсе
+    for sync in (["-fps_mode", "passthrough"], ["-vsync", "passthrough"]):
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info", "-skip_frame", "nokey", "-i", str(src), "-an",
+               *sync, "-vf", f"showinfo,scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        out, frames = [], []
+        with open(log_f, "w", encoding="utf-8", errors="ignore") as lf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf)
+            size = W * H * 3
+            while True:
+                buf = proc.stdout.read(size)
+                if len(buf) < size:
+                    break
+                frames.append(len(frames))
+                fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
+                if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
+                    out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
+            proc.wait()
+        if frames:
+            break
+        err = log_f.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[-3:]
+        log.warning("film faces: ffmpeg не отдал кадры (%s): %s", sync[0], " | ".join(err))
     times = [float(m) for m in re.findall(r"pts_time:\s*([\d.]+)", log_f.read_text(encoding="utf-8", errors="ignore"))]
     log_f.unlink(missing_ok=True)
     r0 = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(src)],
@@ -334,7 +340,8 @@ def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
             res.extend({**f, "t": times[k]} for f in faces)
     out = res
     log.info("film faces: %d ключевых кадров, %d лиц", len(frames), len(out))
-    cache["film_faces"] = out
+    if frames:   # пустой результат не запоминаем — в следующей сцене попробуем снова
+        cache["film_faces"] = out
     return out
 
 
@@ -440,6 +447,52 @@ def _font() -> str:
     return ""
 
 
+def picture_area(info: dict, letterbox) -> tuple[int, int, int, int]:
+    """Картинка без чёрных полос: (w, h, x, y)."""
+    if letterbox:
+        return tuple(int(v) for v in letterbox)
+    return info["w"], info["h"], 0, 0
+
+
+def subtitle_keep(src: Path, info: dict, area, cache: dict | None = None) -> float:
+    """Какая доля высоты картинки (сверху) свободна от вшитых субтитров. Смотрим 30 кадров по фильму:
+    строка субтитров во многих кадрах намного резче остального кадра (буквы с обводкой) —
+    ищем такие строки в нижней части картинки."""
+    import numpy as np
+    key = ("sub_keep", tuple(area))
+    if cache is not None and key in cache:
+        return cache[key]
+    aw, ah, ax, ay = area
+    W = 480
+    H = max(2, int(ah * W / aw) // 2 * 2)
+    dur = info.get("duration") or 0
+    edges = []
+    for k in range(30):
+        t = dur * (k + 0.5) / 30
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+               "-vf", f"crop={aw}:{ah}:{ax}:{ay},scale={W}:{H},format=gray", "-f", "rawvideo", "-"]
+        r = subprocess.run(cmd, capture_output=True)
+        if len(r.stdout) < W * H:
+            continue
+        g = np.frombuffer(r.stdout[:W * H], dtype=np.uint8).reshape(H, W).astype(np.float32)
+        edges.append(np.abs(np.diff(g, axis=1)).mean(axis=1))   # горизонтальная резкость по строкам
+    keep = 0.95
+    if len(edges) >= 10:
+        E = np.array(edges)                                    # [кадр, строка]
+        R = E / (np.median(E, axis=1, keepdims=True) + 1e-6)   # резкость строки относительно кадра
+        frac = (R > 2.0).mean(axis=0)                          # в какой доле кадров строка «как текст»
+        lo = int(H * 0.55)
+        thr = max(0.25, float(frac[:lo].max()) + 0.10)
+        rows = [y for y in range(lo, H) if frac[y] >= thr]
+        if rows:
+            keep = max(0.60, min(0.95, rows[0] / H - 0.03))
+        log.info("subtitles: %s — оставляю верхние %.0f%% картинки",
+                 f"полоса с {rows[0] / H * 100:.0f}% высоты" if rows else "не нашёл", keep * 100)
+    if cache is not None:
+        cache[key] = keep
+    return keep
+
+
 # Стили эдита. random — каждый клип в своём, чтобы канал не выглядел одинаково.
 STYLES = {
     # ч/б, жёсткий контраст, виньетка, плёночное зерно (референс владельца)
@@ -462,22 +515,23 @@ def pick_style(setting: str) -> str:
 
 
 def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str],
-          piece: float = 2.0, style: str = "bw") -> Path | None:
+          piece: float = 2.0, style: str = "bw", area=None, keep: float = 0.82) -> Path | None:
     """Склеивает эдит из планов героя. picks: [(старт, x, y центра лица 0..1)].
     Нижние 18% кадра отрезаем: там у фильмов бывают вшитые субтитры — в эдите их быть не должно."""
     if not picks:
         return None
     style = style if style in STYLES else "bw"
     parts, fps = [], 30
-    ch = int(info["h"] * 0.82) // 2 * 2                        # без нижней полосы с субтитрами
-    cw = min(info["w"], int(ch * out_w / out_h)) // 2 * 2
-    if cw < int(ch * out_w / out_h) // 2 * 2:                 # исходник уже кадра — режем по высоте
+    aw, ah, ax, ay = area or (info["w"], info["h"], 0, 0)      # картинка без чёрных полос
+    ch = int(ah * keep) // 2 * 2                               # без нижней полосы с субтитрами
+    cw = min(aw, int(ch * out_w / out_h)) // 2 * 2
+    if cw < int(ch * out_w / out_h) // 2 * 2:                 # картинка уже кадра — режем по высоте
         ch = int(cw * out_h / out_w) // 2 * 2
     for k, pk in enumerate(picks):
         s0, xr = pk[0], pk[1]
         yr = pk[2] if len(pk) > 2 else 0.4
-        cx = int(min(max(xr * info["w"] - cw / 2, 0), info["w"] - cw))
-        cy = int(min(max(yr * info["h"] - ch * 0.42, 0), info["h"] * 0.82 - ch if info["h"] * 0.82 >= ch else 0))
+        cx = int(min(max(xr * info["w"] - cw / 2, ax), ax + aw - cw))
+        cy = int(min(max(yr * info["h"] - ch * 0.42, ay), ay + int(ah * keep) - ch))
         frames = int(round(piece * fps))
         last = k == len(picks) - 1
         fx_in = ""
@@ -485,7 +539,7 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
             fx_in = (f",zoompan=z='if(lt(on,7),1.14-0.02*on,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
                      f"s={out_w}x{out_h}:fps={fps},fade=t=in:st=0:d=0.12:color=white")
         fade = f",fade=t=out:st={piece - 0.6:.2f}:d=0.6" if last else ""
-        vf = (f"crop={cw}:{ch}:{cx}:{max(0, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
+        vf = (f"crop={cw}:{ch}:{cx}:{max(ay, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
               f"{STYLES[style]},setsar=1,format=yuv420p{fade}")
         p = work / f"hero_{k}.mp4"
         media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece:.3f}", "-i", str(src),

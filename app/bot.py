@@ -1094,7 +1094,9 @@ def yt_menu_text() -> str:
 
 @router.message(Command("youtube"))
 async def youtube_cmd(m: Message):
-    await m.answer(yt_menu_text(), reply_markup=yt_menu_kb())
+    """Старое меню заменено общим меню публикации: YouTube (2 канала), TikTok, Instagram — в одном месте."""
+    text, markup = ui.pub_view()
+    await m.answer(text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("ytset:"))
@@ -1631,11 +1633,32 @@ def keep_session(s: dict) -> str:
     return sid
 
 
+def sweep_jobs(max_age: float = 3 * 3600):
+    """Папки задач, которые не принадлежат живой сессии или задаче (остались после перезапуска/ошибки),
+    старше max_age — удаляем: в них исходники фильмов по гигабайту."""
+    root = cfg.DATA_DIR / "jobs"
+    if not root.is_dir():
+        return
+    live = {str(Path(s["workdir"]).resolve()) for s in SESSIONS.values() if s.get("workdir")}
+    live |= set(ACTIVE_WORKDIRS)
+    for d in root.iterdir():
+        try:
+            if d.is_dir() and str(d.resolve()) not in live and time.time() - d.stat().st_mtime > max_age:
+                shutil.rmtree(d, ignore_errors=True)
+                log.info("удалил старую папку задачи %s", d.name)
+        except Exception as e:
+            log.warning("sweep %s: %s", d, e)
+
+
+ACTIVE_WORKDIRS: set = set()   # папки задач, которые прямо сейчас в работе
+
+
 async def janitor():
     while True:
         await asyncio.sleep(600)
         for sid in [k for k, s in SESSIONS.items() if time.time() - s["ts"] > 3 * 3600]:
             drop_session(sid)
+        sweep_jobs()
 
 
 # ---------- Автостоп RunPod ----------
@@ -1851,6 +1874,7 @@ async def worker(bot: Bot):
             if job["type"] == "new":
                 workdir = cfg.DATA_DIR / "jobs" / uuid.uuid4().hex[:10]
                 workdir.mkdir(parents=True, exist_ok=True)
+                ACTIVE_WORKDIRS.add(str(workdir.resolve()))
                 await set_status("⬇️ Скачиваю видео…", force=True)
                 if job["src"] == "url":
                     src = await asyncio.to_thread(ytdl, job["url"], workdir, progress)
@@ -1933,6 +1957,8 @@ async def worker(bot: Bot):
             log.exception("job failed")
             await set_status("❌ " + friendly_error(e), force=True)
         finally:
+            if workdir:
+                ACTIVE_WORKDIRS.discard(str(Path(workdir).resolve()))
             if not session_kept and workdir:
                 shutil.rmtree(workdir, ignore_errors=True)
                 if local_src:
@@ -2095,6 +2121,7 @@ async def main():
     asyncio.create_task(janitor())
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))
+    await asyncio.to_thread(sweep_jobs, 0)   # после перезапуска сессий нет — все старые папки задач мусор
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))

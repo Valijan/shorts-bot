@@ -406,8 +406,11 @@ def pub_view():
             "<b>Расписание:</b> одобренные клипы встают в очередь и выходят в лучшее время, "
             "а не все разом.\n"
             "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n"
-            "<b>Два канала:</b> фильмы и сериалы → 🎥 «Хроногейт Кино», игры и стримы → 🎮 «FRAGMENT Clips». "
-            "У каждого своя очередь и свой вход. Фильмы идут только на YouTube.\n\n"
+            "<b>Куда что идёт:</b>\n"
+            "🎮 игры и стримы → YouTube «FRAGMENT Clips»" + (" + TikTok" if "tt" in plats else "")
+            + (" + Instagram" if "ig" in plats else "") + "\n"
+            "🎥 фильмы и сериалы → YouTube «Хроногейт Кино»\n"
+            "TikTok и Instagram включаются галочками ниже, вход в каждый — кнопкой «🔑».\n\n"
             f"Сейчас: {B.YT_LABELS[mode]} → {', '.join(PLAT_NAMES[p] for p in plats)} · "
             f"{SCHED_LABELS[sched]}" + (f" (ближайший слот {next_slot()})" if sched != "now" else ""))
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")

@@ -4,6 +4,7 @@
 дорезать «ещё 3» без повторного анализа и собрать «Топ-5».
 """
 import logging
+import shutil
 import subprocess
 import json
 import re
@@ -661,6 +662,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
             final.unlink(missing_ok=True)
             if cov:
                 cov.unlink(missing_ok=True)
+            shutil.rmtree(d, ignore_errors=True)   # промежуточные файлы клипа (framed, music, hero…) больше не нужны
         results.append(r)
     return results
 
@@ -837,7 +839,10 @@ def _cover(src, d, c, A, info, movie, i):
                 pick = (f["t"], f["x"], f["y"])
         if not pick:
             pick = ((a + b) / 2, 0.5, 0.45)
-        return cover.make(src, A["info"], pick[0], pick[1], pick[2], cover.cover_text(c), d / f"cover_{i}.jpg")
+        area = outro.picture_area(A["info"], A.get("letterbox") if movie else None)
+        keep = outro.subtitle_keep(src, A["info"], area, A) if movie else 0.95
+        return cover.make(src, A["info"], pick[0], pick[1], pick[2], cover.cover_text(c), d / f"cover_{i}.jpg",
+                          area, keep)
     except Exception as e:
         log.warning("cover: %s", e)
         return None
@@ -856,7 +861,9 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
             return out
         style = outro.pick_style(st.get("edit_style", "random"))
         log.info("hero outro: стиль %s, планы %s", style, [round(p[0], 1) for p in picks])
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, style)
+        area = outro.picture_area(A["info"], A.get("letterbox"))
+        keep = outro.subtitle_keep(src, A["info"], area, A)
+        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, style, area, keep)
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)
