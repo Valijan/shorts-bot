@@ -1,0 +1,8 @@
+{
+  "name": "shorts-bot-mods",
+  "owner": { "name": "Valijan" },
+  "plugins": [
+    { "name": "collision-guard", "source": "./claude-mods/collision-guard",
+      "description": "Спрашивает перед правкой файла shorts-bot, если его за последние 30 минут менял другой чат" }
+  ]
+}

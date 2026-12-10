@@ -1,0 +1,1 @@
+{ "name": "collision-guard", "version": "0.1.0", "license": "MIT", "description": "shorts-bot: перед правкой файла спрашивает, если его за последние 30 минут менял другой чат" }
