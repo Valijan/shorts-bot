@@ -358,12 +358,14 @@ def analyze(src: Path, st: dict, progress) -> dict:
         src_title = (src.parent / "title.txt").read_text(encoding="utf-8").strip()
     except OSError:
         src_title = ""
-    if content == "auto" and not seq and not st.get("ranges") and info["w"] > info["h"]:
+    saved = content   # тип из настроек — только подсказка: фильм с включённым MLBB резался как игра
+    if (content == "auto" or (content in DETECTABLE and not st.get("content_lock"))) \
+            and not seq and not st.get("ranges") and info["w"] > info["h"]:
         # стрим по игре в режиме «auto» резался как разговор: кадр цеплялся за лицо стримера,
         # описание писалось по болтовне. Узнаём игру и дальше работаем как с игрой.
         progress("🎮 Определяю, что за видео…")
         found = ai.detect_content(src, dur, src_title)
-        if found in DETECTABLE:
+        if found in DETECTABLE and found != saved:
             log.info("auto → %s", found)
             content = found
             st = {**st, "content": found}   # дальше в анализе (окна речи и т.п.) — как для этого типа
@@ -435,7 +437,7 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
 
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
-    if A.get("content") in DETECTABLE and st.get("content", "auto") == "auto":
+    if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
         return {**st, "content": A["content"]}
     return st
 
@@ -565,6 +567,11 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
         word_level = True
         if sub_lang == "none":
             seg_in = []
+        elif seg_in and use_llm and st.get("subfix", "on") == "on" and (sub_lang == "orig" or sub_lang == lang):
+            progress(f"✍️ ИИ правит субтитры {i}/{len(clips)}…")
+            kind = {"mlbb": "стрим Mobile Legends", "pubg": "стрим PUBG Mobile", "movie": "сцена из фильма"}
+            seg_in = ai.fix_subs(seg_in, lang or "ru", kind.get(st.get("content"), "") +
+                                 (f", видео: {A['src_title'][:80]}" if A.get("src_title") else ""))
         elif sub_lang != "orig" and sub_lang != lang and seg_in and use_llm:
             try:
                 seg_in = ai.translate(seg_in, sub_lang)

@@ -127,7 +127,8 @@ def _split_segment(start, end, text, words, max_len=8.0, gap=0.8) -> list[dict]:
 # ---------- ИИ: Claude или Gemini ----------
 
 def llm_name() -> str:
-    return "Claude" if cfg.ANTHROPIC_API_KEY else ("Gemini" if cfg.GEMINI_API_KEY else "")
+    names = [n for n, k in (("Claude", cfg.ANTHROPIC_API_KEY), ("Gemini", cfg.GEMINI_API_KEY)) if k]
+    return " + ".join(names)
 
 
 def llm(blocks, max_tokens: int = 4000) -> str:
@@ -135,12 +136,17 @@ def llm(blocks, max_tokens: int = 4000) -> str:
     ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}})."""
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
-    if cfg.ANTHROPIC_API_KEY:
-        import anthropic
-        client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY)
-        msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
-                                     messages=[{"role": "user", "content": blocks}])
-        return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    if cfg.ANTHROPIC_API_KEY:   # основной — Claude; упал (лимит, сеть, баланс) — тот же запрос в Gemini
+        try:
+            import anthropic
+            client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2)
+            msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
+                                         messages=[{"role": "user", "content": blocks}])
+            return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        except Exception as e:
+            if not cfg.GEMINI_API_KEY:
+                raise
+            log.warning("claude: %s — запрос ушёл в Gemini", str(e)[:200])
     if cfg.GEMINI_API_KEY:
         global _gem_off_until
         if time.time() < _gem_off_until:   # лимит исчерпан — не ждём минутами, сразу работаем без ИИ
@@ -855,3 +861,56 @@ w: 3 обычный кил, 4 double, 6 triple, 8 maniac, 10 savage, 7 wiped out
         except (KeyError, ValueError, IndexError, TypeError):
             continue
     return out
+
+
+def fix_subs(segments: list[dict], lang: str = "ru", hint: str = "") -> list[dict]:
+    """ИИ правит текст субтитров клипа после Whisper: ослышки, бессмыслица, пунктуация, ники и термины.
+    Тайминги слов сохраняются: при том же числе слов — как были, иначе раскладываются по длине слов
+    в пределах той же фразы. При любой ошибке возвращает субтитры как были."""
+    idx = [i for i, sg in enumerate(segments) if (sg.get("t") or "").strip() or sg.get("words")]
+    if not idx:
+        return segments
+    lines = []
+    for n, i in enumerate(idx):
+        sg = segments[i]
+        txt = " ".join(w["w"].strip() for w in sg.get("words", []) if w["w"].strip()) or sg.get("t", "")
+        lines.append(f"{n}| {txt.strip()}")
+    prompt = (f"Субтитры короткого видео ({hint or 'клип'}), распознанные Whisper, язык: "
+              f"{LANG_NAMES.get(lang, lang)}. В них ошибки распознавания: перепутанные и выдуманные слова, "
+              "нет пунктуации. Исправь КАЖДУЮ строку — запиши то, что человек скорее всего сказал на самом деле, "
+              "с запятыми и знаками в конце. Не пересказывай, не сокращай, не добавляй фраз, мат оставь как есть, "
+              "имена/ники/названия игр и героев пиши правильно. Если строка — шум, музыка или бред без смысла, "
+              f"верни для неё пустую строку. Ответь ТОЛЬКО JSON: {{\"lines\": [...]}} — ровно {len(lines)} строк "
+              "в том же порядке, без номеров.\n\n" + "\n".join(lines))
+    try:
+        out = _json(llm(prompt, 3000))
+        fixed = out.get("lines") if isinstance(out, dict) else None
+        if not isinstance(fixed, list) or len(fixed) != len(idx):
+            log.warning("fix_subs: ИИ вернул %s строк из %d — оставляю как было",
+                        len(fixed) if isinstance(fixed, list) else "?", len(idx))
+            return segments
+    except Exception as e:
+        log.warning("fix_subs failed: %s", str(e)[:200])
+        return segments
+    res = list(segments)
+    for i, txt in zip(idx, fixed):
+        sg = segments[i]
+        txt = re.sub(r"^\s*\d+\s*\|\s*", "", str(txt or "")).strip()
+        old = [w for w in sg.get("words", []) if w["w"].strip()]
+        toks = txt.split()
+        if not toks:
+            res[i] = {**sg, "t": "", "words": []}
+            continue
+        if len(toks) == len(old):
+            words = [{**w, "w": " " + t} for w, t in zip(old, toks)]
+        else:
+            a = old[0]["s"] if old else sg["s"]
+            b = old[-1]["e"] if old else sg["e"]
+            total = sum(len(t) + 1 for t in toks)
+            words, t0 = [], a
+            for t in toks:
+                t1 = t0 + (b - a) * (len(t) + 1) / total
+                words.append({"s": t0, "e": t1, "w": " " + t})
+                t0 = t1
+        res[i] = {**sg, "t": txt, "words": words}
+    return res

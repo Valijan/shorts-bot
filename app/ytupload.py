@@ -328,7 +328,8 @@ def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
                 # Не тот — ждём дальше: владелец переключает канал через аватар.
                 if time.time() - checked > 20 and _has_cookies(ctx):
                     checked = time.time()
-                    if _channel_id(ctx) == want["id"]:
+                    # Studio нужного канала уже открыта в окне — загрузка пойдёт по прямой ссылке на канал
+                    if any(_page_channel(pg) == want["id"] for pg in ctx.pages) or _can_open(ctx, want["id"]):
                         ctx.close()
                         return True, want["name"]
             except Exception as e:
@@ -358,6 +359,23 @@ def _channel_id(ctx) -> str:
         page.close()
 
 
+def _can_open(ctx, cid: str) -> bool:
+    """Открывается ли Studio канала по прямой ссылке (канал-бренд того же аккаунта)."""
+    page = ctx.new_page()
+    try:
+        page.goto(f"{STUDIO}/channel/{cid}", wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_url(CHAN_RE, timeout=40000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        return _page_channel(page) == cid
+    except Exception:
+        return False
+    finally:
+        page.close()
+
+
 def status(chan: str = "game") -> tuple[bool, str]:
     from playwright.sync_api import sync_playwright
     want = _chan(chan)
@@ -369,7 +387,7 @@ def status(chan: str = "game") -> tuple[bool, str]:
             if not _has_cookies(ctx):
                 return False, "вход не выполнен"
             cid = _channel_id(ctx)
-            if cid == want["id"]:
+            if cid == want["id"] or _can_open(ctx, want["id"]):
                 return True, want["name"]
             if not cid:
                 return False, f"{no_channel(chan)} (Studio остановилась на {LAST_URL['url'][:80]})"
@@ -420,15 +438,22 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
-            page.goto(UPLOAD, wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_timeout(3000)
-            if not _logged_in(page) or not _has_cookies(ctx):
-                raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации")
-            try:   # youtube.com/upload переводит в Studio выбранного канала: /channel/UC…/videos/upload
-                page.wait_for_url(CHAN_RE, timeout=60000)
-            except Exception:
-                pass
-            got = _page_channel(page)
+            # сначала прямо в Studio нужного канала (у владельца несколько каналов — Studio сама
+            # переключается по ссылке); не вышло — через youtube.com/upload (канал по умолчанию)
+            got = ""
+            for url in (f"{STUDIO}/channel/{want['id']}/videos/upload?d=ud", UPLOAD):
+                page.goto(url, wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(3000)
+                if not _logged_in(page) or not _has_cookies(ctx):
+                    raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации")
+                try:
+                    page.wait_for_url(CHAN_RE, timeout=60000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(2000)
+                got = _page_channel(page)
+                if got == want["id"]:
+                    break
             if got != want["id"]:
                 raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
                                    f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))

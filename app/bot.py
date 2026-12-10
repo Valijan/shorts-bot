@@ -51,7 +51,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
@@ -64,6 +64,7 @@ OPTIONS = {
                ("🎬 Сцена 1.5–2 мин", "scene")],
     "confirm": [("Сразу монтаж", "off"), ("👀 Сначала выбор", "on")],
     "subs": [("Оригинал", "orig"), ("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Нет", "none")],
+    "subfix": [("✍️ ИИ правит", "on"), ("Как распознал", "off")],
     "mode": [("Авто", "auto"), ("Лицо", "crop"), ("Размытый фон", "blur"), ("🎮 Игра", "game"),
              ("Сплит", "split")],
     "director": [("🤖 ИИ-монтажник", "on"), ("Только алгоритм", "off")],
@@ -88,7 +89,7 @@ OPTIONS = {
     "autostop": [("Выкл", 0), ("15 мин", 15), ("30 мин", 30), ("60 мин", 60)],
 }
 TITLES = {"content": "Что за видео", "pick": "Как резать", "clips": "Сколько клипов",
-          "length": "Длина клипа", "confirm": "Перед монтажом", "subs": "Субтитры",
+          "length": "Длина клипа", "confirm": "Перед монтажом", "subs": "Субтитры", "subfix": "Исправление субтитров ИИ",
           "mode": "Кадр 9:16", "sub_color": "Цвет слова", "sub_size": "Размер субтитров",
           "sub_pos": "Где субтитры", "title": "Заголовок",
           "sub_words": "Слов в субтитре", "fx": "Эффекты на килах",
@@ -102,7 +103,7 @@ TITLES = {"content": "Что за видео", "pick": "Как резать", "c
           "quality": "Качество видео", "autostop": "Автостоп pod'а без дела"}
 MENUS = {
     "cut": ("✂️ Нарезка", ["content", "pick", "clips", "length", "confirm", "asr", "vision"]),
-    "look": ("🎨 Оформление", ["mode", "director", "title", "subs", "sub_words", "sub_anim", "sub_color", "sub_size", "sub_pos", "censor", "quality"]),
+    "look": ("🎨 Оформление", ["mode", "director", "title", "subs", "subfix", "sub_words", "sub_anim", "sub_color", "sub_size", "sub_pos", "censor", "quality"]),
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
@@ -586,7 +587,8 @@ async def set_ai_key(m: Message, key: str):
         return await m.answer(
             f"🧠 ИИ сейчас: <b>{now}</b>.\n\nБесплатно: возьми ключ Gemini на aistudio.google.com/apikey "
             "(кнопка Create API key) и пришли сюда:\n<code>/aikey AIza…</code>\n"
-            "Ключ Claude (sk-ant-…) тоже подойдёт. <code>/aikey off</code> — отключить ИИ.")
+            "Ключ Claude (sk-ant-…) тоже присылай: оба работают вместе — Claude основной, Gemini запасной.\n"
+            "<code>/aikey off</code> — отключить ИИ.")
     try:
         await m.delete()   # ключ не должен висеть в переписке
     except Exception:
@@ -599,32 +601,37 @@ async def set_ai_key(m: Message, key: str):
         return await m.answer("🧠 ИИ отключён.")
     saved = (cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY)
     if key.startswith("sk-ant-"):
-        cfg.ANTHROPIC_API_KEY = key
+        cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = key, ""   # проверяем только новый ключ
     elif key.startswith("AIza") or len(key) >= 30:
-        cfg.GEMINI_API_KEY, cfg.ANTHROPIC_API_KEY = key, ""   # при обоих ключах берётся Claude — убираем его
+        cfg.GEMINI_API_KEY, cfg.ANTHROPIC_API_KEY = key, ""
     else:
         return await m.answer("Это не похоже на ключ. Ключ Gemini начинается с <code>AIza</code>, Claude — с <code>sk-ant-</code>.")
+    is_gem = bool(cfg.GEMINI_API_KEY)
     cfg.LLM_ON = True
     msg = await m.answer("🧠 Проверяю ключ…")
     try:
-        reply = await asyncio.to_thread(ai.check_key)
+        await asyncio.to_thread(ai.check_key)
     except Exception as e:
-        is_gem = bool(cfg.GEMINI_API_KEY) and not cfg.ANTHROPIC_API_KEY
         log.warning("aikey: ключ не подошёл: %s", str(e)[:400])
-        if is_gem and any(c in str(e) for c in ("Gemini 503", "Gemini 500", "Gemini 429")):
-            # Google ключ принял, просто сейчас перегружен или лимит — сохраняем, бот повторит позже сам
-            _env_set("ANTHROPIC_API_KEY", "")
-            _env_set("GEMINI_API_KEY", cfg.GEMINI_API_KEY)
-            return await msg.edit_text("✅ Ключ Gemini принят и сохранён. Серверы Google сейчас перегружены — "
-                                       "бот будет повторять запросы сам и переключаться между моделями.")
-        cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = saved
-        cfg.LLM_ON = bool(cfg.ANTHROPIC_API_KEY or cfg.GEMINI_API_KEY)
-        why = ai.gemini_error_text(e) if is_gem else str(e)[:300]
-        return await msg.edit_text(f"❌ Ключ не подошёл. {html.escape(why)}")
+        if not (is_gem and any(c in str(e) for c in ("Gemini 503", "Gemini 500", "Gemini 429"))):
+            cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = saved
+            cfg.LLM_ON = bool(cfg.ANTHROPIC_API_KEY or cfg.GEMINI_API_KEY)
+            why = ai.gemini_error_text(e) if is_gem else str(e)[:300]
+            return await msg.edit_text(f"❌ Ключ не подошёл. {html.escape(why)}")
+        # Google ключ принял, просто сейчас перегружен или лимит — сохраняем, бот повторит позже сам
+    # оба ключа живут вместе: Claude — основной, Gemini — запасной, когда Claude недоступен
+    if is_gem:
+        cfg.ANTHROPIC_API_KEY = saved[0]
+    else:
+        cfg.GEMINI_API_KEY = saved[1]
+    cfg.LLM_ON = True
     _env_set("ANTHROPIC_API_KEY", cfg.ANTHROPIC_API_KEY)
     _env_set("GEMINI_API_KEY", cfg.GEMINI_API_KEY)
-    await msg.edit_text(f"✅ ИИ подключён: <b>{reply}</b>, ключ сохранён. "
-                        "Теперь бот сам выбирает лучшие моменты в видео, пишет заголовки и находит убийства в играх.")
+    both = cfg.ANTHROPIC_API_KEY and cfg.GEMINI_API_KEY
+    tail = ("Claude работает основным, Gemini подхватывает, если Claude упал или кончился баланс."
+            if both else ("Можно добавить и второй ключ: " + ("Gemini (AIza…) — запасным." if not is_gem
+                                                                  else "Claude (sk-ant-…) — основным.")))
+    await msg.edit_text(f"✅ ИИ подключён: <b>{ai.llm_name()}</b>, ключ сохранён.\n{tail}")
 
 
 # ---------- Живой режим ----------
@@ -1385,6 +1392,8 @@ def parse_overrides(text: str) -> dict:
     num = re.search(r"(?<![\d/:.])(\d{1,2})(?![\d/:.])", t)
     if num and 1 <= int(num.group(1)) <= 20 and "top" not in over.get("pick", ""):
         over["clips"] = int(num.group(1))
+    if "content" in over:   # тип назван в сообщении — не переопределять автоопределением
+        over["content_lock"] = 1
     if ("content" in over or "clips" in over) and "pick" not in over:
         over["pick"] = "best"
     return over
