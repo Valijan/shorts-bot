@@ -8,6 +8,7 @@
 """
 import logging
 import random
+import re
 import subprocess
 from pathlib import Path
 
@@ -233,51 +234,116 @@ def _recognizer():
     return _sface
 
 
-def find_hero(src: Path, a: float, b: float, work: Path) -> list[dict]:
-    """Все появления героя в сцене: [{'t', 'x' (0..1), 'w' (доля ширины кадра)}].
-    Герой = человек, который больше всех занимает экран (сумма площадей его лица по кадрам)."""
-    import cv2
+def _faces_in(frame, yunet, rec):
+    """Лица на кадре: [{'x','y','w','h' (доли кадра), 'feat'}]."""
     import numpy as np
-    proxy = work / "hero_proxy.mp4"
-    media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src),
-               "-an", "-vf", "scale=640:-2,fps=4", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-               str(proxy)])
-    yunet, _, _ = reframe._detectors()
-    rec = _recognizer()
-    cap = cv2.VideoCapture(str(proxy))
-    dets, k = [], 0
-    while True:
-        ok, fr = cap.read()
-        if not ok:
-            break
-        t = a + k / 4.0
-        k += 1
-        if not yunet:
+    h, w = frame.shape[:2]
+    yunet.setInputSize((w, h))
+    _, faces = yunet.detect(frame)
+    out = []
+    for f in faces if faces is not None else []:
+        if f[14] < 0.7 or f[2] < w * 0.06:   # уверенность и не крошечное лицо
             continue
-        h, w = fr.shape[:2]
-        yunet.setInputSize((w, h))
-        _, faces = yunet.detect(fr)
-        for f in faces if faces is not None else []:
-            if f[14] < 0.7 or f[2] < w * 0.06:   # уверенность и не крошечное лицо
-                continue
-            feat = None
-            if rec:
-                try:
-                    feat = rec.feature(rec.alignCrop(fr, f)).flatten()
-                    feat = feat / (np.linalg.norm(feat) + 1e-9)
-                except Exception:
-                    feat = None
-            dets.append({"t": t, "x": float((f[0] + f[2] / 2) / w), "w": float(f[2] / w), "feat": feat})
-    cap.release()
-    proxy.unlink(missing_ok=True)
-    if not dets:
+        feat = None
+        if rec:
+            try:
+                feat = rec.feature(rec.alignCrop(frame, f)).flatten()
+                feat = feat / (np.linalg.norm(feat) + 1e-9)
+            except Exception:
+                feat = None
+        out.append({"x": float((f[0] + f[2] / 2) / w), "y": float((f[1] + f[3] / 2) / h),
+                    "w": float(f[2] / w), "h": float(f[3] / h), "feat": feat})
+    return out
+
+
+def _frames(cmd, w, h):
+    """Читает сырые кадры BGR из ffmpeg по одному."""
+    import numpy as np
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    size = w * h * 3
+    try:
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            yield np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+
+def _scene_faces(src: Path, a: float, b: float, info: dict) -> list[dict]:
+    """Лица в самой сцене, 4 кадра в секунду."""
+    yunet, _, _ = reframe._detectors()
+    if not yunet:
         return []
-    if not rec or any(d["feat"] is None for d in dets):
-        return [{k_: d[k_] for k_ in ("t", "x", "w")} for d in dets]
-    # жадная кластеризация по сходству лиц (свой ≈ 0.75–0.85, чужой ≈ 0.3 — порог 0.5)
-    clusters = []   # [centroid, [dets]]
+    rec = _recognizer()
+    W = 640
+    H = int(info["h"] * W / info["w"]) // 2 * 2
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src), "-an",
+           "-vf", f"fps=4,scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    out = []
+    for k, fr in enumerate(_frames(cmd, W, H)):
+        for f in _faces_in(fr, yunet, rec):
+            out.append({**f, "t": a + k / 4.0})
+    return out
+
+
+def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
+    """Лица по ВСЕМУ фильму — по ключевым кадрам (декодер их отдаёт почти даром, это быстро даже
+    на 2-часовом фильме). Считаем один раз на задачу и держим в cache."""
+    if "film_faces" in cache:
+        return cache["film_faces"]
+    yunet, _, _ = reframe._detectors()
+    if not yunet:
+        cache["film_faces"] = []
+        return []
+    rec = _recognizer()
+    W = 640
+    H = int(info["h"] * W / info["w"]) // 2 * 2
+    log_f = Path(str(src) + ".kf.log")
+    # время каждого ключевого кадра — из того же прохода (showinfo), чтобы кадр и время не разъехались
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info", "-skip_frame", "nokey", "-i", str(src), "-an",
+           "-vsync", "passthrough", "-vf", f"showinfo,scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    import numpy as np
+    out, frames = [], []
+    with open(log_f, "w", encoding="utf-8", errors="ignore") as lf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf)
+        size = W * H * 3
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            frames.append(len(frames))
+            fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
+            if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
+                out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
+        proc.wait()
+    times = [float(m) for m in re.findall(r"pts_time:\s*([\d.]+)", log_f.read_text(encoding="utf-8", errors="ignore"))]
+    log_f.unlink(missing_ok=True)
+    r0 = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(src)],
+                        capture_output=True, text=True)
+    try:   # у mkv/ts время может начинаться не с нуля, а -ss считает от начала файла
+        t0 = float(r0.stdout.strip() or 0)
+    except ValueError:
+        t0 = 0.0
+    times = [t - t0 for t in times]
+    res = []
+    for k, faces in out:
+        if k < len(times):
+            res.extend({**f, "t": times[k]} for f in faces)
+    out = res
+    log.info("film faces: %d ключевых кадров, %d лиц", len(frames), len(out))
+    cache["film_faces"] = out
+    return out
+
+
+def _cluster(dets, thr=0.5):
+    """Жадная кластеризация лиц по сходству (свой ≈ 0.75–0.85, чужой ≈ 0.3)."""
+    import numpy as np
+    clusters = []
     for d in sorted(dets, key=lambda d: -d["w"]):
-        best, bs = None, 0.5
+        best, bs = None, thr
         for c in clusters:
             sim = float(np.dot(c[0], d["feat"]))
             if sim > bs:
@@ -288,39 +354,79 @@ def find_hero(src: Path, a: float, b: float, work: Path) -> list[dict]:
             best[1].append(d)
             m = np.mean([x["feat"] for x in best[1]], axis=0)
             best[0] = m / (np.linalg.norm(m) + 1e-9)
-    hero = max(clusters, key=lambda c: sum(x["w"] ** 2 for x in c[1]))
-    log.info("hero: %d человек в сцене, у героя %d появлений", len(clusters), len(hero[1]))
-    return [{k_: d[k_] for k_ in ("t", "x", "w")} for d in hero[1]]
+    return clusters
 
 
-def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path,
-                    piece: float = 2.0) -> list[tuple[float, float]]:
-    """3 плана героя: самые крупные его появления, по одному на план (между склейками), по времени."""
-    seen = find_hero(src, a, b, work)
-    if not seen:
+def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path, piece: float = 2.0,
+                    info: dict | None = None, cache: dict | None = None) -> list[tuple]:
+    """3 плана героя сцены. Герой = кто больше всех занимает экран в этой сцене. Сами планы ищем
+    по всему фильму (его лучшие крупные моменты), а не только внутри нарезанного куска.
+    Возвращает [(старт, x, y центра лица 0..1)] по времени."""
+    import numpy as np
+    info = info or media.probe(src)
+    cache = cache if cache is not None else {}
+    scene = _scene_faces(src, a, b, info)
+    if not scene:
         return []
+    if not _recognizer() or any(d["feat"] is None for d in scene):
+        hero, cand = None, scene   # без распознавания — просто самые крупные лица сцены
+    else:
+        clusters = _cluster(scene)
+        hero = max(clusters, key=lambda c: sum(x["w"] ** 2 for x in c[1]))
+        cand = list(hero[1])
+        try:
+            for d in film_faces(src, info, cache):
+                if d["feat"] is not None and float(np.dot(hero[0], d["feat"])) > 0.55:
+                    cand.append(d)
+        except Exception as e:
+            log.warning("film faces failed: %s", e)
+        log.info("hero: %d человек в сцене; у героя %d появлений в сцене и %d во всём фильме",
+                 len(clusters), len(hero[1]), len(cand) - len(hero[1]))
+    best = max(hero[1] if hero else scene, key=lambda d: d["w"])   # кадр для обложки — из самой сцены
+    cache.setdefault("cover", {})[(round(a, 2), round(b, 2))] = (best["t"], best["x"], best.get("y", 0.4))
     shot_of = lambda t: sum(1 for c in cuts if c <= t)
-    picked, used = [], set()
-    for d in sorted(seen, key=lambda d: -d["w"]):
-        t, sh = d["t"], shot_of(d["t"])
-        if sh in used or any(abs(t - p[0]) < 2.5 for p in picked):
+    dur = info.get("duration") or b
+
+    def place(t):
+        nxt = min([c for c in cuts if c > t] or [dur])
+        prv = max([c for c in cuts if c <= t] or [0.0])
+        if nxt - prv < piece + 0.1:   # план короче куска — внутри будет склейка
+            return None
+        return max(prv + 0.05, min(t - piece / 2, nxt - piece - 0.05))
+
+    def is_hero_at(t):
+        """Контроль: в середине будущего плана действительно лицо героя."""
+        if hero is None:
+            return True
+        W = 640
+        H = int(info["h"] * W / info["w"]) // 2 * 2
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1",
+               "-vf", f"scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        yunet, _, _ = reframe._detectors()
+        for fr in _frames(cmd, W, H):
+            return any(f["feat"] is not None and float(np.dot(hero[0], f["feat"])) > 0.5
+                       for f in _faces_in(fr, yunet, _recognizer()))
+        return False
+
+    picked, used, checks = [], set(), 0
+    # крупнее лицо — лучше; моменты из других мест фильма чуть в приоритете (разнообразие)
+    for d in sorted(cand, key=lambda d: -(d["w"] * (1.15 if not (a <= d["t"] <= b) else 1.0))):
+        sh = shot_of(d["t"])
+        if sh in used or any(abs(d["t"] - p[0]) < 6 for p in picked):
             continue
-        nxt = min([c for c in cuts if c > t] or [b])
-        prv = max([c for c in cuts if c <= t] or [a])
-        if nxt - prv < piece + 0.1:   # план короче куска — склейка внутри, не берём
+        if any(abs(d["t"] - c) < 0.3 for c in cuts):   # кадр на склейке — неясно, чей он
             continue
-        s0 = max(prv + 0.05, min(t - piece / 2, nxt - piece - 0.05))
-        picked.append((s0, d["x"]))
+        s0 = place(d["t"])
+        if s0 is None:
+            continue
+        if checks < 12:
+            checks += 1
+            if not is_hero_at(s0 + piece / 2):
+                continue
+        picked.append((s0, d["x"], d.get("y", 0.4)))
         used.add(sh)
         if len(picked) >= N_SHOTS:
             break
-    if len(picked) < N_SHOTS:   # мало отдельных планов — добираем из длинных планов героя
-        for d in sorted(seen, key=lambda d: -d["w"]):
-            if len(picked) >= N_SHOTS:
-                break
-            if all(abs(d["t"] - p[0]) >= piece + 0.5 for p in picked):
-                s0 = max(a, min(d["t"] - piece / 2, b - piece))
-                picked.append((s0, d["x"]))
     return sorted(picked)
 
 
@@ -334,37 +440,54 @@ def _font() -> str:
     return ""
 
 
-def _label(text: str, piece: float, out_h: int) -> str:
-    """Имя героя крупно внизу кадра — появляется на втором плане эдита."""
-    font = _font()
-    if not text or not font:
-        return ""
-    t = text.upper().replace("\\", "").replace("'", "’").replace(":", "\\:").replace("%", "")
-    size = int(out_h * 0.075)
-    return (f",drawtext=fontfile='{font}':text='{t}':fontcolor=white:fontsize={size}:"
-            f"x=(w-text_w)/2:y=h*0.80:borderw={max(2, size // 14)}:bordercolor=black@0.85:"
-            f"alpha='min(1,max(0,(t-0.15)/0.25))'")
+# Стили эдита. random — каждый клип в своём, чтобы канал не выглядел одинаково.
+STYLES = {
+    # ч/б, жёсткий контраст, виньетка, плёночное зерно (референс владельца)
+    "bw": "hue=s=0,eq=contrast=1.3:brightness=0.03:gamma=1.12,unsharp=5:5:0.5:5:5:0,"
+          "vignette=angle=PI/5,noise=alls=9:allf=t",
+    # киношный «бирюза + оранж»: холодные тени, тёплая кожа
+    "teal": "eq=contrast=1.22:saturation=1.2:gamma=1.05,colorbalance=rs=-0.10:gs=0.02:bs=0.14:rh=0.10:bh=-0.08,"
+            "unsharp=5:5:0.6:5:5:0,vignette=angle=PI/5",
+    # тёмный: почти без цвета, глубокие тени, тёплый красноватый оттенок, зерно
+    "dark": "eq=contrast=1.38:saturation=0.45:brightness=-0.02:gamma=1.08,colorbalance=rs=0.12:rm=0.06:bs=-0.04,"
+            "vignette=angle=PI/4,noise=alls=12:allf=t",
+    # цвет + белая вспышка и «удар» зумом на каждой склейке
+    "flash": "eq=contrast=1.18:saturation=1.15:gamma=1.04,unsharp=5:5:0.7:5:5:0,vignette=angle=PI/5",
+}
+STYLE_NAMES = {"bw": "Ч/Б", "teal": "Кино-цвет", "dark": "Тёмный", "flash": "Вспышки"}
+
+
+def pick_style(setting: str) -> str:
+    return setting if setting in STYLES else random.choice(list(STYLES))
 
 
 def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str],
-          piece: float = 2.0, hero: str = "") -> Path | None:
-    """Склеивает эдит из найденных планов. picks: [(старт, x центра лица 0..1)]."""
+          piece: float = 2.0, style: str = "bw") -> Path | None:
+    """Склеивает эдит из планов героя. picks: [(старт, x, y центра лица 0..1)].
+    Нижние 18% кадра отрезаем: там у фильмов бывают вшитые субтитры — в эдите их быть не должно."""
     if not picks:
         return None
-    parts = []
-    fps = 30
-    for k, (s0, xr) in enumerate(picks):
-        p = work / f"hero_{k}.mp4"
-        cw = min(info["w"], int(info["h"] * out_w / out_h)) // 2 * 2   # кадр 4:5 по высоте исходника
+    style = style if style in STYLES else "bw"
+    parts, fps = [], 30
+    ch = int(info["h"] * 0.82) // 2 * 2                        # без нижней полосы с субтитрами
+    cw = min(info["w"], int(ch * out_w / out_h)) // 2 * 2
+    if cw < int(ch * out_w / out_h) // 2 * 2:                 # исходник уже кадра — режем по высоте
+        ch = int(cw * out_h / out_w) // 2 * 2
+    for k, pk in enumerate(picks):
+        s0, xr = pk[0], pk[1]
+        yr = pk[2] if len(pk) > 2 else 0.4
         cx = int(min(max(xr * info["w"] - cw / 2, 0), info["w"] - cw))
+        cy = int(min(max(yr * info["h"] - ch * 0.42, 0), info["h"] * 0.82 - ch if info["h"] * 0.82 >= ch else 0))
         frames = int(round(piece * fps))
         last = k == len(picks) - 1
+        fx_in = ""
+        if style == "flash":   # вспышка 0.12 с и «удар» зумом в начале плана
+            fx_in = (f",zoompan=z='if(lt(on,7),1.14-0.02*on,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
+                     f"s={out_w}x{out_h}:fps={fps},fade=t=in:st=0:d=0.12:color=white")
         fade = f",fade=t=out:st={piece - 0.6:.2f}:d=0.6" if last else ""
-        # ч/б, жёсткий контраст, глубокие тени, виньетка, плёночное зерно
-        vf = (f"crop={cw}:{info['h']}:{cx}:0,fps={fps},scale={out_w}:{out_h}:flags=lanczos,"
-              f"hue=s=0,eq=contrast=1.3:brightness=0.03:gamma=1.12,"
-              f"unsharp=5:5:0.5:5:5:0,vignette=angle=PI/5,noise=alls=9:allf=t,setsar=1,format=yuv420p"
-              f"{_label(hero, piece, out_h) if k >= 1 else ''}{fade}")
+        vf = (f"crop={cw}:{ch}:{cx}:{max(0, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
+              f"{STYLES[style]},setsar=1,format=yuv420p{fade}")
+        p = work / f"hero_{k}.mp4"
         media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece:.3f}", "-i", str(src),
                    "-an", "-vf", vf, "-frames:v", str(frames), *enc, str(p)])
         parts.append(p)

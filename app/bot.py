@@ -51,7 +51,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
@@ -144,6 +144,8 @@ def set_setting(uid, key: str, value):
     data = load_all()
     owner = "_global" if key in GLOBAL_KEYS else str(uid)
     data.setdefault(owner, {})[key] = value
+    if key in ("review", "kino_review"):   # озвучка ИИ — один переключатель, где бы его ни нажали
+        data[owner]["review"] = data[owner]["kino_review"] = value
     SETTINGS_FILE.write_text(json.dumps(data))
 
 
@@ -1828,6 +1830,8 @@ async def worker(bot: Bot):
                                  height=r.get("h", 1920),
                                  duration=int(r["end"] - r["start"]), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
+            if r.get("cover") and Path(r["cover"]).exists():   # обложка — сразу под клипом
+                await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
             adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
             await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
             if yt and yt["block"]:

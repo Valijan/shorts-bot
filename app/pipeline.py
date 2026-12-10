@@ -11,13 +11,13 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, enc, fx, gamecam, media, reframe, review, subs, outro
+from . import ai, cover, enc, fx, gamecam, media, reframe, review, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (115, 170)}   # как у MoviqHub: ролик 2–3 мин вместе с эдитом
-# игры 15–30 с — норма для Shorts; фильмы — законченная сцена 1.5–2 мин, её режем на 3–4 части по ~30 с
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (35, 75)}   # как у MoviqHub: ролик 2–3 мин вместе с эдитом
+# игры 15–30 с — норма для Shorts; фильмы — законченная сцена до минуты (до 75 с, если иначе теряется смысл)
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
@@ -524,7 +524,9 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
     if content in GAMES and st.get("mode", "auto") == "auto":
         st = {**st, "mode": "game"}  # игровой макет: весь кадр сверху + крупно герой снизу
     if movie:
-        st = {**st, **MOVIE_FORCE, "review": "on" if st.get("kino_review") == "on" else "off"}
+        # озвучка ИИ только если включена в обоих местах (раньше включалась, даже когда «Обзор» выключен)
+        voice = st.get("kino_review") == "on" and st.get("review", "off") == "on"
+        st = {**st, **MOVIE_FORCE, "review": "on" if voice else "off"}
         # с эдитом про героя сцена идёт целиком: зритель видит, кто есть кто, а в конце — эдит про героя
         # шапка и настроение музыки нужны и целой сцене — раньше с эдитом их не было вовсе
         split = st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on"
@@ -621,7 +623,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
             except Exception as e:
                 log.warning("progress bar failed: %s", e)
         if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
-            out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips))
+            out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips), st)
         progress(f"💎 Финальное качество {i}/{len(clips)}…")
         pi = media.probe(out)
         rw, rh = pi["w"], pi["h"]
@@ -642,6 +644,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                 out = _loudnorm(out, d)   # хотя бы громкость −14 LUFS
         final = d / f"short_{i}.mp4"
         out.replace(final)
+        cov = _cover(src, d, c, A, info, movie, i) if st.get("cover", "on") == "on" else None
         raw.unlink(missing_ok=True)
         title = c.get("title", "")
         if c.get("parts", 1) > 1:
@@ -652,10 +655,12 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
-             "film": st.get("film") or A.get("src_title", "")}
+             "film": st.get("film") or A.get("src_title", ""), "cover": cov}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
             final.unlink(missing_ok=True)
+            if cov:
+                cov.unlink(missing_ok=True)
         results.append(r)
     return results
 
@@ -819,17 +824,39 @@ def _loudnorm(out, d):
         return out
 
 
-def _hero_outro(src, out, d, c, A, info, progress, i, total):
+def _cover(src, d, c, A, info, movie, i):
+    """Обложка: кадр героя из сцены (если нашли лицо) + текст от ИИ."""
+    try:
+        a = c.get("scene_a", c.get("orig_start", c["start"]))
+        b = c.get("scene_b", c.get("orig_end", c["end"]))
+        pick = A.get("cover", {}).get((round(a, 2), round(b, 2)))
+        if not pick and movie:
+            faces = outro._scene_faces(src, a, b, A["info"])
+            if faces:
+                f = max(faces, key=lambda f: f["w"])
+                pick = (f["t"], f["x"], f["y"])
+        if not pick:
+            pick = ((a + b) / 2, 0.5, 0.45)
+        return cover.make(src, A["info"], pick[0], pick[1], pick[2], cover.cover_text(c), d / f"cover_{i}.jpg")
+    except Exception as e:
+        log.warning("cover: %s", e)
+        return None
+
+
+def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
     """Последняя часть сцены: в конце — короткий эдит про героя (крупные планы, slow-mo, бас)."""
     a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
+    st = st or {}
     try:
         progress(f"🎬 Эдит про героя {i}/{total}…")
         track, first, piece = outro.plan_music(c.get("music", ""), c.get("_track"))   # склейки в долю бита
-        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece)
+        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece, A["info"], A)
         if not picks:
             log.info("hero outro: крупных планов лица не нашёл — без эдита")
             return out
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, c.get("hero", ""))
+        style = outro.pick_style(st.get("edit_style", "random"))
+        log.info("hero outro: стиль %s, планы %s", style, [round(p[0], 1) for p in picks])
+        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, style)
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)
