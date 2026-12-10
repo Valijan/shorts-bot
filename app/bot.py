@@ -422,7 +422,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -568,6 +568,36 @@ async def music(m: Message):
                    "Включить: /settings → ✨ Эффекты и звук.\n"
                    "⚠️ Бери музыку без авторских прав (YouTube Audio Library), иначе Content ID.\n\n"
                    f"Сейчас:\n{names}\n\nУдалить всё: <code>/music clear</code>")
+
+
+FILM_BAN = cfg.DATA_DIR / "film_ban.json"   # фильмы, на которые пришла блокировка Content ID — больше не режем
+
+
+def film_bans() -> list[str]:
+    try:
+        return json.loads(FILM_BAN.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def film_banned(title: str) -> str:
+    t = re.sub(r"[\W_]+", " ", (title or "").lower())
+    return next((b for b in film_bans() if re.sub(r"[\W_]+", " ", b.lower()).strip() in t), "")
+
+
+@router.message(Command("banfilm"))
+async def banfilm_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    bans = film_bans()
+    if arg.startswith("-"):
+        bans = [b for b in bans if b.lower() != arg[1:].strip().lower()]
+    elif arg:
+        bans = list(dict.fromkeys(bans + [arg[:60]]))
+    FILM_BAN.write_text(json.dumps(bans, ensure_ascii=False), encoding="utf-8")
+    await m.answer("🚫 <b>Фильмы, которые бот не режет</b> (на них была блокировка Content ID):\n"
+                   + ("\n".join(f"• {html.escape(b)}" for b in bans) or "пусто")
+                   + "\n\nДобавить: <code>/banfilm Siberia</code> (как в названии видео или заявке)\n"
+                     "Убрать: <code>/banfilm -Siberia</code>")
 
 
 @router.message(Command("cancel"))
@@ -2071,6 +2101,11 @@ async def worker(bot: Bot):
                 await set_status("⬇️ Скачиваю видео…", force=True)
                 if job["src"] == "url":
                     src = await asyncio.to_thread(ytdl, job["url"], workdir, progress)
+                    ban = film_banned((workdir / "title.txt").read_text(encoding="utf-8")
+                                      if (workdir / "title.txt").exists() else job["url"])
+                    if ban:
+                        raise RuntimeError(f"«{ban}» в списке /banfilm — на него была блокировка Content ID, "
+                                           "не режу, чтобы не ловить новые заявки и страйк.")
                     try:   # в 📋 Очереди — название видео, а не ссылка
                         job["label"] = (workdir / "title.txt").read_text(encoding="utf-8").strip()[:60] or job["label"]
                         jobs_sync()
