@@ -564,7 +564,7 @@ def _env_set(key: str, value: str):
     os.environ[key] = value
 
 
-KEY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{30,}|sk-ant-[0-9A-Za-z_\-]{20,})")
+KEY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{30,}|sk-[0-9A-Za-z_\-]{20,}(?:\s+https?://\S+)?)")
 
 
 @router.message(F.text.regexp(KEY_RE, mode=RegexpMode.SEARCH))
@@ -608,8 +608,9 @@ async def set_ai_key(m: Message, key: str):
             return await m.answer("Адрес посредника должен начинаться с https://")
     saved = (cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY)
     saved_base = cfg.ANTHROPIC_BASE_URL
-    if base or key.startswith("sk-ant-"):
-        cfg.ANTHROPIC_BASE_URL = base if base else ("" if key.startswith("sk-ant-") else cfg.ANTHROPIC_BASE_URL)
+    if base or key.startswith("sk-"):   # sk-ant- — официальный Claude, другие sk- — посредник (mwapi и т.п.)
+        cfg.ANTHROPIC_BASE_URL = base or ("" if key.startswith("sk-ant-")
+                                          else (cfg.ANTHROPIC_BASE_URL or "https://api.mwapi.dev"))
         cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = key, ""   # проверяем только новый ключ
     elif key.startswith("AIza") or len(key) >= 30:
         cfg.GEMINI_API_KEY, cfg.ANTHROPIC_API_KEY = key, ""
