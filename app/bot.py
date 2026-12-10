@@ -1391,12 +1391,13 @@ def describe_over(over: dict) -> str:
     return "\n🎯 Для этого видео: " + ", ".join(bits)
 
 
-async def enqueue(m: Message, job: dict):
+async def enqueue(m: Message, job: dict, uid: int | None = None):
+    uid = uid or m.from_user.id
     pos = queue.qsize() + (1 if STATE["busy"] else 0)
     status = await m.answer(
         "📥 Принял! " + (f"В очереди: {pos}." if pos else "Начинаю…")
-        + describe_over(job.get("over") or {}) + "\n" + settings_text(m.from_user.id))
-    job.update(chat_id=m.chat.id, uid=m.from_user.id, status_id=status.message_id)
+        + describe_over(job.get("over") or {}) + "\n" + settings_text(uid))
+    job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id)
     await queue.put(job)
 
 
@@ -1440,8 +1441,60 @@ async def on_link(m: Message, bot: Bot):
         if status in ("live", "upcoming"):
             await m.answer("🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится).")
             return await start_live(m, bot, src)
-    await enqueue(m, {"type": "new", "src": "url", "url": url, "label": url[:40],
-                      "over": parse_overrides(m.text)})
+    job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": parse_overrides(m.text)}
+    best = await asyncio.to_thread(best_quality, url)
+    if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
+        key = uuid.uuid4().hex[:10]
+        PENDING_LOWQ[key] = job
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬇️ Всё равно качать", callback_data=f"lowq:go:{key}")],
+            [InlineKeyboardButton(text="🔎 Поищу другую ссылку", callback_data=f"lowq:no:{key}")]])
+        return await m.answer(f"⚠️ По этой ссылке максимум {best}p — клипы выйдут мягкими.\n"
+                              "Лучше найди версию 720p/1080p или пришли фильм файлом (📎 → «Файл»).",
+                              reply_markup=kb)
+    await enqueue(m, job)
+
+
+PENDING_LOWQ: dict[str, dict] = {}   # ссылки, ждущие ответа «качать в низком качестве?»
+
+
+def best_quality(url: str) -> int:
+    """Лучшее качество по ссылке в «p», как пишет YouTube (широкий 1280×536 — это 720p). 0 — не узнали."""
+    try:
+        from yt_dlp import YoutubeDL
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
+                "socket_timeout": 15}
+        if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
+            opts["cookiefile"] = cfg.YTDLP_COOKIES
+        with YoutubeDL(opts) as y:
+            info = y.extract_info(url, download=False) or {}
+        best = 0
+        for f in info.get("formats") or [info]:
+            w, h = f.get("width") or 0, f.get("height") or 0
+            if not h or f.get("vcodec") == "none":
+                continue
+            best = max(best, int(max(min(w or h, h), max(w, h) * 9 / 16)))
+        return min(best, 1080)
+    except Exception as e:   # не смогли проверить — не мешаем, качаем как обычно
+        log.info("quality check skipped: %s", e)
+        return 0
+
+
+@router.callback_query(F.data.startswith("lowq:"))
+async def on_lowq(cq: CallbackQuery):
+    _, act, key = cq.data.split(":", 2)
+    job = PENDING_LOWQ.pop(key, None)
+    await cq.answer()
+    try:
+        await cq.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if not job:
+        return await cq.message.answer("Эта ссылка уже не ждёт ответа — пришли её снова.")
+    if act == "go":
+        await enqueue(cq.message, job, uid=cq.from_user.id)
+    else:
+        await cq.message.answer("Ок, жду другую ссылку или файл.")
 
 
 @router.message(F.text)
