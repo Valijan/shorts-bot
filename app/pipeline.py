@@ -438,7 +438,9 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
     if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
-        return {**st, "content": A["content"]}
+        st = {**st, "content": A["content"]}
+    if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
+        st = {**st, "camp_label": "", "camp_tags": "", "camp_min": 0}   # только для его игры, не для фильмов
     return st
 
 

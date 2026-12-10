@@ -1809,7 +1809,7 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
             + (f"{kind}\n" if kind else "")
             + (f"⏱ {fmt(r['start'])}–{fmt(r['end'])} из оригинала\n" if not r.get("text") else ""))
     if st.get("pubtext") != "on":
-        return head + "\n" + (st.get("camp_tags", "") + " " + TAGS.get(r.get("content", "auto"), "#shorts")).strip()
+        return head + "\n" + ((st.get("camp_tags", "") if r.get("content") in pipeline.GAMES else "") + " " + TAGS.get(r.get("content", "auto"), "#shorts")).strip()
     lang = st["subs"] if st["subs"] in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
     p = ai.publish_text(r, segments, r.get("content", "auto"), lang, st.get("camp_tags", ""))
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
