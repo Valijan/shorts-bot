@@ -507,10 +507,20 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     pass
             if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
                 try:
+                    blobs = "img[src^='blob:'], img[src^='data:image']"
+                    before = page.locator(blobs).count()
                     page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
                                  "#file-loader, input[type=file][accept*='image']").first.set_input_files(
                         str(thumb), timeout=15000)
-                    page.wait_for_timeout(2500)
+                    # не верим на слово: обложка встала, только если в окне появилось её превью
+                    ok = False
+                    for _ in range(10):
+                        page.wait_for_timeout(1000)
+                        if page.locator(blobs).count() > before:
+                            ok = True
+                            break
+                    if not ok:
+                        raise RuntimeError("Studio не показала превью обложки (не приняла файл)")
                     res["thumb"] = True
                 except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
                     log.warning("обложка не поставилась: %s", e)

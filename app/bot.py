@@ -1028,7 +1028,7 @@ def clip_safety(r: dict, A: dict) -> dict:
     return safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
 
 
-def yt_prepare(r: dict, A: dict) -> dict | None:
+def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     """Кладёт клип в «исходящие» для YouTube: название, описание, проверка 18+."""
     g = get_global()
     mode = g.get("yt_mode", "off")
@@ -1050,6 +1050,17 @@ def yt_prepare(r: dict, A: dict) -> dict | None:
     title = f"{base} #shorts"[:100]
     tags = YT_TAGS.get(content) or YT_TAGS[chan]
     desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
+    if cfg.LLM_ON and st is not None:
+        # тот же текст, что ИИ написал для подписи: шаблон названия («Крючок | Фильм #movies»),
+        # описание сцены, хэштеги. Раньше на YouTube уходил только рабочий заголовок + #shorts.
+        try:
+            p = pub_text(r, st, A["segments"], A.get("lang"))
+            t = p["title"].strip()
+            title = (t if "#shorts" in t.lower() else f"{t} #shorts")[:100]
+            body = re.sub(r"(\s*#\S+)+\s*$", "", p["desc"]).strip()   # хэштеги — один раз, ниже
+            desc = f"{body}\n\n{p['tags']}\nTG: @qwertyu_zxc".strip()
+        except Exception as e:
+            log.warning("yt text: %s", e)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
             "content": content, "chan": chan}
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
@@ -1865,6 +1876,21 @@ TAGS = {"mlbb": "#mlbb #mobilelegends #shorts", "pubg": "#pubgmobile #pubg #shor
 TYPE_ICON = {"kill": "🔥 Килл-момент", "tip": "💡 Совет", "funny": "😂 Смешной момент"}
 
 
+PUBTEXT: dict[str, dict] = {}   # текст публикации клипа: один вызов ИИ и для подписи в Telegram, и для YouTube
+
+
+def pub_text(r: dict, st: dict, segments, lang) -> dict:
+    key = str(r.get("path"))
+    if key not in PUBTEXT:
+        if len(PUBTEXT) > 50:
+            PUBTEXT.clear()
+        lang = st.get("subs") if st.get("subs") in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
+        game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов
+        PUBTEXT[key] = ai.publish_text(r, segments, r.get("content", "auto"), lang,
+                                       st.get("camp_tags", "") if game else "")
+    return PUBTEXT[key]
+
+
 def caption_for(r: dict, st: dict, segments, lang) -> str:
     kind = TYPE_ICON.get(r.get("type", ""), "") if r.get("content") in pipeline.GAMES else ""
     r = {**r, "title": (r.get("title") or "").replace("*", "")}
@@ -1873,9 +1899,8 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
             + (f"⏱ {fmt(r['start'])}–{fmt(r['end'])} из оригинала\n" if not r.get("text") else ""))
     if st.get("pubtext") != "on":
         return head + "\n" + ((st.get("camp_tags", "") if r.get("content") in pipeline.GAMES else "") + " " + TAGS.get(r.get("content", "auto"), "#shorts")).strip()
-    lang = st["subs"] if st["subs"] in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
-    game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов, не для фильмов
-    p = ai.publish_text(r, segments, r.get("content", "auto"), lang, st.get("camp_tags", "") if game else "")
+    game = r.get("content") in pipeline.GAMES
+    p = pub_text(r, st, segments, lang)
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>")
@@ -1923,7 +1948,7 @@ async def worker(bot: Bot):
                 await bot.send_message(chat, f"Клип {r['index']} слишком большой для отправки.")
                 return
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
-            yt = await asyncio.to_thread(yt_prepare, r, A)
+            yt = await asyncio.to_thread(yt_prepare, r, A, st)
             kb = None
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
