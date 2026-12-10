@@ -184,17 +184,28 @@ def movie_parts(clips, A, st, split: bool = True):
 def cap_film(clips, st):
     """Защита от страйков: из одного фильма — не больше kino_cap минут (по умолчанию 5).
     Выкладывать фильм целиком «по частям» — самый частый повод для жалобы правообладателя.
-    Сцены берём по порядку и целиком; последнюю, если не влезает, — только первые части."""
+    Сцены берём по порядку; не влезает целая сцена — пробуем следующую (короче). Части одной
+    сцены идут подряд без дыр: не влезла часть — дальше этой сцены не берём (никаких «1 и 3»),
+    а у оставшихся первых частей поправляем «parts», чтобы эдит про героя попал на последнюю."""
     cap = float(st.get("kino_cap", 5) or 0) * 60
     if not cap:
         return clips
-    out, total = [], 0.0
+    out, total, closed, kept = [], 0.0, set(), {}
     for c in clips:
         d = c["end"] - c["start"]
+        ser = c.get("series") if c.get("parts", 1) > 1 else None
+        if ser and ser in closed:
+            continue
         if total + d > cap and out:
-            continue   # не влезает — пробуем следующую (короче)
+            if ser:
+                closed.add(ser)   # хвост этой сцены уже не берём
+            continue
         out.append(c)
         total += d
+        if ser:
+            kept[ser] = kept.get(ser, 0) + 1
+    out = [{**c, "parts": kept[c["series"]]} if c.get("parts", 1) > 1 and kept.get(c.get("series"), c["parts"]) < c["parts"]
+           else c for c in out]
     if len(out) < len(clips):
         log.info("kino cap: оставил %d из %d клипов (%.0f с, лимит %.0f с)", len(out), len(clips), total, cap)
     return out
@@ -620,8 +631,15 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
                                   enc.tg_cap_kbps(pi["duration"]), af=_loud_filter(out) if pi["audio"] else "")
             out = fin
         except Exception as e:
-            log.warning("finalize failed: %s", e)
-            out = _loudnorm(out, d)   # хотя бы громкость −14 LUFS
+            log.warning("finalize failed: %s — retry simple (fast, one-pass loudnorm)", e)
+            try:   # промежуточный файл почти без потерь — отдавать его нельзя: кино > 50 МБ не уйдёт в Telegram
+                fin = d / "fin.mp4"
+                rw, rh = enc.finalize(out, fin, "fast", media.FPS, pi["w"], pi["h"], pi["audio"],
+                                      enc.tg_cap_kbps(pi["duration"]))
+                out = fin
+            except Exception as e2:
+                log.warning("simple finalize failed too: %s", e2)
+                out = _loudnorm(out, d)   # хотя бы громкость −14 LUFS
         final = d / f"short_{i}.mp4"
         out.replace(final)
         raw.unlink(missing_ok=True)

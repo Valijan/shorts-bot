@@ -86,8 +86,8 @@ def video_args(prof: str, fps: int, cap_kbps: int = 0) -> list[str]:
 
 def finalize(src: Path, dst: Path, prof: str, fps: int, w: int, h: int, has_audio: bool = True,
              cap_kbps: int = 0, af: str = ""):
-    """af — готовый фильтр громкости (двухпроходный замер из pipeline._loud_filter); пусто — однопроходный."""
-    """Финальный и единственный «выдающий» проход: размер, резкость, цвет, громкость, кодек."""
+    """Финальный и единственный «выдающий» проход: размер, резкость, цвет, громкость, кодек.
+    af — готовый фильтр громкости (двухпроходный замер из pipeline._loud_filter); пусто — однопроходный."""
     from .media import run   # без цикла импортов
 
     vf = []
