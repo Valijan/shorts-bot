@@ -1446,6 +1446,7 @@ async def on_link(m: Message, bot: Bot):
     if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
         key = uuid.uuid4().hex[:10]
         PENDING_LOWQ[key] = job
+        _save_lowq()
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬇️ Всё равно качать", callback_data=f"lowq:go:{key}")],
             [InlineKeyboardButton(text="🔎 Поищу другую ссылку", callback_data=f"lowq:no:{key}")]])
@@ -1455,7 +1456,28 @@ async def on_link(m: Message, bot: Bot):
     await enqueue(m, job)
 
 
-PENDING_LOWQ: dict[str, dict] = {}   # ссылки, ждущие ответа «качать в низком качестве?»
+LOWQ_FILE = cfg.DATA_DIR / "pending_lowq.json"
+
+
+def _load_lowq() -> dict[str, dict]:
+    try:
+        return json.loads(LOWQ_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_lowq():
+    """На диск: кнопки «качать / другую ссылку» работают и после перезапуска бота. Храним последние 50."""
+    try:
+        while len(PENDING_LOWQ) > 50:
+            PENDING_LOWQ.pop(next(iter(PENDING_LOWQ)))
+        LOWQ_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOWQ_FILE.write_text(json.dumps(PENDING_LOWQ, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log.warning("pending lowq save failed: %s", e)
+
+
+PENDING_LOWQ: dict[str, dict] = _load_lowq()   # ссылки, ждущие ответа «качать в низком качестве?»
 
 
 def best_quality(url: str) -> int:
@@ -1484,6 +1506,7 @@ def best_quality(url: str) -> int:
 async def on_lowq(cq: CallbackQuery):
     _, act, key = cq.data.split(":", 2)
     job = PENDING_LOWQ.pop(key, None)
+    _save_lowq()
     await cq.answer()
     try:
         await cq.message.edit_reply_markup(reply_markup=None)
@@ -1492,6 +1515,7 @@ async def on_lowq(cq: CallbackQuery):
     if not job:
         return await cq.message.answer("Эта ссылка уже не ждёт ответа — пришли её снова.")
     if act == "go":
+        job["lowq_ok"] = True   # уже предупредили и согласились — после анализа не повторяем
         await enqueue(cq.message, job, uid=cq.from_user.id)
     else:
         await cq.message.answer("Ок, жду другую ссылку или файл.")
@@ -1832,7 +1856,7 @@ async def worker(bot: Bot):
                 # «качество» как у YouTube: широкий фильм 1280×536 — это 720p, а не 536p
                 vw, vh = A["info"]["w"], A["info"]["h"]
                 low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
-                if low < 700:
+                if low < 700 and not job.get("lowq_ok"):
                     await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
                                                  "Если есть версия 720p/1080p, лучше пришли её.")
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
