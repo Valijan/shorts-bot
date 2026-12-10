@@ -6,6 +6,7 @@
 """
 import logging
 import json
+import os
 import re
 import shutil
 import time
@@ -73,6 +74,8 @@ def _context(p, headless: bool, chan: str = "game"):
     opts = dict(headless=headless, viewport=None if not headless else {"width": 1400, "height": 900},
                 locale="ru-RU", args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
                 ignore_default_args=["--enable-automation"])
+    if os.name == "nt":   # на Windows песочница Chrome работает: без неё — жёлтая плашка «--no-sandbox»
+        opts["chromium_sandbox"] = True
     errors = []
     order = ["chrome", "msedge", "chromium", "chromium-install"]
     last = PROFILE.parent / "yt-browser.txt"   # каким браузером в прошлый раз получилось — его первым
@@ -90,7 +93,13 @@ def _context(p, headless: bool, chan: str = "game"):
                 ua = _real_ua(p, prof, kw, channel)
                 if ua:
                     kw = dict(kw, user_agent=ua)
-            ctx = p.chromium.launch_persistent_context(str(prof), **kw)
+            try:
+                ctx = p.chromium.launch_persistent_context(str(prof), **kw)
+            except Exception:
+                if not kw.get("chromium_sandbox"):
+                    raise
+                kw = {k: v for k, v in kw.items() if k != "chromium_sandbox"}   # песочница не завелась — как раньше
+                ctx = p.chromium.launch_persistent_context(str(prof), **kw)
             log.info("youtube: браузер %s", channel)
             last.write_text(channel)
             return ctx
