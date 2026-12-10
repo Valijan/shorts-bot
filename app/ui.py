@@ -229,10 +229,10 @@ async def scheduler(bot: Bot):
             log.exception("scheduler")
 
 
-def _log_pub(plat: str, title: str, res: dict, pattern: str = ""):
+def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""):
     with PUBLOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
-                            "url": res.get("url", ""), "pattern": pattern}, ensure_ascii=False) + "\n")
+                            "url": res.get("url", ""), "pattern": pattern, "camp": camp}, ensure_ascii=False) + "\n")
 
 
 async def publish(bot: Bot, cid: str, chat: int):
@@ -259,7 +259,7 @@ async def publish(bot: Bot, cid: str, chat: int):
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"])
-        _log_pub(p, meta["title"], res, meta.get("pattern", ""))
+        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             if p == "yt":

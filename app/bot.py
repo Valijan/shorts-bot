@@ -79,7 +79,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on", "subfix": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
@@ -277,7 +277,56 @@ def parse_campaign(text: str) -> dict:
         base = c["label"].split(":")[-1].strip() if c["label"] else (c["tags"].split()[0][1:] if c["tags"] else "")
         c["name"] = base[:20] or "Кампания"
     c["rules"] = kv.get("правила", "")
+    c["raw"] = t[:4000]
+    c["req"] = ai.campaign_rules(t)   # требования к нарезкам — бот выполняет их сам
+    if c["req"].get("min_len") and not mn:
+        c["min_len"] = c["req"]["min_len"]
     return c
+
+
+def camp_nick(label: str, req: dict | None = None) -> str:
+    return ((req or {}).get("nick") or (label or "").split(":")[-1]).strip().lower()
+
+
+def camp_dress(title: str, desc: str, st: dict) -> tuple[str, str]:
+    """Требования кампании к тексту публикации: ник в названии, тег в названии, строка в описании."""
+    req = st.get("camp_req") or {}
+    if not st.get("camp_id") or not req:
+        return title, desc
+    nick = req.get("nick") or (st.get("camp_label") or "").split(":")[-1].strip()
+    core = re.sub(r"\s*#shorts\b", "", title, flags=re.I).strip()
+    if req.get("nick_in_title") and nick and nick.lower() not in core.lower():
+        core = f"{core} | {nick}"
+    tag1 = (st.get("camp_tags") or "").split()[:1]
+    if req.get("tags_in_title") and tag1 and tag1[0].lower() not in core.lower():
+        core = f"{core} {tag1[0]}"
+    title = f"{core} #shorts"[:100]
+    line = req.get("desc_line")
+    if line and line not in desc:
+        desc = f"{line}\n\n{desc}"
+    return title, desc
+
+
+def _req_text(req: dict) -> str:
+    if not req:
+        return ""
+    bits = []
+    if req.get("max_len"):
+        bits.append(f"не длиннее {req['max_len']} с")
+    if req.get("nick_in_title"):
+        bits.append("ник в названии")
+    if req.get("tags_in_title"):
+        bits.append("тег в названии")
+    if req.get("desc_line"):
+        bits.append(f"в описании: «{req['desc_line'][:60]}»")
+    if req.get("no_swear"):
+        bits.append("мат запикивается")
+    if req.get("platforms"):
+        bits.append("только " + ", ".join(req["platforms"]))
+    out = ("\n🤖 Бот выполняет сам: " + "; ".join(bits)) if bits else ""
+    if req.get("other"):
+        out += f"\n✋ Проверь сам: {req['other']}"
+    return out
 
 
 def camp_card(c: dict, active: bool = False) -> str:
@@ -287,7 +336,8 @@ def camp_card(c: dict, active: bool = False) -> str:
             f"⏱ От {c.get('min_len', 15)} с · просмотры в течение: {html.escape(c.get('window') or '—')}\n"
             f"💰 Оплата:\n{html.escape(c.get('rates') or '—')}\n"
             f"💸 Модерация/выплаты: {html.escape(c.get('contact') or '—')}"
-            + (f"\n📌 {html.escape(c['rules'])}" if c.get("rules") else ""))
+            + (f"\n📌 {html.escape(c['rules'])}" if c.get("rules") else "")
+            + html.escape(_req_text(c.get("req") or {})))
 
 
 def camps_kb(uid) -> InlineKeyboardMarkup:
@@ -297,6 +347,7 @@ def camps_kb(uid) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text=("✅ " if cid == active else "▶️ ") + c["name"],
                                           callback_data=f"camp:on:{cid}"),
                      InlineKeyboardButton(text="ℹ️", callback_data=f"camp:info:{cid}"),
+                     InlineKeyboardButton(text="📄", callback_data=f"camp:rep:{cid}"),
                      InlineKeyboardButton(text="🗑", callback_data=f"camp:del:{cid}")])
     rows.append([InlineKeyboardButton(text="➕ Добавить блогера", callback_data="camp:add:-"),
                  InlineKeyboardButton(text="⏹ Без кампании", callback_data="camp:off:-")])
@@ -308,8 +359,14 @@ def activate_camp(uid, cid: str | None):
         for k in ("camp_id", "camp_label", "camp_tags"):
             set_setting(uid, k, "")
         set_setting(uid, "camp_min", 0)
+        set_setting(uid, "camp_req", {})
         return
-    c = get_camps(uid)[cid]
+    camps = get_camps(uid)
+    c = camps[cid]
+    if "req" not in c and c.get("raw", c.get("rules")):   # кампании, добавленные до разбора требований
+        c["req"] = ai.campaign_rules(c.get("raw") or c.get("rules"))
+        save_camps(uid, camps)
+    set_setting(uid, "camp_req", c.get("req") or {})
     set_setting(uid, "camp_id", cid)
     set_setting(uid, "camp_label", c.get("label", ""))
     set_setting(uid, "camp_tags", c.get("tags", ""))
@@ -439,6 +496,23 @@ async def on_camp(c: CallbackQuery):
         if get_settings(uid).get("camp_id") == cid:
             activate_camp(uid, None)
         text = f"🗑 Удалил «{html.escape(name)}».\n\n" + CAMPS_HELP
+    elif act == "rep" and cid in camps:   # ссылки на выложенные клипы — отправить менеджеру на выплату
+        rows = []
+        try:
+            for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines():
+                x = json.loads(ln)
+                if x.get("camp") == cid and x.get("ok") and x.get("url"):
+                    rows.append(x)
+        except (OSError, ValueError):
+            pass
+        if not rows:
+            await c.message.answer(f"📄 По кампании «{html.escape(camps[cid]['name'])}» опубликованных клипов пока нет.")
+        else:
+            body = "\n".join(f"{time.strftime('%d.%m', time.localtime(x['ts']))} {x['url']}" for x in rows[-40:])
+            await c.message.answer(f"📄 <b>{html.escape(camps[cid]['name'])}</b> — клипов: {len(rows)}\n"
+                                   f"Скопируй и отправь {html.escape(camps[cid].get('contact') or 'менеджеру')}:\n"
+                                   f"<code>{html.escape(body)}</code>", disable_web_page_preview=True)
+        return await c.answer()
     elif act == "add":
         await c.message.answer("Отправь <code>/addcampaign</code> и сразу ниже вставь объявление блогера.")
         return await c.answer()
@@ -1061,8 +1135,17 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             desc = f"{body}\n\n{p['tags']}\nTG: @qwertyu_zxc".strip()
         except Exception as e:
             log.warning("yt text: %s", e)
+    eff = pipeline._with_detected(st, A) if st is not None else {}
+    if eff.get("camp_id") and content in pipeline.GAMES:
+        title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
             "content": content, "chan": chan}
+    if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок
+        meta["camp"] = eff["camp_id"]
+        plats = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}
+        allow = [plats[p] for p in (eff.get("camp_req") or {}).get("platforms", []) if p in plats]
+        if allow:
+            meta["only"] = allow
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
@@ -1846,6 +1929,9 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
                 progress("⬇️ Скачиваю видео… 0%")
             if info and info.get("title"):   # по названию ИИ узнаёт фильм для подписи нарезки
                 (outdir / "title.txt").write_text(str(info["title"])[:200], encoding="utf-8")
+            if info:   # чей это ролик/стрим — кампания стримера ставится только на его клипы
+                owner = " ".join(str(info.get(k) or "") for k in ("uploader", "channel", "uploader_id", "channel_id"))
+                (outdir / "owner.txt").write_text((owner + " " + url)[:400], encoding="utf-8")
             y.process_ie_result(info, download=True)
     except pipeline.Cancelled:
         raise
@@ -1900,7 +1986,9 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     if st.get("pubtext") != "on":
         return head + "\n" + ((st.get("camp_tags", "") if r.get("content") in pipeline.GAMES else "") + " " + TAGS.get(r.get("content", "auto"), "#shorts")).strip()
     game = r.get("content") in pipeline.GAMES
-    p = pub_text(r, st, segments, lang)
+    p = dict(pub_text(r, st, segments, lang))
+    if game and st.get("camp_id"):
+        p["title"], p["desc"] = camp_dress(p["title"], p["desc"], st)
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>")
@@ -1947,6 +2035,7 @@ async def worker(bot: Bot):
             if r["path"].stat().st_size > UPLOAD_LIMIT:
                 await bot.send_message(chat, f"Клип {r['index']} слишком большой для отправки.")
                 return
+            st = pipeline._with_detected(st, A)   # кампания только на клипах своего стримера
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
             yt = await asyncio.to_thread(yt_prepare, r, A, st)
             kb = None
@@ -2033,6 +2122,7 @@ async def worker(bot: Bot):
             elif job["type"] == "live":
                 workdir, src = job["workdir"], job["src"]
                 st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None,
+                      "_src_name": job.get("channel", ""),
                       "_live": job.get("live_key") != "night"}   # эфир — быстро, ночной режим — максимум
                 if st.get("mode", "auto") == "auto":
                     st["mode"] = "game"  # стрим: вебка сверху, игра снизу (нет вебки — весь кадр)

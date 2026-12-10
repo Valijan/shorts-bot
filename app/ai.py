@@ -925,3 +925,33 @@ def fix_subs(segments: list[dict], lang: str = "ru", hint: str = "") -> list[dic
                 t0 = t1
         res[i] = {**sg, "t": txt, "words": words}
     return res
+
+
+def campaign_rules(text: str) -> dict:
+    """ИИ читает объявление стримера/блогера и вытаскивает требования к нарезкам, которые бот
+    может выполнить сам. Пустой словарь — если ИИ нет или ответ не разобрался."""
+    if not cfg.LLM_ON or not (text or "").strip():
+        return {}
+    prompt = ("Это объявление стримера/блогера, который платит за нарезки (клипы в Shorts/TikTok/Reels) "
+              "со своих стримов. Вытащи ТРЕБОВАНИЯ к клипам. Ответь ТОЛЬКО JSON:\n"
+              '{"nick":"ник стримера как в ссылке канала","min_len":секунд или 0,"max_len":секунд или 0,'
+              '"nick_in_title":true если ник/канал нужно указать в названии,'
+              '"tags_in_title":true если хэштег нужен именно в названии,'
+              '"desc_line":"строка, которую требуют вставить в описание (ссылка на канал, промокод, текст) или пусто",'
+              '"no_swear":true если просят без мата,'
+              '"watermark":true если нужен ник/канал на видео,'
+              '"platforms":["youtube","tiktok","instagram"] куда разрешено (пусто — куда угодно),'
+              '"other":"остальные условия коротко одной строкой (то, что бот сам не проверит)"}'
+              "\nНичего не выдумывай: чего нет в тексте — false/0/пусто.\n\nОбъявление:\n" + text[:4000])
+    try:
+        d = _json(llm(prompt, 700)) or {}
+    except Exception as e:
+        log.warning("campaign_rules: %s", e)
+        return {}
+    plats = [p for p in (d.get("platforms") or []) if p in ("youtube", "tiktok", "instagram")]
+    return {"nick": str(d.get("nick") or "").strip().lstrip("@")[:30],
+            "min_len": int(d.get("min_len") or 0), "max_len": int(d.get("max_len") or 0),
+            "nick_in_title": bool(d.get("nick_in_title")), "tags_in_title": bool(d.get("tags_in_title")),
+            "desc_line": str(d.get("desc_line") or "").strip()[:300], "no_swear": bool(d.get("no_swear")),
+            "watermark": bool(d.get("watermark")), "platforms": plats,
+            "other": str(d.get("other") or "").strip()[:300]}

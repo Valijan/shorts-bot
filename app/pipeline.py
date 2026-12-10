@@ -220,6 +220,9 @@ def lengths_for(st):
     need = int(st.get("camp_min") or 0)  # условие кампании «от N секунд»
     if need > lmin:
         lmin, lmax = need, max(lmax, need + 10)
+    cap = int(st.get("camp_max") or 0)   # условие кампании «не длиннее N секунд»
+    if cap and lmax > cap:
+        lmax, lmin = cap, min(lmin, max(5, cap - 10))
     return lmin, lmax
 GAMES = ("mlbb", "pubg")
 DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
@@ -358,6 +361,10 @@ def analyze(src: Path, st: dict, progress) -> dict:
         src_title = (src.parent / "title.txt").read_text(encoding="utf-8").strip()
     except OSError:
         src_title = ""
+    try:
+        src_owner = (src.parent / "owner.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        src_owner = ""
     saved = content   # тип из настроек — только подсказка: фильм с включённым MLBB резался как игра
     if (content == "auto" or (content in DETECTABLE and not st.get("content_lock"))) \
             and not seq and not st.get("ranges") and info["w"] > info["h"]:
@@ -407,7 +414,7 @@ def analyze(src: Path, st: dict, progress) -> dict:
             log.warning("letterbox detect failed: %s", e)
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
-            "letterbox": letterbox, "src_title": src_title, "content": content}
+            "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -439,8 +446,22 @@ def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
     if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
         st = {**st, "content": A["content"]}
+    off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
-        st = {**st, "camp_label": "", "camp_tags": "", "camp_min": 0}   # только для его игры, не для фильмов
+        return {**st, **off}                                      # только для его игры, не для фильмов
+    if st.get("camp_id") or st.get("camp_label"):
+        req = st.get("camp_req") or {}
+        nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
+        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
+        norm = lambda x: re.sub(r"[\W_]+", "", x)
+        if nick and hay.strip() and norm(nick) not in norm(hay):
+            # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
+            log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
+            return {**st, **off}
+        if req.get("no_swear"):
+            st = {**st, "censor": "on"}
+        if req.get("max_len"):
+            st = {**st, "camp_max": int(req["max_len"])}
     return st
 
 
