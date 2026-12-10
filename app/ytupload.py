@@ -641,7 +641,7 @@ def available() -> bool:
         return False
 
 
-def cleanup_old(outbox: Path, days: int = 3):
+def cleanup_old(outbox: Path, days: int = 7):
     if not outbox.exists():
         return
     cutoff = time.time() - days * 86400

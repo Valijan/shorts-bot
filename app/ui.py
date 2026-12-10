@@ -11,6 +11,7 @@ import asyncio
 import html
 import json
 import logging
+import shutil
 import re
 import subprocess
 import time
@@ -231,7 +232,7 @@ def _log_pub(plat: str, title: str, res: dict, pattern: str = ""):
 async def publish(bot: Bot, cid: str, chat: int):
     f, mf = B.OUTBOX / f"{cid}.mp4", B.OUTBOX / f"{cid}.json"
     if not f.exists():
-        await bot.send_message(chat, "Клип уже удалён (старше 3 дней).")
+        await bot.send_message(chat, "Клип уже удалён (старше 7 дней).")
         return
     meta = json.loads(mf.read_text())
     g = B.get_global()
@@ -358,7 +359,8 @@ def home_view():
     return text, kb(
         [Btn(text="🤖 Автопилот", callback_data="ui:auto"), Btn(text="✂️ Нарезать", callback_data="ui:cut")],
         [Btn(text="🎞 Подборки", callback_data="ui:digest"), Btn(text="📤 Публикация", callback_data="ui:pub")],
-        [Btn(text="📊 Статистика", callback_data="ui:stats"), Btn(text="⚙️ Настройки", callback_data="ui:set")],
+        [Btn(text="📋 Очередь", callback_data="ui:queue"), Btn(text="📊 Статистика", callback_data="ui:stats")],
+        [Btn(text="⚙️ Настройки", callback_data="ui:set")],
         [Btn(text="❓ Помощь", callback_data="ui:help")])
 
 
@@ -586,20 +588,103 @@ async def show(target, view, edit=True):
         await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
+
+# ---------- 📋 Очередь: что режется, что ждёт, что готово, но не опубликовано ----------
+
+def _ago(ts: float) -> str:
+    m = int((time.time() - ts) / 60)
+    return f"{m} мин" if m < 60 else (f"{m // 60} ч" if m < 1440 else f"{m // 1440} дн")
+
+
+def ready_clips() -> list[tuple[str, dict, str]]:
+    """Клипы в «исходящих»: (id, meta, состояние). Опубликованные оттуда удаляются — значит здесь
+    всё, что ещё не вышло."""
+    sched = {c for c, _ in _q()}
+    retry = {x[0]: x[2] for x in _retry_load()}
+    out = []
+    for mf in sorted(B.OUTBOX.glob("*.json"), key=lambda f: f.stat().st_mtime) if B.OUTBOX.exists() else []:
+        cid = mf.stem
+        if not (B.OUTBOX / f"{cid}.mp4").exists():
+            continue
+        try:
+            meta = json.loads(mf.read_text())
+        except Exception:
+            continue
+        meta["_ts"] = mf.stat().st_mtime
+        if cid in sched:
+            state = "sched"
+        elif cid in retry:
+            state = "retry"
+            meta["_when"] = retry[cid]
+        elif meta.get("adult"):
+            state = "adult"
+        else:
+            state = "wait"
+        out.append((cid, meta, state))
+    return out
+
+
+def queue_view():
+    st = B.STATE
+    lines = ["📋 <b>Очередь</b>"]
+    run = st.get("job")
+    if run:
+        lines.append(f"\n🔄 <b>Сейчас:</b> {html.escape(run.get('label') or run.get('channel') or run.get('type', ''))}"
+                     f" — {html.escape(re.sub('<[^>]+>', '', st.get('stage') or 'начинаю'))[:80]}")
+    else:
+        lines.append("\n💤 Сейчас ничего не режется.")
+    if B.LIVE:
+        lines.append("🔴 Эфиры: " + ", ".join(html.escape(x.label) for x in B.LIVE.values()))
+    wait = list(B.queue._queue)
+    if wait:
+        lines.append(f"\n⏳ <b>Ждут нарезки ({len(wait)}):</b>")
+        for i, j in enumerate(wait[:10], 1):
+            lab = (j.get("label") or (f"🔴 кусок эфира {j['channel']}" if j.get("channel") else "")
+                   or {"live": "🔴 кусок эфира", "digest": "🎞 подборка"}.get(j["type"], j["type"]))
+            extra = f" (готово {len(j['sent'])})" if j.get("sent") else ""
+            lines.append(f"{i}. {html.escape(lab[:45])}{extra}")
+        if len(wait) > 10:
+            lines.append(f"…и ещё {len(wait) - 10}")
+    rc = ready_clips()
+    names = {"wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
+             "adult": "🔞 похоже на 18+, ждут твоего решения"}
+    if rc:
+        lines.append(f"\n📦 <b>Нарезаны, но не опубликованы ({len(rc)}):</b>")
+        for key, name in names.items():
+            grp = [x for x in rc if x[2] == key]
+            if not grp:
+                continue
+            lines.append(f"{name}: {len(grp)}")
+            for cid, meta, _ in grp[-5:]:
+                ch = B.CHAN_ICON[B.meta_chan(meta)].split()[0]
+                lines.append(f"   {ch} {html.escape(meta.get('title', '')[:50])} · {_ago(meta['_ts'])} назад")
+        lines.append("<i>Неопубликованные клипы хранятся 7 дней.</i>")
+    else:
+        lines.append("\n📦 Неопубликованных клипов нет.")
+    if B.YTQ.qsize():
+        lines.append(f"📤 Публикуется прямо сейчас: {B.YTQ.qsize()}")
+    rows = []
+    if any(x[2] == "wait" for x in rc):
+        rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
+    if wait:
+        rows.append([Btn(text="🧹 Очистить ожидание", callback_data="ui:q_clear")])
+    rows.append([Btn(text="🔄 Обновить", callback_data="ui:queue"), back()])
+    return "\n".join(lines), kb(*rows)
+
 # Постоянные кнопки внизу чата (вместо клавиатуры) — главные действия в одно нажатие.
-QUICK = {"🏠 Меню": "home", "✂️ Нарезать": "cut", "🤖 Автопилот": "auto", "📤 Публикация": "pub",
+QUICK = {"🏠 Меню": "home", "✂️ Нарезать": "cut", "🤖 Автопилот": "auto", "📤 Публикация": "pub", "📋 Очередь": "queue",
          "🎞 Подборка": "digest", "📊 Статистика": "stats", "⚙️ Настройки": "set", "🛑 Стоп": "stop"}
 REPLY_KB = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=t) for t in ("🏠 Меню", "✂️ Нарезать", "🤖 Автопилот")],
               [KeyboardButton(text=t) for t in ("📤 Публикация", "🎞 Подборка", "📊 Статистика")],
-              [KeyboardButton(text=t) for t in ("⚙️ Настройки", "🛑 Стоп")]],
+              [KeyboardButton(text=t) for t in ("📋 Очередь", "⚙️ Настройки", "🛑 Стоп")]],
     resize_keyboard=True, is_persistent=True, input_field_placeholder="Ссылка, файл или кнопка ниже")
 
 
 async def open_screen(m: Message, key: str):
     uid = m.from_user.id
     AWAIT.pop(uid, None)
-    views = {"home": home_view, "auto": auto_view, "digest": digest_view, "pub": pub_view}
+    views = {"home": home_view, "auto": auto_view, "digest": digest_view, "pub": pub_view, "queue": queue_view}
     if key in views:
         await show(m, views[key](), edit=False)
     elif key == "cut":
@@ -618,6 +703,11 @@ async def start_cmd(m: Message):
     await m.answer("👋 Кнопки управления — внизу экрана. Чтобы нарезать видео, просто пришли ссылку или файл.",
                    reply_markup=REPLY_KB)
     await show(m, home_view(), edit=False)
+
+
+@router.message(Command("queue"))
+async def queue_cmd(m: Message):
+    await show(m, queue_view(), edit=False)
 
 
 @router.message(Command("menu"))
@@ -690,6 +780,27 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         names = [n for n in (B.get_global().get("auto_list") or []) if n != parts[2]]
         B.set_setting(uid, "auto_list", names)
         await show(c, auto_view())
+    elif act == "queue":
+        await show(c, queue_view())
+    elif act == "q_pub":
+        todo = [cid for cid, _, state in ready_clips() if state == "wait"]
+        for cid in todo:
+            await pub_enqueue(bot, cid, c.message.chat.id)
+        await c.answer(f"Отправил в публикацию: {len(todo)}")
+        await show(c, queue_view())
+        return
+    elif act == "q_clear":
+        n = 0
+        while not B.queue.empty():
+            j = B.queue.get_nowait()
+            B.queue.task_done()
+            n += 1
+            if j.get("live_key"):
+                shutil.rmtree(j.get("workdir", ""), ignore_errors=True)
+        B.jobs_sync()
+        await c.answer(f"Убрал из очереди: {n}. Текущее видео дорежется.")
+        await show(c, queue_view())
+        return
     elif act == "cut":
         await show(c, cut_view(uid))
     elif act == "digest":

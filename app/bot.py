@@ -43,6 +43,34 @@ queue: asyncio.Queue = asyncio.Queue()
 STATE = {"busy": False, "cancel": False, "job": None, "last": time.time(), "warned": False}
 SESSIONS: dict[str, dict] = {}
 
+# ---------- очередь видео переживает перезапуск ----------
+# Видео из ссылок/файлов, ждущие и режущееся сейчас, лежат в data/jobs.json. После /update или
+# падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
+JOBS_FILE = cfg.DATA_DIR / "jobs.json"
+JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
+            "qid", "sent", "added", "resumed")
+
+
+def jobs_sync():
+    run = STATE.get("job")
+    jobs = ([run] if run and run.get("type") == "new" else []) + \
+           [j for j in list(queue._queue) if j.get("type") == "new"]
+    data = [{k: j[k] for k in JOB_KEYS if k in j} | {"running": j is run} for j in jobs]
+    try:
+        tmp = JOBS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        tmp.replace(JOBS_FILE)
+    except OSError as e:
+        log.warning("jobs.json: %s", e)
+
+
+def jobs_load() -> list[dict]:
+    try:
+        return json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
 # ---------- Настройки ----------
 
 SETTINGS_FILE = cfg.DATA_DIR / "settings.json"
@@ -330,7 +358,8 @@ HELP = (
 
 
 MENU_COMMANDS = [
-    ("menu", "🏠 Главное меню и кнопки внизу"), ("cut", "✂️ Нарезать видео"),
+    ("menu", "🏠 Главное меню и кнопки внизу"), ("queue", "📋 Очередь: что режется и что не вышло"),
+    ("cut", "✂️ Нарезать видео"),
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
@@ -503,6 +532,7 @@ async def cancel(m: Message):
             kept.append(j)
     for j in kept:
         queue.put_nowait(j)
+    jobs_sync()
     running = STATE["job"] and STATE["job"].get("uid") == uid
     if running:
         STATE["cancel"] = True
@@ -726,6 +756,7 @@ def stop_live(key: str) -> str:
             kept.append(j)
     for j in kept:
         queue.put_nowait(j)
+    jobs_sync()
     job = STATE.get("job")
     cut = bool(job and job.get("live_key") == key)
     if cut:
@@ -902,6 +933,7 @@ def stop_night() -> str:
             kept.append(j)
     for j in kept:
         queue.put_nowait(j)
+    jobs_sync()
     job = STATE.get("job")
     if job and job.get("live_key") == "night":
         STATE["cancel"] = True
@@ -1435,7 +1467,10 @@ async def enqueue(m: Message, job: dict, uid: int | None = None):
         "📥 Принял! " + (f"В очереди: {pos}." if pos else "Начинаю…")
         + describe_over(job.get("over") or {}) + "\n" + settings_text(uid))
     job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id)
+    job.setdefault("qid", uuid.uuid4().hex[:8])
+    job.setdefault("added", time.time())
     await queue.put(job)
+    jobs_sync()
 
 
 @router.message(F.audio | (F.document & F.document.mime_type.startswith("audio")))
@@ -1465,9 +1500,42 @@ async def on_file(m: Message):
                       "over": parse_overrides(m.caption or "")})
 
 
+async def on_many_links(m: Message, urls: list[str]):
+    """Пачка ссылок вперемешку: каждое видео — отдельная задача в очереди, тип (фильм/игра/разговор)
+    бот определяет у каждого сам; подпись в той же строке («фильм», «3 клипа») действует только на неё.
+    Эфиры в пачке не запускаем — живой режим занимает бота целиком."""
+    lines = (m.text or "").splitlines()
+    common = parse_overrides(" ".join(ln for ln in lines if not URL_RE.search(ln)))   # общая подпись
+    added, skipped = [], []
+    for url in urls:
+        src = live.parse_source(url)
+        if src and (src["platform"] == "twitch" or "/live/" in url):
+            skipped.append(url)
+            continue
+        line = next((ln for ln in lines if url in ln), "")
+        over = {**common, **parse_overrides(line)}
+        job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over}
+        uid = m.from_user.id
+        status = await m.answer(f"⏳ В очереди: {html.escape(url[:60])}" + describe_over(over),
+                                disable_web_page_preview=True)
+        job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id,
+                   qid=uuid.uuid4().hex[:8], added=time.time())
+        await queue.put(job)
+        added.append(url)
+    jobs_sync()
+    text = (f"📥 Принял {len(added)} видео — режу по очереди, тип каждого (фильм, игра, разговор) "
+            "определяю сам, клипы раскладываю по своим каналам. Ход работы — 📋 Очередь (/queue).")
+    if skipped:
+        text += f"\n🔴 Эфиры пропустил ({len(skipped)}): живой режим запускай отдельной ссылкой."
+    await m.answer(text)
+
+
 @router.message(F.text.regexp(URL_RE, mode=RegexpMode.SEARCH))   # «фильм 3 https://…», «/film https://…»
 async def on_link(m: Message, bot: Bot):
-    url = URL_RE.search(m.text).group(0)
+    urls = list(dict.fromkeys(URL_RE.findall(m.text)))
+    if len(urls) > 1:
+        return await on_many_links(m, urls)
+    url = urls[0]
     src = live.parse_source(url)
     if src and (src["platform"] == "twitch" or "/live/" in url):
         # ссылка на канал Twitch или на эфир YouTube — это стрим, а не готовое видео
@@ -1842,6 +1910,7 @@ async def worker(bot: Bot):
     while True:
         job = await queue.get()
         STATE.update(busy=True, cancel=False, job=job, stage_t=time.time())
+        jobs_sync()
         chat, sid_msg = job["chat_id"], job["status_id"]
         last = {"t": 0.0, "text": ""}
         session_kept = False
@@ -1883,6 +1952,9 @@ async def worker(bot: Bot):
                                  request_timeout=600, reply_markup=kb)
             if r.get("cover") and Path(r["cover"]).exists():   # обложка — сразу под клипом
                 await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
+            if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
+                job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
+                jobs_sync()
             adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
             await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
             if yt and yt["block"]:
@@ -1904,6 +1976,11 @@ async def worker(bot: Bot):
                 await set_status("⬇️ Скачиваю видео…", force=True)
                 if job["src"] == "url":
                     src = await asyncio.to_thread(ytdl, job["url"], workdir, progress)
+                    try:   # в 📋 Очереди — название видео, а не ссылка
+                        job["label"] = (workdir / "title.txt").read_text(encoding="utf-8").strip()[:60] or job["label"]
+                        jobs_sync()
+                    except OSError:
+                        pass
                 else:
                     tg_file = await bot.get_file(job["file_id"])
                     if LOCAL and os.path.isabs(tg_file.file_path) and os.path.exists(tg_file.file_path):
@@ -1928,7 +2005,16 @@ async def worker(bot: Bot):
                 if st.get("pick") == "top":
                     await _do_top(s, sid, progress, send_clip, set_status)
                     continue
-                clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips", 5)))
+                sent = [tuple(x) for x in job.get("sent", [])]
+                want = int(st.get("clips", 5)) - len(sent)
+                if sent and want <= 0:
+                    await set_status("✅ Все клипы этого видео уже были готовы до перезапуска.", force=True)
+                    continue
+                clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent)
+                if sent:   # продолжение после перезапуска: готовые клипы не повторяем
+                    s["used"] += sent
+                    await bot.send_message(chat, f"♻️ Продолжаю «{html.escape(job.get('label', 'видео'))}»: "
+                                                 f"{len(sent)} клип(ов) уже было, режу ещё {len(clips)}.")
                 if not clips:
                     raise RuntimeError("Не удалось найти подходящие фрагменты")
                 if st.get("confirm") == "on" and not st.get("ranges"):
@@ -1990,7 +2076,41 @@ async def worker(bot: Bot):
                 if local_src:
                     local_src.unlink(missing_ok=True)
             STATE.update(busy=False, cancel=False, job=None, stage="", stage_t=time.time(), last=time.time(), warned=False)
+            jobs_sync()
             queue.task_done()
+
+
+async def restore_jobs(bot: Bot):
+    """Поднять очередь видео, прерванную перезапуском (/update, падение, выключение ПК)."""
+    jobs = jobs_load()
+    if not jobs:
+        return
+    by_chat: dict[int, list[str]] = {}
+    keep = []
+    for j in jobs:
+        if j.pop("running", False):   # на нём бот и оборвался
+            j["resumed"] = j.get("resumed", 0) + 1
+        label = html.escape(j.get("label", "видео"))
+        if j.get("resumed", 0) > 3:   # видео трижды роняло бота — не крутим по кругу
+            by_chat.setdefault(j["chat_id"], []).append(f"⛔ {label} — убрал: 3 раза обрывалось на нём")
+            continue
+        done = len(j.get("sent", []))
+        by_chat.setdefault(j["chat_id"], []).append(
+            f"• {label}" + (f" — готово клипов: {done}, продолжу" if done else ""))
+        keep.append(j)
+    for chat, lines in by_chat.items():
+        try:
+            await bot.send_message(chat, "♻️ <b>Бот перезапустился — продолжаю очередь:</b>\n" + "\n".join(lines))
+        except Exception:
+            pass
+    for j in keep:   # у каждого видео — своё сообщение с ходом работы
+        try:
+            m = await bot.send_message(j["chat_id"], f"⏳ {html.escape(j.get('label', 'видео'))} — в очереди")
+            j["status_id"] = m.message_id
+        except Exception:
+            pass
+        queue.put_nowait(j)
+    jobs_sync()
 
 
 async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled):
@@ -2148,6 +2268,7 @@ async def main():
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))
     await asyncio.to_thread(sweep_jobs, 0)   # после перезапуска сессий нет — все старые папки задач мусор
+    await restore_jobs(bot)
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
