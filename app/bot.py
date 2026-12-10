@@ -1811,11 +1811,12 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     if st.get("pubtext") != "on":
         return head + "\n" + ((st.get("camp_tags", "") if r.get("content") in pipeline.GAMES else "") + " " + TAGS.get(r.get("content", "auto"), "#shorts")).strip()
     lang = st["subs"] if st["subs"] in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
-    p = ai.publish_text(r, segments, r.get("content", "auto"), lang, st.get("camp_tags", ""))
+    game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов, не для фильмов
+    p = ai.publish_text(r, segments, r.get("content", "auto"), lang, st.get("camp_tags", "") if game else "")
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>")
-    camp = get_camps(st["_uid"]).get(st.get("camp_id", "")) if st.get("_uid") and st.get("camp_id") else None
+    camp = get_camps(st["_uid"]).get(st.get("camp_id", "")) if game and st.get("_uid") and st.get("camp_id") else None
     if camp:
         body += (f"\n\n💰 {html.escape(camp['name'])}: просмотры в течение {html.escape(camp.get('window') or '—')}, "
                  f"выплаты — {html.escape(camp.get('contact') or '—')}")
