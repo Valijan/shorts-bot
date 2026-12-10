@@ -409,12 +409,32 @@ def _click_first(page, selectors, timeout=4000) -> bool:
 
 
 def _type_box(page, sel: str, text: str):
+    """Вписать текст в поле Studio. Мышью не кликаем: поверх окна загрузки бывает прозрачная
+    подложка (подсказки, «Проверки»), она перехватывает клик — поэтому фокус через клавиатуру/JS
+    и проверка, что текст правда встал."""
     box = page.locator(sel).first
     box.wait_for(state="visible", timeout=180000)
-    box.click()
-    page.keyboard.press("Control+A")
-    page.keyboard.press("Delete")
-    page.keyboard.insert_text(text)
+    for attempt in range(3):
+        try:
+            if attempt == 0:
+                box.focus()
+            else:
+                box.evaluate("el => { el.scrollIntoView({block: 'center'}); el.focus(); }")
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Delete")
+            page.keyboard.insert_text(text)
+            page.wait_for_timeout(400)
+            got = (box.inner_text(timeout=3000) or "").strip()
+            if got[:20] == text.strip()[:20]:
+                return
+        except Exception as e:
+            log.warning("поле %s, попытка %d: %s", sel, attempt + 1, str(e)[:150])
+    # последний шанс: пишем текст прямо в поле и сообщаем Studio об изменении
+    box.evaluate("""(el, t) => { el.focus(); el.innerText = t;
+        el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: t})); }""", text)
+    page.wait_for_timeout(400)
+    if (box.inner_text(timeout=3000) or "").strip()[:20] != text.strip()[:20]:
+        raise RuntimeError(f"текст не вписался в {sel}")
 
 
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
@@ -463,6 +483,11 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 _type_box(page, "#description-textarea #textbox", desc[:4900])
             except Exception as e:
                 log.warning("описание не заполнилось: %s", e)
+                res["no_desc"] = True
+                try:
+                    page.screenshot(path=str(shot_dir / "desc_fail.png"))
+                except Exception:
+                    pass
             if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
                 try:
                     page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
@@ -472,6 +497,12 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     res["thumb"] = True
                 except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
                     log.warning("обложка не поставилась: %s", e)
+                    try:
+                        page.screenshot(path=str(shot_dir / "thumb_fail.png"))
+                    except Exception:
+                        pass
+            else:
+                log.info("обложки нет: %s", thumb)
             _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
                                 "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"])
             if adult:
@@ -484,9 +515,14 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                                                 "[name='VIDEO_AGE_RESTRICTION_SELF']"], 4000)
                 if not found:
                     visibility, res["private_fallback"] = "PRIVATE", True
-            try:
-                res["url"] = page.locator("a.ytcp-video-info, span.video-url-fadeable a").first.get_attribute(
-                    "href", timeout=20000) or ""
+            try:   # ссылка на само видео (youtube.com/shorts/… или youtu.be/…), а не на канал
+                page.locator("span.video-url-fadeable a, a[href*='youtu.be/'], a[href*='/shorts/']").first.wait_for(
+                    timeout=20000)
+                for a in page.locator("span.video-url-fadeable a, a[href*='youtu.be/'], a[href*='/shorts/']").all():
+                    h = a.get_attribute("href") or ""
+                    if "youtu.be/" in h or "/shorts/" in h or "watch?v=" in h:
+                        res["url"] = h
+                        break
             except Exception:
                 pass
             for _ in range(3):
@@ -512,7 +548,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             page.wait_for_timeout(5000)
             if not res["url"]:
                 try:
-                    res["url"] = page.locator("a[href*='youtu']").first.get_attribute("href", timeout=10000) or ""
+                    h = page.locator("a[href*='youtu.be/'], a[href*='/shorts/']").first.get_attribute(
+                        "href", timeout=10000) or ""
+                    res["url"] = h if "/channel/" not in h else ""
                 except Exception:
                     pass
             res["ok"] = True

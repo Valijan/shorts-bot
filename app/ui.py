@@ -255,7 +255,9 @@ async def publish(bot: Bot, cid: str, chat: int):
         _log_pub(p, meta["title"], res, meta.get("pattern", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
-            note += " · с обложкой" if res.get("thumb") else ""
+            if p == "yt":
+                note += " · с обложкой" if res.get("thumb") else " · ⚠️ без обложки"
+                note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
         else:
             failed.append(p)
