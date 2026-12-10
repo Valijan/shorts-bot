@@ -1776,8 +1776,10 @@ async def worker(bot: Bot):
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
-                low = min(A["info"]["w"], A["info"]["h"])
-                if low < 720:
+                # «качество» как у YouTube: широкий фильм 1280×536 — это 720p, а не 536p
+                vw, vh = A["info"]["w"], A["info"]["h"]
+                low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
+                if low < 700:
                     await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
                                                  "Если есть версия 720p/1080p, лучше пришли её.")
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
