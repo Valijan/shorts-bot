@@ -21,8 +21,11 @@ def _rotate_log():
     log = ROOT / "bot.log"
     if log.exists() and log.stat().st_size > 5_000_000:
         old = ROOT / "bot.old.log"
-        old.unlink(missing_ok=True)
-        log.rename(old)
+        try:   # лог может держать открытым другой процесс (старый бот, блокнот) — тогда просто не трогаем
+            old.unlink(missing_ok=True)
+            log.rename(old)
+        except OSError as e:
+            print("лог не переименован (занят):", e)
 
 
 HOLD = ROOT / "data" / "hold_update"   # есть файл — не обновляемся (локальные правки ещё не на GitHub)
