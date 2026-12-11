@@ -519,7 +519,8 @@ async def on_camp(c: CallbackQuery):
         try:
             for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines():
                 x = json.loads(ln)
-                if x.get("camp") == cid and x.get("ok") and x.get("url"):
+                if x.get("camp") == cid and x.get("ok") and x.get("url") and \
+                        all(r["url"] != x["url"] for r in rows):
                     rows.append(x)
         except (OSError, ValueError):
             pass
@@ -846,7 +847,8 @@ async def campfix_cmd(m: Message):
     if not vids:
         return await m.answer("За 2 недели игровых Shorts в журнале нет.")
     CAMPFIX[m.from_user.id] = [[v, t, True] for v, t in vids]
-    await m.answer(*_campfix_view(m.from_user.id, tags))
+    text, kb = _campfix_view(m.from_user.id, tags)
+    await m.answer(text, reply_markup=kb)
 
 
 def _campfix_view(uid: int, tags: str):
@@ -877,9 +879,14 @@ async def campfix_cb(c: CallbackQuery):
     prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
     res = await asyncio.to_thread(ytupload.append_description, [v for v, _ in vids], st["camp_tags"], "game", prog)
     done = set(res["done"]) | set(res["skipped"])
+    try:   # уже есть в отчёте этой кампании — второй раз не пишем
+        known = {json.loads(ln).get("url") for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(
+            encoding="utf-8").splitlines() if f'"camp": "{st["camp_id"]}"' in ln}
+    except (OSError, ValueError):
+        known = set()
     with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
         for v, t in vids:
-            if v in done:
+            if v in done and f"https://youtube.com/shorts/{v}" not in known:
                 f.write(json.dumps({"ts": time.time(), "plat": "yt", "title": t, "ok": True,
                                     "url": f"https://youtube.com/shorts/{v}", "camp": st["camp_id"],
                                     "fixed": True}, ensure_ascii=False) + "\n")
@@ -887,7 +894,7 @@ async def campfix_cb(c: CallbackQuery):
     if res["failed"]:
         text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in res["failed"].items())
     text += "\nСписок ссылок для оплаты — /campaigns → 📄."
-    await msg.edit_text(text)
+    await _safe_edit(msg, text[:4000])
 
 # ---------- 🧪 самопроверка ----------
 SELFTEST_STAMP = cfg.DATA_DIR / "selftest.txt"
