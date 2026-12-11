@@ -99,11 +99,24 @@ def _tiktok(page, path: Path, caption: str):
     page.wait_for_timeout(8000)
 
 
+IG_POPUP_BTNS = ["button:has-text('Не сейчас')", "button:has-text('Not Now')", "button:has-text('Not now')",
+                 "div[role='button']:has-text('Не сейчас')", "div[role='button']:has-text('Not now')"]
+
+
+def _dismiss_ig(page, rounds: int = 3):
+    """Закрыть всплывающие окна Instagram (уведомления, сохранение входа) — по одному за раз."""
+    for _ in range(rounds):
+        if not _click_first(page, IG_POPUP_BTNS, 2500):
+            break
+        page.wait_for_timeout(1200)
+
+
 def _instagram(page, path: Path, caption: str):
     page.goto(SITES["ig"]["home"], wait_until="domcontentloaded", timeout=90000)
     page.wait_for_timeout(5000)
     if "login" in page.url:
         raise RuntimeError("не выполнен вход в Instagram — нажми «Войти» в меню публикации")
+    _dismiss_ig(page)   # «Включить уведомления», «Сохранить данные для входа» закрывают кнопку «Создать»
     if not _click_first(page, ["svg[aria-label='Новая публикация']", "svg[aria-label='New post']",
                                "svg[aria-label='Создать']", "svg[aria-label='Create']"], 8000):
         raise RuntimeError("не нашёл кнопку «Создать»")
