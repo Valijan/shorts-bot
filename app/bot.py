@@ -846,58 +846,77 @@ def _shorts_by_title() -> dict:
 
 @router.message(Command("campfix"))
 async def campfix_cmd(m: Message):
-    st = get_settings(m.from_user.id)
-    tags = st.get("camp_tags", "")
-    if not st.get("camp_id") or not tags:
-        return await m.answer("Сначала включи кампанию в /campaigns.")
-    vids = _game_shorts()
-    if not vids:
-        return await m.answer("За 2 недели игровых Shorts в журнале нет.")
-    CAMPFIX[m.from_user.id] = [[v, t, True] for v, t in vids]
-    text, kb = _campfix_view(m.from_user.id, tags)
-    await m.answer(text, reply_markup=kb)
+    """Шаг 1 — чей это стрим: у каждого стримера свои теги (раньше бралась «включённая» кампания для всех)."""
+    camps = get_camps(m.from_user.id)
+    if not camps:
+        return await m.answer("Кампаний нет — добавь в /campaigns.")
+    rows = [[InlineKeyboardButton(text=f"💰 {c['name']}: {c.get('tags', '')}", callback_data=f"campfix:c:{cid}")]
+            for cid, c in camps.items()]
+    await m.answer("🏷 Чьи клипы правим? Выбери стримера — покажу его ролики без его тегов.",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-def _campfix_view(uid: int, tags: str):
-    items = CAMPFIX[uid]
+def _camp_fixed(cid: str) -> set[str]:
+    """Ролики, у которых теги этой кампании уже дописаны или которые вышли с ней (из журнала)."""
+    try:
+        return {json.loads(ln).get("url", "").rsplit("/", 1)[-1]
+                for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
+                if f'"camp": "{cid}"' in ln}
+    except (OSError, ValueError):
+        return set()
+
+
+def _campfix_view(uid: int):
+    d = CAMPFIX[uid]
+    items = d["items"]
     rows = [[InlineKeyboardButton(text=("✅ " if on else "⬜ ") + t[:40], callback_data=f"campfix:t:{i}")]
             for i, (_, t, on) in enumerate(items)]
     rows.append([InlineKeyboardButton(text=f"🏷 Дописать ({sum(1 for x in items if x[2])})", callback_data="campfix:go"),
                  InlineKeyboardButton(text="✖️ Отмена", callback_data="campfix:no")])
-    return (f"🏷 Допишу <b>{html.escape(tags)}</b> в описание игровых Shorts за 2 недели "
-            "(стример засчитывает просмотры 2 недели с выпуска).\nСними галочку с роликов не с его стримов "
-            "и с фильмов — им эти теги не нужны.", InlineKeyboardMarkup(inline_keyboard=rows))
+    done = f"\nУже с тегами (не показываю): {d['done']}." if d["done"] else ""
+    return (f"🏷 <b>{html.escape(d['name'])}</b>: допишу <b>{html.escape(d['tags'])}</b> в название и описание.\n"
+            "Отметь только ролики с ЕГО стримов (по умолчанию не отмечено ничего).{done}"
+            .replace("{done}", done), InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("campfix:"))
 async def campfix_cb(c: CallbackQuery):
-    st = get_settings(c.from_user.id)
-    if c.data.startswith("campfix:t:") and c.from_user.id in CAMPFIX:
-        it = CAMPFIX[c.from_user.id][int(c.data.split(":")[2])]
-        it[2] = not it[2]
-        text, kb = _campfix_view(c.from_user.id, st.get("camp_tags", ""))
+    uid = c.from_user.id
+    if c.data.startswith("campfix:c:"):
+        cid = c.data.split(":", 2)[2]
+        camp = get_camps(uid).get(cid)
+        if not camp:
+            return await c.answer("Кампания не найдена", show_alert=True)
+        fixed = _camp_fixed(cid)
+        vids = [(v, t) for v, t in _game_shorts() if v not in fixed]
+        if not vids:
+            return await c.message.edit_text(f"✅ У всех игровых Shorts за 2 недели теги {camp['name']} уже есть "
+                                             "(или их нет в журнале).")
+        CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""),
+                        "items": [[v, t, False] for v, t in vids], "done": len(fixed)}
+        text, kb = _campfix_view(uid)
         return await c.message.edit_text(text, reply_markup=kb)
-    items = CAMPFIX.pop(c.from_user.id, None)
-    vids = [(v, t) for v, t, on in (items or []) if on]
+    if c.data.startswith("campfix:t:") and uid in CAMPFIX:
+        it = CAMPFIX[uid]["items"][int(c.data.split(":")[2])]
+        it[2] = not it[2]
+        text, kb = _campfix_view(uid)
+        return await c.message.edit_text(text, reply_markup=kb)
+    d = CAMPFIX.pop(uid, None)
+    vids = [(v, t) for v, t, on in (d or {}).get("items", []) if on]
     if c.data.endswith("no") or not vids:
-        return await c.message.edit_text("Отменено.")
-    msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю описания ({len(vids)})…")
+        return await c.message.edit_text("Отменено." if c.data.endswith("no") else "Ничего не отмечено.")
+    msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю {len(vids)} ролик(ов)…")
     loop = asyncio.get_running_loop()
     prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
-    res = await asyncio.to_thread(ytupload.append_description, [v for v, _ in vids], st["camp_tags"], "game", prog)
+    res = await asyncio.to_thread(ytupload.append_description, [v for v, _ in vids], d["tags"], "game", prog)
     done = set(res["done"]) | set(res["skipped"])
-    try:   # уже есть в отчёте этой кампании — второй раз не пишем
-        known = {json.loads(ln).get("url") for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(
-            encoding="utf-8").splitlines() if f'"camp": "{st["camp_id"]}"' in ln}
-    except (OSError, ValueError):
-        known = set()
     with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
-        for v, t in vids:
-            if v in done and f"https://youtube.com/shorts/{v}" not in known:
+        for v, t in vids:   # и чтобы /campfix больше их не предлагал
+            if v in done:
                 f.write(json.dumps({"ts": time.time(), "plat": "yt", "title": t, "ok": True,
-                                    "url": f"https://youtube.com/shorts/{v}", "camp": st["camp_id"],
+                                    "url": f"https://youtube.com/shorts/{v}", "camp": d["cid"],
                                     "fixed": True}, ensure_ascii=False) + "\n")
-    text = f"🏷 Готово: дописал {len(res['done'])}, уже были {len(res['skipped'])}."
+    text = f"🏷 {html.escape(d['name'])}: дописал {len(res['done'])}, уже были {len(res['skipped'])}."
     if res["failed"]:
         text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in res["failed"].items())
     text += "\nСписок ссылок для оплаты — /campaigns → 📄."

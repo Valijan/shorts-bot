@@ -313,11 +313,23 @@ def append_description(video_ids: list[str], extra: str, chan: str = "game", pro
                     box.wait_for(state="visible", timeout=60000)
                     page.wait_for_timeout(2000)
                     cur = (box.inner_text(timeout=5000) or "").strip()
-                    if all(w.lower() in cur.lower() for w in words):
+                    tbox = page.locator("#title-textarea #textbox").first
+                    title = (tbox.inner_text(timeout=5000) or "").strip() if tbox.count() else ""
+                    need_desc = not all(w.lower() in cur.lower() for w in words)
+                    need_title = bool(title) and not all(w.lower() in title.lower() for w in words)
+                    if not need_desc and not need_title:
                         out["skipped"].append(vid)
                         continue
-                    _type_box(page, "#description-textarea #textbox, #description-container #textbox",
-                              (cur + "\n\n" + extra).strip()[:4900])
+                    if need_title:   # в Shorts видно только название — теги стримера должны быть там
+                        core = re.sub(r"\s*#shorts\b", "", title, flags=re.I).strip()
+                        tail = " ".join([w for w in words if w.lower() not in core.lower()] + ["#shorts"])
+                        room = 100 - len(tail) - 1
+                        if len(core) > room:
+                            core = core[:max(10, room - 1)].rstrip(" |,.") + "…"
+                        _type_box(page, "#title-textarea #textbox", f"{core} {tail}"[:100])
+                    if need_desc:
+                        _type_box(page, "#description-textarea #textbox, #description-container #textbox",
+                                  (cur + "\n\n" + extra).strip()[:4900])
                     if not _click_first(page, ["ytcp-button#save", "#save", "button:has-text('Сохранить')",
                                                "button:has-text('Save')"], 10000):
                         raise RuntimeError("не нажимается «Сохранить»")
@@ -328,6 +340,9 @@ def append_description(video_ids: list[str], extra: str, chan: str = "game", pro
                     page.wait_for_timeout(2000)
                     if not all(w.lower() in (box.inner_text(timeout=5000) or "").lower() for w in words):
                         raise RuntimeError("после сохранения тегов в описании нет")
+                    t2 = page.locator("#title-textarea #textbox").first
+                    if need_title and not all(w.lower() in (t2.inner_text(timeout=5000) or "").lower() for w in words):
+                        raise RuntimeError("после сохранения тегов в названии нет")
                     out["done"].append(vid)
                 except Exception as e:
                     out["failed"][vid] = str(e)[:150]
