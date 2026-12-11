@@ -650,7 +650,8 @@ async def update_cmd(m: Message):
     if not SUPERVISED:
         return await m.answer("Здесь бот запущен без автоперезапуска — обновление командой недоступно.")
     if STATE["busy"] or LIVE:
-        await m.answer("⚠️ Сейчас идёт работа — она прервётся. Обновляю и перезапускаю…")
+        await m.answer("🔄 Обновляю и перезапускаю. Текущее видео и очередь сохранены — после перезапуска "
+                       "продолжу с того же места, готовые клипы не повторю.")
     else:
         await m.answer("🔄 Скачиваю свежую версию и перезапускаюсь. Через 1–2 минуты пришлю «бот запущен».")
     for k in list(LIVE):
@@ -827,8 +828,12 @@ async def auto_selftest(bot: Bot):
         pass
     await asyncio.sleep(60)   # дать подняться очереди после перезапуска
     chat = get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
-    if chat:
-        await run_selftest(bot, chat, chat, auto=True)
+    if not chat:
+        return
+    for _ in range(72):   # бот режет видео — ждём, пока освободится (до 6 часов), а не пропускаем проверку
+        if not STATE.get("busy") and queue.empty() and not LIVE:
+            return await run_selftest(bot, chat, chat, auto=True)
+        await asyncio.sleep(300)
 
 # ---------- Живой режим ----------
 
