@@ -245,9 +245,12 @@ def camp_check(meta: dict, st: dict) -> list[str]:
     """Перед публикацией клипа кампании: чего не хватает по условиям. Пусто — всё выполнено."""
     miss = []
     desc = (meta.get("desc") or "").lower()
+    title = (meta.get("title") or "").lower()
     for t in (st.get("camp_tags") or "").split():
         if t.lower() not in desc:
-            miss.append(f"тег {t}")
+            miss.append(f"тег {t} в описании")
+        if t.lower() not in title:
+            miss.append(f"тег {t} в названии")
     return miss
 
 
@@ -309,16 +312,20 @@ def camp_nick(label: str, req: dict | None = None) -> str:
 def camp_dress(title: str, desc: str, st: dict) -> tuple[str, str]:
     """Требования кампании к тексту публикации: ник в названии, тег в названии, строка в описании."""
     req = st.get("camp_req") or {}
-    if not st.get("camp_id") or not req:
+    if not st.get("camp_id"):
         return title, desc
     nick = req.get("nick") or (st.get("camp_label") or "").split(":")[-1].strip()
     core = re.sub(r"\s*#shorts\b", "", title, flags=re.I).strip()
     if req.get("nick_in_title") and nick and nick.lower() not in core.lower():
         core = f"{core} | {nick}"
-    tag1 = (st.get("camp_tags") or "").split()[:1]
-    if req.get("tags_in_title") and tag1 and tag1[0].lower() not in core.lower():
-        core = f"{core} {tag1[0]}"
-    title = f"{core} #shorts"[:100]
+    # теги кампании — в НАЗВАНИИ: в плеере Shorts описание не видно, «под видео» зритель (и модератор
+    # стримера) видит только название. Описание дублирует их ниже. Не влезает — укорачиваем текст, не теги.
+    tags = [t for t in (st.get("camp_tags") or "").split() if t.lower() not in core.lower()]
+    tail = " ".join(tags + ["#shorts"])
+    room = 100 - len(tail) - 1
+    if len(core) > room:
+        core = core[:max(10, room - 1)].rstrip(" |,.") + "…"
+    title = f"{core} {tail}"[:100]
     line = req.get("desc_line")
     if line and line not in desc:
         desc = f"{line}\n\n{desc}"
@@ -2379,7 +2386,8 @@ async def worker(bot: Bot):
                     else:
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
-                st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"]}
+                st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"],
+                      "_camps": get_camps(job["uid"])}   # кампания — по стримеру видео
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
@@ -2419,6 +2427,7 @@ async def worker(bot: Bot):
             elif job["type"] == "live":
                 workdir, src = job["workdir"], job["src"]
                 st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None,
+                      "_camps": get_camps(job["uid"]),
                       "_src_name": job.get("channel", ""),
                       "_live": job.get("live_key") != "night"}   # эфир — быстро, ночной режим — максимум
                 if st.get("mode", "auto") == "auto":
