@@ -35,6 +35,11 @@ LOCAL = bool(cfg.BOT_API_URL)
 UPLOAD_LIMIT = (2000 if LOCAL else 50) * 1024 * 1024
 DOWNLOAD_LIMIT = (2000 if LOCAL else 20) * 1024 * 1024
 URL_RE = re.compile(r"https?://\S+")
+
+
+def fix_url(url: str) -> str:
+    """Телефон «умной пунктуацией» превращает «--» в ссылке в тире (sIFLGfV—I0) — YouTube такую не открывает."""
+    return url.replace("\u2014", "--").replace("\u2013", "-").replace("%E2%80%94", "--").replace("%E2%80%93", "-")
 TC = r"\d{1,2}:\d{2}(?::\d{2})?"
 RANGE_RE = re.compile(rf"({TC})\s*[-–—]\s*({TC})")
 
@@ -1701,7 +1706,7 @@ async def on_many_links(m: Message, urls: list[str]):
 
 @router.message(F.text.regexp(URL_RE, mode=RegexpMode.SEARCH))   # «фильм 3 https://…», «/film https://…»
 async def on_link(m: Message, bot: Bot):
-    urls = list(dict.fromkeys(URL_RE.findall(m.text)))
+    urls = list(dict.fromkeys(fix_url(u) for u in URL_RE.findall(m.text)))
     if len(urls) > 1:
         return await on_many_links(m, urls)
     url = urls[0]
@@ -1982,6 +1987,7 @@ async def autostop(bot: Bot):
 # ---------- Обработка ----------
 
 def ytdl(url: str, outdir: Path, progress=None) -> Path:
+    url = fix_url(url)
     from yt_dlp import YoutubeDL
 
     stopped = {"v": False}
