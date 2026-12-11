@@ -510,8 +510,8 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     # блок «Значок»: плитки «Загрузить файл» / «Выбрать из видео»; после загрузки появляется
                     # плитка с картинкой. Считаем картинки в блоке до и после — не верим на слово.
                     area = page.locator("ytcp-uploads-dialog").first
-                    imgs = lambda: area.locator("img[src]").count() if area.count() else \
-                        page.locator("img[src^='blob:'], img[src^='data:image']").count()
+                    prev = "img[src^='blob:'], img[src^='data:image']"   # превью своего файла, не кадры видео
+                    imgs = lambda: (area if area.count() else page).locator(prev).count()
                     before = imgs()
                     upl = page.locator("ytcp-thumbnails-compact-editor-uploader, #select-button, "
                                        "button:has-text('Загрузить файл'), :text('Загрузить файл'), "
