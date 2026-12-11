@@ -275,10 +275,7 @@ async def publish(bot: Bot, cid: str, chat: int):
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             if p == "yt":
-                # плитка «Загрузить файл» со значком «?» — YouTube пока не даёт каналу свои обложки
-                # (нужны «расширенные функции»: история канала / подтверждение) — бот тут ни при чём
-                note += " · с обложкой" if res.get("thumb") else \
-                    " · ⚠️ без обложки (YouTube пока не даёт этому каналу свои обложки — нужны расширенные функции)"
+                note += " · с обложкой" if res.get("thumb") else " · ⚠️ без обложки (снимок: data/yt-shots/thumb_fail.png)"
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
         else:

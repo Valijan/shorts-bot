@@ -586,6 +586,8 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     prev = "img[src^='blob:'], img[src^='data:image']"   # превью своего файла, не кадры видео
                     imgs = lambda: (area if area.count() else page).locator(prev).count()
                     before = imgs()
+                    up_tile = page.locator(":text-is('Загрузить файл'), :text-is('Upload file')")
+                    tile_before = up_tile.count()   # плитку нашли до загрузки — только тогда её исчезновение = успех
                     upl = page.locator("ytcp-thumbnails-compact-editor-uploader, #select-button, "
                                        "button:has-text('Загрузить файл'), :text('Загрузить файл'), "
                                        ":text('Upload file')").first
@@ -597,10 +599,12 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
                                      "#file-loader, input[type=file][accept*='image']").first.set_input_files(
                             str(thumb), timeout=15000)
+                    # после загрузки Studio заменяет плитки «Загрузить файл / Выбрать из видео» превью картинки
+                    # (проверено вручную на канале) — успех: плитка «Загрузить файл» исчезла или появилось превью
                     ok = False
-                    for _ in range(15):
+                    for _ in range(20):
                         page.wait_for_timeout(1000)
-                        if imgs() > before:
+                        if imgs() > before or (tile_before and (up_tile.count() == 0 or not up_tile.first.is_visible())):
                             ok = True
                             break
                     if not ok:
