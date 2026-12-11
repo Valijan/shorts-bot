@@ -1252,6 +1252,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             meta["only"] = allow
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
+    if A.get("src_url"):
+        meta["src_url"] = A["src_url"]
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
         meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
@@ -1287,8 +1289,34 @@ def meta_chan(meta: dict) -> str:
 
 def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
     t = ("📤 Выложить (18+)" if adult else "📤 Выложить") + " → " + CHAN_ICON[yt_chan(cid)]
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
-                                                  InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]])
+    rows = [[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
+             InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]]
+    try:   # ошибся с типом/моментом — перерезать то же видео без повторной ссылки
+        if json.loads((OUTBOX / f"{cid}.json").read_text()).get("src_url"):
+            rows.append([InlineKeyboardButton(text="🔁 Перерезать: 🎥 как фильм", callback_data=f"recut:{cid}:movie"),
+                         InlineKeyboardButton(text="🎮 как игру", callback_data=f"recut:{cid}:mlbb")])
+    except (OSError, ValueError):
+        pass
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("recut:"))
+async def on_recut(c: CallbackQuery):
+    _, cid, kind = c.data.split(":", 2)
+    try:
+        meta = json.loads((OUTBOX / f"{cid}.json").read_text())
+        url = meta["src_url"]
+    except (OSError, ValueError, KeyError):
+        return await c.answer("Ссылка на исходник не сохранилась — пришли её заново.", show_alert=True)
+    over = {"content": kind, "content_lock": 1}
+    status = await c.message.answer(f"⏳ Перережу {'как фильм' if kind == 'movie' else 'как игру'}: "
+                                    f"{html.escape(url[:60])}", disable_web_page_preview=True)
+    job = {"type": "new", "src": "url", "url": url, "label": meta.get("title", url)[:40], "over": over,
+           "chat_id": c.message.chat.id, "uid": c.from_user.id, "status_id": status.message_id,
+           "qid": uuid.uuid4().hex[:8], "added": time.time()}
+    await queue.put(job)
+    jobs_sync()
+    await c.answer("В очереди")
 
 
 async def yt_worker(bot: Bot):
@@ -2204,6 +2232,7 @@ async def worker(bot: Bot):
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
+                A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 # «качество» как у YouTube: широкий фильм 1280×536 — это 720p, а не 536p
                 vw, vh = A["info"]["w"], A["info"]["h"]
                 low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
