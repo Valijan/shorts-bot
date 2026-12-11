@@ -279,6 +279,8 @@ DRAFT_MODEL = os.getenv("ASR_DRAFT_MODEL", "base")
 
 def _big_model() -> bool:
     """Черновой проход имеет смысл, только если основная модель тяжелее черновой."""
+    if not (cfg.ASR_SUBPROCESS and cfg.WHISPER_DEVICE == "cpu"):
+        return False   # другая модель задаётся только дочернему процессу распознавания
     name = os.getenv("ASR_MODEL") or cfg.WHISPER_MODEL
     return name not in ("tiny", "base", DRAFT_MODEL)
 
