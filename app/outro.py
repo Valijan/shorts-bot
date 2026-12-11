@@ -26,6 +26,10 @@ PIECE_MAX = 2.6
 # Музыка референса (канал MoviqHub, названия треков из описаний его роликов) по настроению сцены.
 # У него на каждый ролик один трек: тихо под сценой и в полный голос на эдите про героя.
 REF_DIR = fx.MUSIC_DIR / "ref"
+# громкость музыки эдита. Треки-референсы сведены очень громко (Matadora −4.9 LUFS, пик в 0 дБ):
+# при −15 эдит выходил на 3 дБ громче диалога сцены и после общего выравнивания клипа «орал».
+# −17 — эдит на уровне сцены.
+EDIT_LUFS = -17
 REF_TRACKS = {
     "ego": "SkyCan - Ego",                                            # Топ Ган
     "matadora": "MATADORA Extended",                                  # Волк с Уолл-стрит
@@ -563,7 +567,7 @@ def attach(clip: Path, edit: Path, out: Path, enc: list[str], track: Path | None
     has_a = media.probe(clip).get("audio")
     if track:
         music = (f"[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim={start:.3f}:{start + ed:.3f},"
-                 f"asetpts=PTS-STARTPTS,loudnorm=I=-15:TP=-2:LRA=7,aformat=sample_rates=44100:channel_layouts=stereo,"
+                 f"asetpts=PTS-STARTPTS,loudnorm=I={EDIT_LUFS}:TP=-2:LRA=7,aformat=sample_rates=44100:channel_layouts=stereo,"
                  f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, ed - 0.9):.2f}:d=0.9[m]")   # треки часто сведены в −8 LUFS
         inputs = ["-i", str(clip), "-i", str(edit), "-i", str(track)]
     else:   # нет треков — тишина (лучше, чем обрывок диалога)

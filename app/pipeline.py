@@ -442,10 +442,31 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
     return [(max(0.0, a - 6), min(dur, b + 6)) for a, b in spans]
 
 
+# Оформление под тип видео. Если в настройках стоит MLBB, а пришёл фильм, — мало сменить тип: пресет MLBB
+# оставлял игровой макет (mode=game, 60 к/с), субтитры по слову, хук-заголовок, «режиссёра». Фильм выходил
+# «под MLBB». При смене типа накладываем оформление нового типа (те же значения, что в пресетах бота).
+TYPE_STYLE = {
+    "mlbb": {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
+             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "director": "on"},
+    "pubg": {"content": "pubg", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
+             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "director": "on"},
+    "movie": {"content": "movie", "pick": "best", "length": "auto", "mode": "auto", "title": "off",
+              "sub_words": "3", "fx": "off", "jumpcut": "off", "teaser": "off", "music": "off", "subs": "orig",
+              "director": "off"},
+}
+
+
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
     if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
+        if st.get("content") != A["content"]:
+            keep_subs = {"subs": st["subs"]} if st.get("subs") in ("none",) else {}   # «без субтитров» — уважаем
+            st = {**st, **TYPE_STYLE.get(A["content"], {}), **keep_subs, "_switched": st.get("content", "auto")}
         st = {**st, "content": A["content"]}
+    if st.get("content") not in GAMES and st.get("mode") == "game":   # игровой макет фильму не нужен ни при каком раскладе
+        st = {**st, "mode": "auto"}
     off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов

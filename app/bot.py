@@ -137,17 +137,11 @@ MENUS = {
 }
 GLOBAL_KEYS = {"platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel"}
-PRESETS = {
-    "mlbb": ("⚔️ MLBB-стрим", {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game",
-                               "title": "hook", "sub_words": "1", "sub_pos": "bottom", "fx": "auto",
-                               "jumpcut": "auto", "teaser": "on", "director": "on"}),
-    "pubg": ("🔫 PUBG-стрим", {"content": "pubg", "pick": "best", "length": "auto", "mode": "game",
-                               "title": "hook", "sub_words": "1", "sub_pos": "bottom", "fx": "auto",
-                               "jumpcut": "auto", "teaser": "on", "director": "on"}),
+PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
+    "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
+    "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
     # как у топовых кино-каналов: сцена 1.5–2 мин частями по ~30 с, кадр 1:1, белая шапка, светящиеся слова
-    "movie": ("🎥 Фильм / сериал", {"content": "movie", "pick": "best", "length": "auto", "mode": "auto",
-                                   "title": "off", "sub_words": "3", "fx": "off", "jumpcut": "off",
-                                   "teaser": "off", "music": "off", "subs": "orig"}),
+    "movie": ("🎥 Фильм / сериал", pipeline.TYPE_STYLE["movie"]),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -2076,7 +2070,14 @@ async def worker(bot: Bot):
                                  duration=int(r["end"] - r["start"]), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
             if r.get("cover") and Path(r["cover"]).exists():   # обложка — сразу под клипом
-                await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
+                try:   # Telegram иногда не переваривает картинку — это не повод ронять всю нарезку
+                    await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
+                except Exception as e:
+                    log.warning("обложка фото не ушла (%s) — шлю файлом", e)
+                    try:
+                        await bot.send_document(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
+                    except Exception:
+                        pass
             if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
                 job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
                 jobs_sync()

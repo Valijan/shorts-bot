@@ -728,8 +728,10 @@ def queue_view():
     rows = []
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
+    if any(x[2] in ("sched", "retry") for x in rc) or B.YTQ.qsize():
+        rows.append([Btn(text="❌ Отменить ожидающие публикации", callback_data="ui:q_unpub")])
     if wait:
-        rows.append([Btn(text="🧹 Очистить ожидание", callback_data="ui:q_clear")])
+        rows.append([Btn(text="🧹 Очистить ожидание нарезки", callback_data="ui:q_clear")])
     rows.append([Btn(text="🔄 Обновить", callback_data="ui:queue"), back()])
     return "\n".join(lines), kb(*rows)
 
@@ -849,6 +851,25 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id)
         await c.answer(f"Отправил в публикацию: {len(todo)}")
+        await show(c, queue_view())
+        return
+    elif act == "q_unpub":   # клипы остаются в «исходящих» (7 дней) — их можно выложить позже кнопкой
+        ids = {cid for cid, _ in _q()} | {x[0] for x in _retry_load()}
+        while not B.YTQ.empty():
+            cid, _ = B.YTQ.get_nowait()
+            B.YTQ.task_done()
+            ids.add(cid)
+        _q_save([])
+        RETRYQ.write_text("[]")
+        for cid in ids:   # снять «одобрен», чтобы после перезапуска не доопубликовалось само
+            mf = B.OUTBOX / f"{cid}.json"
+            try:
+                meta = json.loads(mf.read_text())
+                meta.pop("approved", None)
+                mf.write_text(json.dumps(meta, ensure_ascii=False))
+            except Exception:
+                pass
+        await c.answer(f"Отменил публикацию: {len(ids)}. Клипы лежат в «ждут публикации».", show_alert=True)
         await show(c, queue_view())
         return
     elif act == "q_clear":
