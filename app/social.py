@@ -5,6 +5,7 @@
 Клипы 18+ сюда не грузим — у TikTok и Instagram нет возрастной отметки, за такое легко получить бан.
 """
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -137,9 +138,16 @@ def _instagram(page, path: Path, caption: str):
                        "div[contenteditable='true'][role='textbox']").first
     box.wait_for(state="visible", timeout=20000)
     box.click()
-    page.keyboard.insert_text(caption[:2100])
-    if not _click_first(page, ["div[role='button']:has-text('Поделиться')", "div[role='button']:has-text('Share')"],
-                        10000):
+    # «@ник» в подписи открывает список подсказок, который перекрывает окно; ник Telegram в Instagram не нужен
+    cap = re.sub(r"(?im)^\s*TG:.*$", "", caption).replace("@", "").strip()
+    page.keyboard.insert_text(cap[:2100])   # без Escape: в Instagram он закрывает окно публикации
+    page.wait_for_timeout(800)
+    # «Поделиться» — текстовая кнопка в шапке окна «Новое видео Reels»
+    if not _click_first(page, ["div[role='dialog'] div[role='button']:text-is('Поделиться')",
+                               "div[role='dialog'] div[role='button']:text-is('Share')",
+                               "div[role='button']:has-text('Поделиться')", "div[role='button']:has-text('Share')",
+                               "button:has-text('Поделиться')", "button:has-text('Share')",
+                               "text=/^Поделиться$/", "text=/^Share$/"], 10000):
         raise RuntimeError("не нажимается «Поделиться»")
     t0 = time.time()   # загрузка Reels идёт прямо в окне — ждём подтверждения
     while time.time() - t0 < 900:
