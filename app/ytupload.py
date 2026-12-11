@@ -355,7 +355,7 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
                     got = ((tbox.inner_text(timeout=5000) or "") + "\n" + (dbox.inner_text(timeout=5000) or "")).lower()
                     if not all(got.count(w.lower()) >= 2 for w in words):
                         raise RuntimeError("после сохранения тегов нет в названии или описании")
-                    if any(t.lower() in got for t in remove):
+                    if any(re.search(r"(?i)" + re.escape(t) + r"(?![\w])", got) for t in remove):
                         raise RuntimeError("после сохранения остались чужие теги")
                     out["done"].append(vid)
                 except Exception as e:

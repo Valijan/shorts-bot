@@ -898,7 +898,9 @@ async def campfix_cb(c: CallbackQuery):
     msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю {len(vids)} ролик(ов)…")
     loop = asyncio.get_running_loop()
     prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
-    others = [t for cid2, c2 in get_camps(uid).items() if cid2 != d["cid"] for t in (c2.get("tags") or "").split()]
+    mine = {w.lower() for w in d["tags"].split()} | {"#shorts"}   # общие теги и #shorts чужими не считаем
+    others = [t for cid2, c2 in get_camps(uid).items() if cid2 != d["cid"] for t in (c2.get("tags") or "").split()
+              if t.lower() not in mine]
     res = await asyncio.to_thread(ytupload.set_campaign_tags, [v for v, _ in vids], d["tags"], others, "game", prog)
     done = set(res["done"]) | set(res["skipped"])
     with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
