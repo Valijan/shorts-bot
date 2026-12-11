@@ -249,7 +249,11 @@ async def publish(bot: Bot, cid: str, chat: int):
         tags = camp.get("tags", "")
         miss = B.camp_check(meta, {"camp_tags": tags})
         if miss:
-            meta["desc"] = (meta.get("desc", "").rstrip() + "\n" + tags).strip()
+            if any("описании" in x for x in miss):
+                meta["desc"] = (meta.get("desc", "").rstrip() + "\n" + tags).strip()
+            if any("названии" in x for x in miss):
+                meta["title"], _ = B.camp_dress(meta["title"], meta.get("desc", ""),
+                                                {"camp_id": meta["camp"], "camp_tags": tags, "camp_req": {}})
             mf.write_text(json.dumps(meta, ensure_ascii=False))
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
