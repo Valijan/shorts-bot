@@ -527,8 +527,48 @@ def _type_box(page, sel: str, text: str):
         raise RuntimeError(f"текст не вписался в {sel}")
 
 
+RU_MON = ["", "янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."]
+EN_MON = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _date_text(dt, sample: str) -> str:
+    """Дата в том же виде, что показывает Studio в поле (зависит от языка интерфейса)."""
+    if re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", sample):
+        return dt.strftime("%d.%m.%Y")
+    if re.search(r"[A-Za-z]", sample):
+        return f"{EN_MON[dt.month]} {dt.day}, {dt.year}"
+    return f"{dt.day} {RU_MON[dt.month]} {dt.year} г."
+
+
+def _set_schedule(page, dt):
+    """Доступ → «Запланировать»: дата и время выхода. Проверяем, что Studio показала именно их."""
+    if not _click_first(page, ["#second-container-expand-button", "tp-yt-paper-radio-button[name='SCHEDULE']",
+                               "text=/^Запланировать$/", "text=/^Schedule$/"], 10000):
+        raise RuntimeError("не нашёл «Запланировать»")
+    page.wait_for_timeout(1500)
+    if not _click_first(page, ["#datepicker-trigger", "ytcp-datetime-picker #datepicker-trigger"], 8000):
+        raise RuntimeError("не открывается выбор даты")
+    page.wait_for_timeout(800)
+    dinp = page.locator("ytcp-date-picker tp-yt-paper-input input, ytcp-date-picker input").first
+    dinp.wait_for(state="visible", timeout=8000)
+    want_d = _date_text(dt, dinp.input_value())
+    dinp.fill(want_d)
+    dinp.press("Enter")
+    page.wait_for_timeout(800)
+    tinp = page.locator("#time-of-day-container input, ytcp-datetime-picker #time-of-day-trigger input, "
+                        "ytcp-datetime-picker tp-yt-paper-input#textbox input").last
+    want_t = dt.strftime("%H:%M")
+    tinp.fill(want_t)
+    tinp.press("Enter")
+    page.wait_for_timeout(800)
+    box = page.locator("ytcp-datetime-picker").first.inner_text(timeout=5000)
+    if str(dt.day) not in box or want_t not in box:
+        raise RuntimeError(f"Studio не приняла дату/время ({want_d} {want_t}): «{box.strip()[:60]}»")
+
+
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
-           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None) -> dict:
+           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None,
+           publish_at=None) -> dict:
     """{'ok', 'url', 'error', 'shot', 'private_fallback'}"""
     from playwright.sync_api import sync_playwright
     want = _chan(chan)
@@ -640,8 +680,19 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 if not _click_first(page, ["#next-button"], 15000):
                     raise RuntimeError("не нажимается «Далее» в окне загрузки")
                 page.wait_for_timeout(1500)
-            if not _click_first(page, [f"tp-yt-paper-radio-button[name='{visibility}']", f"[name='{visibility}']"],
-                                10000):
+            if publish_at and visibility == "PUBLIC":
+                # видео грузится сейчас, а выходит само в назначенное время — YouTube публикует без бота и ПК
+                try:
+                    _set_schedule(page, publish_at)
+                    res["scheduled"] = publish_at.strftime("%d.%m %H:%M")
+                except Exception as e:   # не вышло — НЕ публикуем сразу (ты просил позже): сохраняем приватным
+                    log.warning("расписание: %s", e)
+                    res["schedule_error"] = str(e)[:150]
+                    page.screenshot(path=str(shot_dir / "schedule_fail.png"))
+                    if not _click_first(page, ["tp-yt-paper-radio-button[name='PRIVATE']", "[name='PRIVATE']"], 8000):
+                        raise RuntimeError("не смог ни запланировать, ни сохранить приватным")
+            elif not _click_first(page, [f"tp-yt-paper-radio-button[name='{visibility}']",
+                                         f"[name='{visibility}']"], 10000):
                 raise RuntimeError("не нашёл выбор видимости")
             # ждём, пока файл догрузится (иначе при закрытии браузера загрузка оборвётся)
             t0 = time.time()

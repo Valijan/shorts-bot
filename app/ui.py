@@ -32,8 +32,35 @@ router = Router()
 B = None   # модуль бота (app.bot запускается как __main__) — подставляет сам bot.py при старте
 
 PLAT_NAMES = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram"}
-SLOTS = {"now": [], "3": [12, 16, 20], "5": [10, 13, 16, 19, 22]}
-SCHED_LABELS = {"now": "сразу", "3": "3 раза в день", "5": "5 раз в день"}
+SLOTS = {"now": [], "3": [12, 16, 20], "5": [10, 13, 16, 19, 22], "yt3": [12, 16, 20]}
+SCHED_LABELS = {"now": "сразу", "3": "3 раза в день", "5": "5 раз в день", "yt3": "📅 в YouTube 3/день"}
+YT_PLAN = cfg.DATA_DIR / "yt_planned.json"   # {канал: [«YYYY-MM-DD HH:MM», …]} — занятые слоты отложенных публикаций
+
+
+def yt_slot(chan: str):
+    """Ближайший свободный слот (12/16/20) для отложенной публикации на канале — с запасом 30 мин от «сейчас»."""
+    try:
+        plan = json.loads(YT_PLAN.read_text())
+    except Exception:
+        plan = {}
+    taken = set(plan.get(chan, []))
+    n = now_local() + timedelta(minutes=30)
+    for d in range(60):
+        for h in SLOTS["yt3"]:
+            t = (n + timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0)
+            if t > n and t.strftime("%Y-%m-%d %H:%M") not in taken:
+                return t
+    return None
+
+
+def yt_slot_take(chan: str, t):
+    try:
+        plan = json.loads(YT_PLAN.read_text())
+    except Exception:
+        plan = {}
+    cut = (now_local() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
+    plan[chan] = sorted(x for x in plan.get(chan, []) + [t.strftime("%Y-%m-%d %H:%M")] if x >= cut)
+    YT_PLAN.write_text(json.dumps(plan))
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
 RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
 PUBLOG = cfg.DATA_DIR / "publog.jsonl"
@@ -96,7 +123,7 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int):
             mf.write_text(json.dumps(meta, ensure_ascii=False))
     except Exception:
         pass
-    if B.get_global().get("sched", "now") == "now":
+    if B.get_global().get("sched", "now") in ("now", "yt3"):   # yt3: грузим сразу, выходит по расписанию YouTube
         await B.YTQ.put((cid, chat))
         return
     q = _q()
@@ -267,13 +294,20 @@ async def publish(bot: Bot, cid: str, chat: int):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
             continue
         if p == "yt":
+            at = yt_slot(chan) if g.get("sched") == "yt3" and g.get("yt_vis", "PUBLIC") == "PUBLIC" else None
             res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
-                                          g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
+                                          g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg", at)
+            if res.get("ok") and res.get("scheduled") and at:
+                yt_slot_take(chan, at)
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
+            if p == "yt" and res.get("scheduled"):
+                note += f" · 📅 выйдет {res['scheduled']}"
+            elif p == "yt" and res.get("schedule_error"):
+                note += " · ⚠️ не смог запланировать — сохранено приватным, запланируй в Studio вручную"
             if p == "yt":
                 # плитка «Загрузить файл» со значком «?» — YouTube пока не даёт каналу свои обложки
                 # (нужны «расширенные функции»: история канала / подтверждение) — бот тут ни при чём
