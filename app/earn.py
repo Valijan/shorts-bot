@@ -150,18 +150,24 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     groups: dict[str, list] = {cid: [] for cid in camps}
     groups[""] = []
     sums = {cid: 0 for cid in groups}
-    views_all = 0
+    views_all, gone, seen_t, dups = 0, [], {}, {}
     for k, vid in enumerate(ids, 1):
         progress and progress(f"💵 Ролик {k}/{len(ids)}…")
         try:
             i = _info(vid)
         except Exception as e:
-            groups[""].append(f"❔ {vid} — не открылся ({html.escape(str(e)[:60])})")
+            gone.append(vid) if re.search(r"unavailable|removed|private|недоступ", str(e), re.I) else \
+                groups[""].append(f"❔ {vid} — не открылся ({html.escape(str(e)[:60])})")
             continue
+        key = re.sub(r"\W+", "", re.sub(r"#\S+", "", i["title"]).lower())
+        seen_t[key] = seen_t.get(key, 0) + 1
         views_all += i["views"]
         snap.setdefault(vid, []).append([time.time(), i["views"]])
         cid = detect_camp(i, camps, own.get(vid))
         link = f"<a href='https://youtube.com/shorts/{vid}'>{html.escape(i['title'][:45])}</a>"
+        if seen_t[key] > 1 and key not in ("моментсострима", "моментизфильма"):   # тот же клип второй раз
+            link += " ⚠️ дубль"
+            dups[key] = seen_t[key]
         if not cid:
             groups[""].append(f"▫️ {link} — {_n(i['views'])} просм.")
             continue
@@ -217,6 +223,11 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     if groups[""]:
         out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
                    + "\n".join(groups[""]))
+    if dups:
+        out.append(f"⚠️ <b>Дубли</b>: {sum(dups.values())} роликов с одинаковым названием — стримеры не платят "
+                   "за повторы. Оставь копию с бо́льшими просмотрами, лишние удали в Studio.")
+    if gone:
+        out.append(f"🗑 Удалены или недоступны: {len(gone)}")
     out.append("❌ — условие заказчика не выполнено, за ролик не заплатят (исправь: /campfix).\n"
                "Считаю только YouTube; TikTok/Instagram — смотри в приложении.")
     return "\n\n".join(out), total

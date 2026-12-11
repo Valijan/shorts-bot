@@ -266,7 +266,11 @@ async def publish(bot: Bot, cid: str, chat: int):
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
             continue
-        if p == "yt":
+        if p == "yt" and _failed_before(meta["title"]) and \
+                (dup := await asyncio.to_thread(_already_on_channel, chan, meta["title"])):
+            # прошлая попытка «упала», но видео всё же вышло — второй раз не грузим (стримеры запрещают повторы)
+            res = {"ok": True, "url": f"https://youtube.com/shorts/{dup}", "dup": True}
+        elif p == "yt":
             res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
@@ -274,7 +278,9 @@ async def publish(bot: Bot, cid: str, chat: int):
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
-            if p == "yt":
+            if res.get("dup"):
+                note += " · уже был на канале (прошлая попытка всё же вышла) — повтор не загружал"
+            elif p == "yt":
                 note += " · с обложкой" if res.get("thumb") else " · ⚠️ без обложки (снимок: data/yt-shots/thumb_fail.png)"
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
@@ -455,6 +461,38 @@ def pub_view():
                      Btn(text="🔑 🎥 Instagram", callback_data="ui:login:ig:kino")],
                     [Btn(text="📲 Старые клипы → соцсети", callback_data="ui:repost")],
                     [Btn(text="🔎 Проверить входы", callback_data="ui:logins")], [back()])
+
+
+def _failed_before(title: str, hours: int = 72) -> bool:
+    """Была ли за последние N часов «неудачная» попытка выложить этот же клип (по журналу)."""
+    try:
+        for ln in PUBLOG.read_text(encoding="utf-8").splitlines()[-300:]:
+            x = json.loads(ln)
+            if x.get("plat") == "yt" and not x.get("ok") and x.get("title") == title and \
+                    time.time() - x.get("ts", 0) < hours * 3600:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _already_on_channel(chan: str, title: str) -> str:
+    """id Shorts с тем же названием (без хэштегов), если он уже есть на канале. Пусто — нет/не проверить."""
+    norm = lambda t: re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())
+    want = norm(title)
+    # общие запасные названия у разных клипов одинаковые — по ним дубль не определить
+    if len(want) < 8 or want in ("моментсострима", "моментизфильма", "топ5моментов") or re.fullmatch(r"часть\d+", want):
+        return ""
+    try:
+        from yt_dlp import YoutubeDL
+        url = f"https://www.youtube.com/channel/{ytupload.CHANNELS[chan]['id']}/shorts"
+        with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 30, "skip_download": True}) as y:
+            for e in y.extract_info(url, download=False).get("entries") or []:
+                if e.get("id") and norm(e.get("title")) == want:
+                    return e["id"]
+    except Exception as e:
+        log.warning("проверка дубля: %s", e)
+    return ""
 
 
 def repost_view():

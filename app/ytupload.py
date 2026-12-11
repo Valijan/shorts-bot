@@ -312,6 +312,34 @@ def retag(title: str, desc: str, add: str, remove: list[str]) -> tuple[str, str]
     return new_t, (body + "\n\n" + add).strip()[:4900]
 
 
+def _delete_video(page, vid: str) -> bool:
+    """Удалить видео навсегда через Studio (страница видео → ⋮ → «Удалить навсегда»). Проверяем, что исчезло."""
+    try:
+        _click_first(page, ["#close-button", "ytcp-button#close-button"], 2000)   # закрыть окно загрузки
+    except Exception:
+        pass
+    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(4000)
+    if not _click_first(page, ["ytcp-video-details-section #overflow-menu-button", "#overflow-menu-button",
+                               "ytcp-icon-button[aria-label*='Ещё']", "ytcp-icon-button[aria-label*='More']"], 8000):
+        return False
+    page.wait_for_timeout(800)
+    if not _click_first(page, ["text=/Удалить навсегда/i", "text=/Delete forever/i", "text=/^Удалить$/"], 6000):
+        return False
+    page.wait_for_timeout(1000)
+    _click_first(page, ["ytcp-confirmation-dialog #checkbox", "#confirm-checkbox", "tp-yt-paper-checkbox"], 4000)
+    page.wait_for_timeout(500)
+    if not _click_first(page, ["ytcp-confirmation-dialog #confirm-button", "#confirm-button",
+                               "button:has-text('Удалить навсегда')", "button:has-text('Delete forever')"], 6000):
+        return False
+    page.wait_for_timeout(5000)
+    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(5000)
+    gone = not page.locator("#title-textarea #textbox").first.is_visible()   # страницы видео больше нет
+    log.info("черновик %s удалён: %s", vid, gone)
+    return gone
+
+
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
                       progress=None) -> dict:
     """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
@@ -568,6 +596,13 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
                                    f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))
             page.locator("input[type=file]").first.set_input_files(str(path))
+            try:   # id видео появляется сразу после выбора файла — нужен, чтобы при сбое убрать черновик
+                a = page.locator("span.video-url-fadeable a, a[href*='/shorts/'], a[href*='youtu.be/']").first
+                a.wait_for(timeout=30000)
+                m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{6,})", a.get_attribute("href") or "")
+                res["draft_id"] = m.group(1) if m else ""
+            except Exception:
+                pass
             _type_box(page, "#title-textarea #textbox", title[:100])
             try:
                 _type_box(page, "#description-textarea #textbox", desc[:4900])
@@ -685,6 +720,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     pass
             elif _verify_visible(page):
                 _verify_flag(chan).write_text(time.strftime("%Y-%m-%d %H:%M"))
+                res["verify"] = True
                 res["error"] = verify_msg(chan) + (" Это видео осталось черновиком в Studio — "
                                                    "его можно удалить или опубликовать вручную.")
             shot = shot_dir / f"fail_{int(time.time())}.png"
@@ -694,6 +730,15 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             except Exception:
                 pass
             log.warning("youtube upload failed: %s", e)
+            # загрузка оборвалась, а видео уже на канале (черновик) — удаляем, иначе повтор даст дубль
+            if res.get("draft_id") and not res.get("verify"):
+                try:
+                    res["draft_deleted"] = _delete_video(page, res["draft_id"])
+                except Exception as e2:
+                    log.warning("черновик %s не удалён: %s", res["draft_id"], e2)
+                if not res.get("draft_deleted"):
+                    res["error"] += (f" Черновик остался в Studio (https://youtube.com/shorts/{res['draft_id']}) — "
+                                     "удали его, чтобы не было дубля.")
         finally:
             ctx.close()
     return res
