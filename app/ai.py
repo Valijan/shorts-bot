@@ -26,7 +26,7 @@ VOCAB = {
 }
 
 
-def transcribe(path, progress=None, content: str = "auto") -> dict:
+def transcribe(path, progress=None, content: str = "auto", model: str = "") -> dict:
     """GPU, а если видеокарта не поддерживается — автоматически CPU."""
     global _whisper
     if cfg.ASR_SUBPROCESS and cfg.WHISPER_DEVICE == "cpu":
@@ -47,7 +47,7 @@ def transcribe(path, progress=None, content: str = "auto") -> dict:
             elif est and last[0] < 0.95:
                 last[0] = max(last[0], min(0.95, (time.time() - t0) / est))
             progress(last[0])
-        return asr.run(path, prog if progress else None, content, log)
+        return asr.run(path, prog if progress else None, content, log, model)
     try:
         return _transcribe(path, progress, content)
     except Exception as e:

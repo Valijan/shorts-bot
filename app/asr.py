@@ -39,7 +39,7 @@ def _vfile():
     return cfg.DATA_DIR / "asr-variant.txt"
 
 
-def run(path, progress=None, content="auto", log=None) -> dict:
+def run(path, progress=None, content="auto", log=None, model: str = "") -> dict:
     """Распознавание в дочернем процессе. Падение или зависание убивает только его;
     перебираем варианты запуска и запоминаем рабочий. Внутри бота не запускаем никогда —
     падение CTranslate2 там роняет весь бот."""
@@ -54,7 +54,8 @@ def run(path, progress=None, content="auto", log=None) -> dict:
     errs = []
     for i in order:
         try:
-            res = _run_once(path, progress, content, log, VARIANTS[i])
+            var = {**VARIANTS[i], **({"ASR_MODEL": model} if model else {})}   # model — черновой проход
+            res = _run_once(path, progress, content, log, var)
             if i != start:
                 try:
                     _vfile().write_text(str(i))

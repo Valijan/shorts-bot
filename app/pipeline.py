@@ -4,6 +4,7 @@
 дорезать «ещё 3» без повторного анализа и собрать «Топ-5».
 """
 import logging
+import os
 import shutil
 import subprocess
 import json
@@ -273,6 +274,28 @@ WIN_PRE, WIN_POST = 50, 35  # окно вокруг яркого места, с 
 WIN_MAX_TOTAL = 15 * 60     # больше 15 минут речи не распознаём
 
 
+DRAFT_MODEL = os.getenv("ASR_DRAFT_MODEL", "base")
+
+
+def _big_model() -> bool:
+    """Черновой проход имеет смысл, только если основная модель тяжелее черновой."""
+    if not (cfg.ASR_SUBPROCESS and cfg.WHISPER_DEVICE == "cpu"):
+        return False   # другая модель задаётся только дочернему процессу распознавания
+    name = os.getenv("ASR_MODEL") or cfg.WHISPER_MODEL
+    return name not in ("tiny", "base", DRAFT_MODEL)
+
+
+def _refine_subs(src: Path, c: dict, seg_src: list, content: str) -> list:
+    """Точная расшифровка одного клипа (после чернового прохода по фильму). Ошибка — черновик."""
+    try:
+        tr = transcribe_windows(src, [(max(0.0, c["start"] - 0.5), c["end"] + 0.5)], lambda p: None, content)
+        segs = [sg for sg in tr["segments"] if sg["e"] > c["start"] and sg["s"] < c["end"]]
+        return segs or [s for s in seg_src if s["e"] > c["start"] and s["s"] < c["end"]]
+    except Exception as e:
+        log.warning("точные субтитры клипа не вышли (%s) — беру черновые", e)
+        return [s for s in seg_src if s["e"] > c["start"] and s["s"] < c["end"]]
+
+
 def speech_windows(st: dict, dur: float, loud, motion) -> list[tuple[float, float]]:
     """Где распознавать речь в режиме «быстро». Пустой список = распознать всё видео."""
     if st.get("asr", "fast") != "fast" or st.get("pick") == "seq":
@@ -383,6 +406,7 @@ def analyze(src: Path, st: dict, progress) -> dict:
     progress("🔊 Ищу пики звука…")
     loud = media.loudness_per_sec(src) if info["audio"] else np.zeros(1)
     motion = mot if content != "auto" and not seq else np.zeros(1)
+    asr_draft = False
     if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):
         wins = speech_windows(st, dur, loud, motion)
         if wins:   # быстро: речь только в ярких местах, а не во всём видео
@@ -391,8 +415,13 @@ def analyze(src: Path, st: dict, progress) -> dict:
             tr = transcribe_windows(src, wins, lambda p: progress(
                 f"📝 Распознаю речь в {len(wins)} ярких местах… {int(p * 100)}%"), content)
         else:
-            progress("📝 Распознаю речь… 0%")
-            tr = ai.transcribe(src, lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%"), content)
+            # фильм целиком: для выбора сцен хватает черновой модели (в 3–4 раза быстрее), а субтитры
+            # выбранных клипов потом распознаются точной моделью заново (render → _refine_subs)
+            draft = DRAFT_MODEL if (content == "movie" and st.get("asr", "fast") == "fast"
+                                    and _big_model() and dur > 600) else ""
+            progress("📝 Распознаю речь" + (" (быстрый проход по фильму)" if draft else "") + "… 0%")
+            tr = ai.transcribe(src, lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%"), content, draft)
+            asr_draft = bool(draft)
         segments, lang = tr["segments"], tr["lang"]
     events = ai.game_events(segments, content) if content != "auto" else []
     score = ai.activity(dur, loud, motion, events)
@@ -414,7 +443,8 @@ def analyze(src: Path, st: dict, progress) -> dict:
             log.warning("letterbox detect failed: %s", e)
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
-            "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content}
+            "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
+            "asr_draft": asr_draft}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -475,7 +505,9 @@ def _with_detected(st: dict, A: dict) -> dict:
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
         norm = lambda x: re.sub(r"[\W_]+", "", x)
-        if nick and hay.strip() and norm(nick) not in norm(hay):
+        # ник канала часто короче/длиннее ника кампании: «oneshotmlbb» ↔ канал «ONESHOT», @oneshot_mlbb
+        core = re.sub(r"(mlbb|pubg|pubgm|tv|live|stream|official|yt|ttv|\d+)", "", norm(nick)) or norm(nick)
+        if nick and hay.strip() and norm(nick) not in norm(hay) and (len(core) < 4 or core not in norm(hay)):
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
             return {**st, **off}
@@ -636,6 +668,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 log.warning("jumpcut failed: %s", e)
 
         seg_in = [s for s in seg_src if s["e"] > c["start"] and s["s"] < c["end"]]
+        if A.get("asr_draft") and sub_lang != "none" and seg_in:
+            progress(f"📝 Точные субтитры {i}/{len(clips)}…")
+            seg_in = _refine_subs(src, c, seg_src, st.get("content", "auto"))
         word_level = True
         if sub_lang == "none":
             seg_in = []
