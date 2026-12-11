@@ -814,6 +814,11 @@ def _game_shorts(days: int = 14) -> list[tuple[str, str]]:
         if vid and vid not in seen:
             seen.add(vid)
             out.append((vid, t))
+    # плюс все остальные Shorts канала (выложенные вручную или до журнала) — по списку YouTube
+    for t_norm, vid in _shorts_by_title().items():
+        if vid not in seen:
+            seen.add(vid)
+            out.append((vid, _SHORTS_CACHE.get("titles", {}).get(vid, t_norm)))
     return out
 
 
@@ -835,6 +840,7 @@ def _shorts_by_title() -> dict:
                 for e in y.extract_info(url, download=False).get("entries") or []:
                     if e.get("id"):
                         mp.setdefault(_tnorm(e.get("title")), e["id"])
+                        _SHORTS_CACHE.setdefault("titles", {})[e["id"]] = e.get("title") or e["id"]
         except Exception as e:
             log.warning("shorts list: %s", e)
         _SHORTS_CACHE["map"] = mp
@@ -879,7 +885,8 @@ async def campfix_cb(c: CallbackQuery):
             return await c.answer("Кампания не найдена", show_alert=True)
         from . import earn
         own = earn.owners()
-        vids = _game_shorts()
+        _SHORTS_CACHE.clear()   # свежий список канала
+        vids = _game_shorts(days=60)
         if not vids:
             return await c.message.edit_text("За 2 недели игровых Shorts в журнале нет.")
         CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""),
