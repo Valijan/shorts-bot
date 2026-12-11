@@ -229,7 +229,26 @@ ONESHOT = {
     "rates": "50 000 — 1 000 ₽\n100 000 — 3 000 ₽\n150 000 — 5 000 ₽\n200 000 — 8 000 ₽\n"
              "300 000 — 15 000 ₽\n400 000 — 20 000 ₽",
     "rules": "Канал Twitch крупным шрифтом в видео. Без накрутки, без чужого контента и повторов.",
+    "raw": ("Плачу за TikTok/Shorts видео, связанные со мной со стримов. 50.000 просмотров - 1.000 ₽ … "
+            "400.000 - 20.000 ₽. Длина видео: от 15 секунд. Обязательные теги под видео: #oneshotmlbb #ваншотмлбб. "
+            "В самом видео нужно указать мой Twitch-канал Oneshotmlbb крупным шрифтом. Просмотры принимаются "
+            "в течение 2 недель с даты выпуска. Без ботов, без кражи чужого контента и повторов. "
+            "Оплата и модерация: @rozhok_23"),
+    # условия разобраны вручную по объявлению — не зависят от ИИ
+    "req": {"nick": "oneshotmlbb", "min_len": 15, "max_len": 0, "nick_in_title": False, "tags_in_title": False,
+            "desc_line": "", "no_swear": False, "watermark": True, "platforms": ["youtube", "tiktok"],
+            "other": "просмотры засчитываются 2 недели с выпуска; без накрутки и повторов"},
 }
+
+
+def camp_check(meta: dict, st: dict) -> list[str]:
+    """Перед публикацией клипа кампании: чего не хватает по условиям. Пусто — всё выполнено."""
+    miss = []
+    desc = (meta.get("desc") or "").lower()
+    for t in (st.get("camp_tags") or "").split():
+        if t.lower() not in desc:
+            miss.append(f"тег {t}")
+    return miss
 
 
 def get_camps(uid) -> dict:
@@ -421,7 +440,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Теги кампании в вышедшие Shorts"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -762,6 +781,114 @@ async def set_ai_key(m: Message, key: str):
 
 
 
+
+# ---------- /campfix: дописать теги кампании в уже вышедшие игровые Shorts ----------
+CAMPFIX: dict[int, list] = {}
+
+
+def _game_shorts(days: int = 14) -> list[tuple[str, str]]:
+    """(id видео, название) — игровые Shorts из журнала публикаций за N дней (фильмы отсеиваем)."""
+    out, seen = [], set()
+    try:
+        lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        try:
+            x = json.loads(ln)
+        except ValueError:
+            continue
+        m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
+        t = x.get("title", "")
+        if (x.get("plat") != "yt" or not x.get("ok") or time.time() - x["ts"] > days * 86400
+                or re.search(r"(?i)часть \d|\| фильм|#фильм|#кино", t)):
+            continue
+        vid = m.group(1) if m else ""
+        if not vid:   # старые записи хранили ссылку на канал вместо видео — найдём id по названию
+            vid = _shorts_by_title().get(_tnorm(t), "")
+        if vid and vid not in seen:
+            seen.add(vid)
+            out.append((vid, t))
+    return out
+
+
+def _tnorm(t: str) -> str:
+    return re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())[:40]
+
+
+_SHORTS_CACHE: dict = {}
+
+
+def _shorts_by_title() -> dict:
+    """Название → id Shorts игрового канала (yt-dlp, без входа). Кэш на запуск."""
+    if "map" not in _SHORTS_CACHE:
+        mp = {}
+        try:
+            from yt_dlp import YoutubeDL
+            url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['game']['id']}/shorts"
+            with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 100, "skip_download": True}) as y:
+                for e in y.extract_info(url, download=False).get("entries") or []:
+                    if e.get("id"):
+                        mp.setdefault(_tnorm(e.get("title")), e["id"])
+        except Exception as e:
+            log.warning("shorts list: %s", e)
+        _SHORTS_CACHE["map"] = mp
+    return _SHORTS_CACHE["map"]
+
+
+@router.message(Command("campfix"))
+async def campfix_cmd(m: Message):
+    st = get_settings(m.from_user.id)
+    tags = st.get("camp_tags", "")
+    if not st.get("camp_id") or not tags:
+        return await m.answer("Сначала включи кампанию в /campaigns.")
+    vids = _game_shorts()
+    if not vids:
+        return await m.answer("За 2 недели игровых Shorts в журнале нет.")
+    CAMPFIX[m.from_user.id] = [[v, t, True] for v, t in vids]
+    await m.answer(*_campfix_view(m.from_user.id, tags))
+
+
+def _campfix_view(uid: int, tags: str):
+    items = CAMPFIX[uid]
+    rows = [[InlineKeyboardButton(text=("✅ " if on else "⬜ ") + t[:40], callback_data=f"campfix:t:{i}")]
+            for i, (_, t, on) in enumerate(items)]
+    rows.append([InlineKeyboardButton(text=f"🏷 Дописать ({sum(1 for x in items if x[2])})", callback_data="campfix:go"),
+                 InlineKeyboardButton(text="✖️ Отмена", callback_data="campfix:no")])
+    return (f"🏷 Допишу <b>{html.escape(tags)}</b> в описание игровых Shorts за 2 недели "
+            "(стример засчитывает просмотры 2 недели с выпуска).\nСними галочку с роликов не с его стримов "
+            "и с фильмов — им эти теги не нужны.", InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.startswith("campfix:"))
+async def campfix_cb(c: CallbackQuery):
+    st = get_settings(c.from_user.id)
+    if c.data.startswith("campfix:t:") and c.from_user.id in CAMPFIX:
+        it = CAMPFIX[c.from_user.id][int(c.data.split(":")[2])]
+        it[2] = not it[2]
+        text, kb = _campfix_view(c.from_user.id, st.get("camp_tags", ""))
+        return await c.message.edit_text(text, reply_markup=kb)
+    items = CAMPFIX.pop(c.from_user.id, None)
+    vids = [(v, t) for v, t, on in (items or []) if on]
+    if c.data.endswith("no") or not vids:
+        return await c.message.edit_text("Отменено.")
+    msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю описания ({len(vids)})…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    res = await asyncio.to_thread(ytupload.append_description, [v for v, _ in vids], st["camp_tags"], "game", prog)
+    done = set(res["done"]) | set(res["skipped"])
+    with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
+        for v, t in vids:
+            if v in done:
+                f.write(json.dumps({"ts": time.time(), "plat": "yt", "title": t, "ok": True,
+                                    "url": f"https://youtube.com/shorts/{v}", "camp": st["camp_id"],
+                                    "fixed": True}, ensure_ascii=False) + "\n")
+    text = f"🏷 Готово: дописал {len(res['done'])}, уже были {len(res['skipped'])}."
+    if res["failed"]:
+        text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in res["failed"].items())
+    text += "\nСписок ссылок для оплаты — /campaigns → 📄."
+    await msg.edit_text(text)
+
 # ---------- 🧪 самопроверка ----------
 SELFTEST_STAMP = cfg.DATA_DIR / "selftest.txt"
 
@@ -817,6 +944,23 @@ async def _safe_edit(msg, text):
 @router.message(Command("selftest"))
 async def selftest_cmd(m: Message, bot: Bot):
     asyncio.create_task(run_selftest(bot, m.chat.id, m.from_user.id))
+
+
+def _migrate_camps():
+    """Кампании, добавленные старой версией: дописать условия (Oneshot — из объявления, без ИИ)."""
+    data = load_all()
+    for key in [k for k in data if k.startswith("camps:")]:
+        uid = key.split(":", 1)[1]
+        camps, changed = data[key], False
+        for cid, c in camps.items():
+            if cid == "oneshot" and not c.get("req"):
+                c.update(raw=ONESHOT["raw"], req=ONESHOT["req"])
+                changed = True
+        if changed:
+            save_camps(uid, camps)
+            cur = get_settings(int(uid)) if uid.isdigit() else {}
+            if cur.get("camp_id") in camps:
+                set_setting(int(uid), "camp_req", camps[cur["camp_id"]].get("req") or {})
 
 
 async def auto_selftest(bot: Bot):
@@ -2515,6 +2659,7 @@ async def main():
     await restore_jobs(bot)
     await ui.resume_publishing(bot)
     asyncio.create_task(auto_selftest(bot))
+    _migrate_camps()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
