@@ -68,23 +68,28 @@ def _info(vid: str) -> dict:
             "ts": float(i.get("timestamp") or 0)}
 
 
-def campaign_videos(cid: str) -> list[dict]:
-    """Ролики кампании из журнала публикаций (YouTube, без повторов)."""
-    rows, seen = [], set()
+def owners() -> dict:
+    """id видео → кампания по ПОСЛЕДНЕЙ записи журнала (ролик принадлежит одному стримеру)."""
+    own = {}
     try:
         lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return rows
+        return own
     for ln in lines:
         try:
             x = json.loads(ln)
         except ValueError:
             continue
         m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
-        if x.get("camp") == cid and x.get("ok") and m and m.group(1) not in seen:
-            seen.add(m.group(1))
-            rows.append({"id": m.group(1), "ts": x["ts"], "fixed": bool(x.get("fixed")), "title": x.get("title", "")})
-    return rows
+        if m and "camp" in x and x.get("ok"):
+            own[m.group(1)] = {"camp": x["camp"], "ts": own.get(m.group(1), {}).get("ts", x["ts"]),
+                               "fixed": bool(x.get("fixed")), "title": x.get("title", "")}
+    return own
+
+
+def campaign_videos(cid: str) -> list[dict]:
+    """Ролики кампании (YouTube): только те, чья последняя привязка — к этой кампании."""
+    return [{"id": v, **o} for v, o in owners().items() if o["camp"] == cid]
 
 
 def snapshot(camps: dict, progress=None) -> int:
@@ -106,72 +111,112 @@ def snapshot(camps: dict, progress=None) -> int:
     return n
 
 
-def report(camps: dict, progress=None) -> tuple[str, int]:
-    """Отчёт: (текст HTML, итого ₽)."""
-    import html
-    snap = _load_snap()
-    total, blocks = 0, []
+def channel_shorts(limit: int = 200) -> list[str]:
+    """Все Shorts игрового канала (id), новые первыми — не только то, что выложил бот."""
+    from yt_dlp import YoutubeDL
+    from . import ytupload
+    url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['game']['id']}/shorts"
+    with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": limit, "skip_download": True}) as y:
+        return [e["id"] for e in (y.extract_info(url, download=False).get("entries") or []) if e.get("id")]
+
+
+def _has(tag: str, text: str) -> bool:
+    return bool(re.search(r"(?i)" + re.escape(tag) + r"(?![\w])", text or ""))
+
+
+def detect_camp(i: dict, camps: dict, own: dict | None) -> str:
+    """Чей ролик: по тегам стримера в названии/описании; нет тегов — по привязке в журнале бота."""
+    best, score = "", 0
     for cid, c in camps.items():
-        vids = campaign_videos(cid)
-        if not vids:
-            continue
-        rates = parse_rates(c.get("rates") or c.get("raw") or "")
         tags = (c.get("tags") or "").split()
+        sc = sum(_has(t, i["title"]) + _has(t, i["desc"]) for t in tags)
+        if sc > score:
+            best, score = cid, sc
+    return best or (own or {}).get("camp", "")
+
+
+def report(camps: dict, progress=None) -> tuple[str, int]:
+    """Все Shorts игрового канала: просмотры каждого, чей ролик, выполнены ли условия, сколько он принёс.
+    Возвращает (текст HTML, итого ₽)."""
+    import html
+    snap, own = _load_snap(), owners()
+    try:
+        ids = channel_shorts()
+    except Exception as e:
+        return f"💵 Не открылся список Shorts канала: {html.escape(str(e)[:150])}", 0
+    for v in own:   # ролики из журнала, которых нет в списке (скрыты/удалены) — тоже покажем
+        if v not in ids:
+            ids.append(v)
+    groups: dict[str, list] = {cid: [] for cid in camps}
+    groups[""] = []
+    sums = {cid: 0 for cid in groups}
+    views_all = 0
+    for k, vid in enumerate(ids, 1):
+        progress and progress(f"💵 Ролик {k}/{len(ids)}…")
+        try:
+            i = _info(vid)
+        except Exception as e:
+            groups[""].append(f"❔ {vid} — не открылся ({html.escape(str(e)[:60])})")
+            continue
+        views_all += i["views"]
+        snap.setdefault(vid, []).append([time.time(), i["views"]])
+        cid = detect_camp(i, camps, own.get(vid))
+        link = f"<a href='https://youtube.com/shorts/{vid}'>{html.escape(i['title'][:45])}</a>"
+        if not cid:
+            groups[""].append(f"▫️ {link} — {_n(i['views'])} просм.")
+            continue
+        c = camps[cid]
+        rates = parse_rates(c.get("rates") or c.get("raw") or "")
         need_len = int(c.get("min_len") or (c.get("req") or {}).get("min_len") or 0)
         win = window_days(c)
-        lines, sub = [], 0
-        for k, v in enumerate(vids, 1):
-            progress and progress(f"💵 {c['name']}: ролик {k}/{len(vids)}…")
-            try:
-                i = _info(v["id"])
-            except Exception as e:
-                lines.append(f"❔ {html.escape(v['title'][:45])} — не открылся ({html.escape(str(e)[:60])})")
-                continue
-            pub = i["ts"] or v["ts"]
-            age = (time.time() - pub) / 86400
-            views = i["views"]
-            if age > win:   # окно закрыто — берём последний замер внутри окна
-                inside = [vv for t, vv in snap.get(v["id"], []) if t <= pub + win * 86400]
-                views = max(inside) if inside else None
-            snap.setdefault(v["id"], []).append([time.time(), i["views"]])
-            low_t, low_d = i["title"].lower(), i["desc"].lower()
-            fails = []
-            miss_t = [t for t in tags if t.lower() not in low_t]
-            miss_d = [t for t in tags if t.lower() not in low_d]
-            if miss_t:
-                fails.append("нет тегов в названии: " + " ".join(miss_t))
-            if miss_d:
-                fails.append("нет тегов в описании: " + " ".join(miss_d))
-            if need_len and i["dur"] and i["dur"] < need_len:
-                fails.append(f"короче {need_len} с ({i['dur']:.0f} с)")
-            mark = "✋ ник на видео проверь сам" if v["fixed"] else ""
-            if views is None:
-                money, vtxt = 0, f"окно {win} дн закрыто, замеров в нём нет"
-            else:
-                money = 0 if fails else payout(views, rates)
-                vtxt = f"{_n(views)} просм." + (f" (на {win}-й день)" if age > win else
-                                                 f", ещё {max(0, win - age):.0f} дн учёта")
-            sub += money
-            head = "✅" if not fails else "❌"
-            line = f"{head} <a href='https://youtube.com/shorts/{v['id']}'>{html.escape(i['title'][:45])}</a>\n" \
-                   f"    {vtxt} → <b>{_n(money)} ₽</b>"
-            if fails:
-                line += "\n    ⚠️ " + html.escape("; ".join(fails))
-            if mark:
-                line += f"\n    {mark}"
-            lines.append(line)
-        total += sub
-        nxt = next((need for need, _ in rates if need > 0), 0)
-        blocks.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sub)} ₽" +
-                      (f" (выплата от {_n(nxt)} просм.)" if nxt else "") +
-                      "\n" + "\n".join(lines))
+        pub = i["ts"] or own.get(vid, {}).get("ts", time.time())
+        age = (time.time() - pub) / 86400
+        views = i["views"]
+        if age > win:   # окно закрыто — платят по просмотрам на N-й день (последний замер внутри окна)
+            inside = [vv for t, vv in snap.get(vid, []) if t <= pub + win * 86400]
+            views = max(inside) if inside else None
+        fails = []
+        tags = (c.get("tags") or "").split()
+        miss_t = [t for t in tags if not _has(t, i["title"])]
+        miss_d = [t for t in tags if not _has(t, i["desc"])]
+        if miss_t:
+            fails.append("нет в названии: " + " ".join(miss_t))
+        if miss_d:
+            fails.append("нет в описании: " + " ".join(miss_d))
+        foreign = [c2["name"] for cid2, c2 in camps.items() if cid2 != cid and
+                   any(_has(t, i["title"] + " " + i["desc"]) for t in (c2.get("tags") or "").split()
+                       if t.lower() not in {x.lower() for x in tags})]
+        if foreign:
+            fails.append("чужие теги: " + ", ".join(foreign))
+        if need_len and i["dur"] and i["dur"] < need_len:
+            fails.append(f"короче {need_len} с ({i['dur']:.0f} с)")
+        if views is None:
+            money, vtxt = 0, f"{_n(i['views'])} просм., окно {win} дн закрыто — замеров в нём нет"
+        else:
+            money = 0 if fails else payout(views, rates)
+            vtxt = f"{_n(views)} просм." + (f" (на {win}-й день)" if age > win else
+                                             f", ещё {max(0, win - age):.0f} дн учёта")
+        sums[cid] += money
+        line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
+        if fails:
+            line += "\n    ⚠️ " + html.escape("; ".join(fails))
+        if own.get(vid, {}).get("fixed") or vid not in own:
+            line += "\n    ✋ ник на видео проверь сам"
+        groups[cid].append(line)
     try:
         SNAP.write_text(json.dumps(snap), encoding="utf-8")
     except OSError:
         pass
-    if not blocks:
-        return "💵 Роликов по кампаниям в журнале пока нет.", 0
-    head = f"💵 <b>Заработок по кампаниям: {_n(total)} ₽</b>\n"
-    tail = ("\n\n❌ — условие заказчика не выполнено, за такой ролик не заплатят (исправь: /campfix).\n"
-            "Учитываю только YouTube; TikTok/Instagram — смотри в приложении.")
-    return head + "\n\n".join(blocks) + tail, total
+    total = sum(sums.values())
+    out = [f"💵 <b>Заработок: {_n(total)} ₽</b> · Shorts на канале: {len(ids)}, просмотров всего {_n(views_all)}"]
+    for cid, c in camps.items():
+        if groups[cid]:
+            nxt = min((need for need, _ in parse_rates(c.get("rates") or c.get("raw") or "")), default=0)
+            out.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽ · роликов {len(groups[cid])}"
+                       + (f" (выплата от {_n(nxt)} просм.)" if nxt else "") + "\n" + "\n".join(groups[cid]))
+    if groups[""]:
+        out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
+                   + "\n".join(groups[""]))
+    out.append("❌ — условие заказчика не выполнено, за ролик не заплатят (исправь: /campfix).\n"
+               "Считаю только YouTube; TikTok/Instagram — смотри в приложении.")
+    return "\n\n".join(out), total

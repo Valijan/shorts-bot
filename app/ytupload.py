@@ -292,57 +292,71 @@ def copyright_check(chan: str = "game") -> dict:
     return res
 
 
-def append_description(video_ids: list[str], extra: str, chan: str = "game", progress=None) -> dict:
-    """Дописать строку (теги кампании) в описание уже выложенных видео через Studio.
-    {'done': [...], 'skipped': [...] уже было, 'failed': {id: причина}}"""
+def _strip_tags(text: str, tags: list[str]) -> str:
+    for t in tags:
+        text = re.sub(r"(?i)\s*" + re.escape(t) + r"(?![\w])", "", text)
+    return text
+
+
+def retag(title: str, desc: str, add: str, remove: list[str]) -> tuple[str, str]:
+    """Название и описание с тегами одной кампании: свои — в конце (в названии перед #shorts),
+    чужие — убраны. Не влезает в 100 символов — режем текст, а не теги."""
+    words = add.split()
+    core = re.sub(r"\s*#shorts\b", "", _strip_tags(title, remove + words), flags=re.I).strip()
+    tail = " ".join(words + ["#shorts"])
+    room = 100 - len(tail) - 1
+    if len(core) > room:
+        core = core[:max(10, room - 1)].rstrip(" |,.") + "…"
+    new_t = f"{core} {tail}".strip()[:100]
+    body = re.sub(r"\n{3,}", "\n\n", _strip_tags(desc, remove + words)).strip()
+    return new_t, (body + "\n\n" + add).strip()[:4900]
+
+
+def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
+                      progress=None) -> dict:
+    """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
+    теги ДРУГИХ стримеров — убрать (чужие теги на видео = нарушение условий обоих).
+    {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}}"""
     from playwright.sync_api import sync_playwright
     out = {"done": [], "skipped": [], "failed": {}}
-    words = extra.split()
+    words = add.split()
+    TB, DB = "#title-textarea #textbox", "#description-textarea #textbox, #description-container #textbox"
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
             for n, vid in enumerate(video_ids, 1):
-                progress and progress(f"🏷 Описания: {n}/{len(video_ids)}…")
+                progress and progress(f"🏷 Studio: {n}/{len(video_ids)}…")
                 try:
                     page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
                     if "accounts.google.com" in page.url:
                         raise RuntimeError("не выполнен вход")
-                    box = page.locator("#description-textarea #textbox, ytcp-social-suggestions-textbox"
-                                       "[label*='Описание'] #textbox, #description-container #textbox").first
-                    box.wait_for(state="visible", timeout=60000)
+                    dbox, tbox = page.locator(DB).first, page.locator(TB).first
+                    dbox.wait_for(state="visible", timeout=60000)
                     page.wait_for_timeout(2000)
-                    cur = (box.inner_text(timeout=5000) or "").strip()
-                    tbox = page.locator("#title-textarea #textbox").first
-                    title = (tbox.inner_text(timeout=5000) or "").strip() if tbox.count() else ""
-                    need_desc = not all(w.lower() in cur.lower() for w in words)
-                    need_title = bool(title) and not all(w.lower() in title.lower() for w in words)
-                    if not need_desc and not need_title:
+                    cur_d = (dbox.inner_text(timeout=5000) or "").strip()
+                    cur_t = (tbox.inner_text(timeout=5000) or "").strip()
+                    new_t, new_d = retag(cur_t, cur_d, add, remove)
+                    if new_t == cur_t and new_d == cur_d:
                         out["skipped"].append(vid)
                         continue
-                    if need_title:   # в Shorts видно только название — теги стримера должны быть там
-                        core = re.sub(r"\s*#shorts\b", "", title, flags=re.I).strip()
-                        tail = " ".join([w for w in words if w.lower() not in core.lower()] + ["#shorts"])
-                        room = 100 - len(tail) - 1
-                        if len(core) > room:
-                            core = core[:max(10, room - 1)].rstrip(" |,.") + "…"
-                        _type_box(page, "#title-textarea #textbox", f"{core} {tail}"[:100])
-                    if need_desc:
-                        _type_box(page, "#description-textarea #textbox, #description-container #textbox",
-                                  (cur + "\n\n" + extra).strip()[:4900])
+                    if new_t != cur_t:
+                        _type_box(page, TB, new_t)
+                    if new_d != cur_d:
+                        _type_box(page, DB, new_d)
                     if not _click_first(page, ["ytcp-button#save", "#save", "button:has-text('Сохранить')",
                                                "button:has-text('Save')"], 10000):
                         raise RuntimeError("не нажимается «Сохранить»")
                     page.wait_for_timeout(4000)
                     page.reload(wait_until="domcontentloaded")   # проверка: правка правда сохранилась
-                    box = page.locator("#description-textarea #textbox, #description-container #textbox").first
-                    box.wait_for(state="visible", timeout=60000)
+                    dbox, tbox = page.locator(DB).first, page.locator(TB).first
+                    dbox.wait_for(state="visible", timeout=60000)
                     page.wait_for_timeout(2000)
-                    if not all(w.lower() in (box.inner_text(timeout=5000) or "").lower() for w in words):
-                        raise RuntimeError("после сохранения тегов в описании нет")
-                    t2 = page.locator("#title-textarea #textbox").first
-                    if need_title and not all(w.lower() in (t2.inner_text(timeout=5000) or "").lower() for w in words):
-                        raise RuntimeError("после сохранения тегов в названии нет")
+                    got = ((tbox.inner_text(timeout=5000) or "") + "\n" + (dbox.inner_text(timeout=5000) or "")).lower()
+                    if not all(got.count(w.lower()) >= 2 for w in words):
+                        raise RuntimeError("после сохранения тегов нет в названии или описании")
+                    if any(re.search(r"(?i)" + re.escape(t) + r"(?![\w])", got) for t in remove):
+                        raise RuntimeError("после сохранения остались чужие теги")
                     out["done"].append(vid)
                 except Exception as e:
                     out["failed"][vid] = str(e)[:150]
