@@ -165,7 +165,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         snap.setdefault(vid, []).append([time.time(), i["views"]])
         cid = detect_camp(i, camps, own.get(vid))
         link = f"<a href='https://youtube.com/shorts/{vid}'>{html.escape(i['title'][:45])}</a>"
-        if seen_t[key] > 1 and key not in ("моментсострима", "моментизфильма"):   # тот же клип второй раз
+        if seen_t[key] > 1 and len(key) >= 8 and key not in ("моментсострима", "моментизфильма", "топ5моментов") \
+                and not re.fullmatch(r"часть\d+", key):   # тот же клип второй раз
             link += " ⚠️ дубль"
             dups[key] = seen_t[key]
         if not cid:

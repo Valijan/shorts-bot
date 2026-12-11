@@ -595,12 +595,18 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             if got != want["id"]:
                 raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
                                    f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))
+            _rx = r"(?:shorts/|youtu\.be/|v=|/video/)([\w-]{11})"
+            try:   # id, которые уже были на странице, — их удалять нельзя ни при каком сбое
+                before = set(re.findall(_rx, page.content()))
+            except Exception:
+                before = None
             page.locator("input[type=file]").first.set_input_files(str(path))
-            try:   # id видео появляется сразу после выбора файла — нужен, чтобы при сбое убрать черновик
-                a = page.locator("span.video-url-fadeable a, a[href*='/shorts/'], a[href*='youtu.be/']").first
+            try:   # id нового видео — только из окна загрузки; нужен, чтобы при сбое убрать черновик
+                a = page.locator("ytcp-uploads-dialog span.video-url-fadeable a").first
                 a.wait_for(timeout=30000)
-                m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{6,})", a.get_attribute("href") or "")
-                res["draft_id"] = m.group(1) if m else ""
+                m = re.search(_rx, a.get_attribute("href") or "")
+                if m and before is not None and m.group(1) not in before:
+                    res["draft_id"] = m.group(1)
             except Exception:
                 pass
             _type_box(page, "#title-textarea #textbox", title[:100])
