@@ -507,16 +507,27 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     pass
             if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
                 try:
-                    blobs = "img[src^='blob:'], img[src^='data:image']"
-                    before = page.locator(blobs).count()
-                    page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
-                                 "#file-loader, input[type=file][accept*='image']").first.set_input_files(
-                        str(thumb), timeout=15000)
-                    # не верим на слово: обложка встала, только если в окне появилось её превью
+                    # блок «Значок»: плитки «Загрузить файл» / «Выбрать из видео»; после загрузки появляется
+                    # плитка с картинкой. Считаем картинки в блоке до и после — не верим на слово.
+                    area = page.locator("ytcp-uploads-dialog").first
+                    prev = "img[src^='blob:'], img[src^='data:image']"   # превью своего файла, не кадры видео
+                    imgs = lambda: (area if area.count() else page).locator(prev).count()
+                    before = imgs()
+                    upl = page.locator("ytcp-thumbnails-compact-editor-uploader, #select-button, "
+                                       "button:has-text('Загрузить файл'), :text('Загрузить файл'), "
+                                       ":text('Upload file')").first
+                    try:   # нормальный путь — как человек: кнопка → окно выбора файла
+                        with page.expect_file_chooser(timeout=10000) as fc:
+                            upl.evaluate("el => el.click()")   # JS-клик: прозрачная подложка не мешает
+                        fc.value.set_files(str(thumb))
+                    except Exception:
+                        page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
+                                     "#file-loader, input[type=file][accept*='image']").first.set_input_files(
+                            str(thumb), timeout=15000)
                     ok = False
-                    for _ in range(10):
+                    for _ in range(15):
                         page.wait_for_timeout(1000)
-                        if page.locator(blobs).count() > before:
+                        if imgs() > before:
                             ok = True
                             break
                     if not ok:
