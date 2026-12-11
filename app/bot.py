@@ -416,7 +416,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -754,6 +754,76 @@ async def set_ai_key(m: Message, key: str):
                                                                   else "Claude (sk-ant-…) — основным.")))
     await msg.edit_text(f"✅ ИИ подключён: <b>{ai.llm_name()}</b>, ключ сохранён.\n{tail}")
 
+
+
+# ---------- 🧪 самопроверка ----------
+SELFTEST_STAMP = cfg.DATA_DIR / "selftest.txt"
+
+
+def _code_stamp() -> str:
+    """Версия кода = время последнего изменения файлов бота (меняется после /update)."""
+    return str(int(max(f.stat().st_mtime for f in Path(__file__).parent.glob("*.py"))))
+
+
+async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
+    from . import selftest
+    if STATE.get("busy") or not queue.empty():
+        if auto:
+            return   # бот занят нарезкой — проверим при следующем запуске
+        return await bot.send_message(chat, "🧪 Бот сейчас режет видео — самопроверку запущу, когда освободится. "
+                                            "Или дождись конца и повтори /selftest.")
+    status = await bot.send_message(chat, "🧪 Самопроверка" + (" после обновления" if auto else "") +
+                                    ": прогоняю монтаж на тестовом видео, ~3–6 минут…")
+    loop = asyncio.get_running_loop()
+    last = {"t": 0.0}
+
+    def progress(m):
+        if time.time() - last["t"] > 4:
+            last["t"] = time.time()
+            asyncio.run_coroutine_threadsafe(_safe_edit(status, m), loop)
+
+    STATE["busy"] = True
+    try:
+        steps, files, d = await asyncio.to_thread(selftest.run, get_settings(uid), progress)
+    finally:
+        STATE["busy"] = False
+    text = selftest.report([(n, ok, html.escape(det)) for n, ok, det in steps])
+    await bot.send_message(chat, text)
+    for f in files:   # отправка — тоже проверка: так ловится «Telegram не принял обложку»
+        try:
+            if f.suffix == ".jpg":
+                await bot.send_photo(chat, FSInputFile(f), caption="🧪 тестовая обложка")
+            else:
+                await bot.send_video(chat, FSInputFile(f), caption="🧪 тестовый клип", request_timeout=300)
+        except Exception as e:
+            await bot.send_message(chat, f"❌ Telegram не принял {f.name}: {html.escape(str(e)[:150])}")
+    shutil.rmtree(d, ignore_errors=True)
+    SELFTEST_STAMP.write_text(_code_stamp())
+
+
+async def _safe_edit(msg, text):
+    try:
+        await msg.edit_text(text)
+    except Exception:
+        pass
+
+
+@router.message(Command("selftest"))
+async def selftest_cmd(m: Message, bot: Bot):
+    asyncio.create_task(run_selftest(bot, m.chat.id, m.from_user.id))
+
+
+async def auto_selftest(bot: Bot):
+    """После обновления кода — сама прогоняет проверку и присылает отчёт."""
+    try:
+        if SELFTEST_STAMP.exists() and SELFTEST_STAMP.read_text().strip() == _code_stamp():
+            return
+    except OSError:
+        pass
+    await asyncio.sleep(60)   # дать подняться очереди после перезапуска
+    chat = get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+    if chat:
+        await run_selftest(bot, chat, chat, auto=True)
 
 # ---------- Живой режим ----------
 
@@ -2404,6 +2474,7 @@ async def main():
     await asyncio.to_thread(sweep_jobs, 0)   # после перезапуска сессий нет — все старые папки задач мусор
     await restore_jobs(bot)
     await ui.resume_publishing(bot)
+    asyncio.create_task(auto_selftest(bot))
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
