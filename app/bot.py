@@ -2379,7 +2379,8 @@ async def worker(bot: Bot):
                     else:
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
-                st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"]}
+                st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"],
+                      "_camps": get_camps(job["uid"])}   # кампания — по стримеру видео
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
@@ -2419,6 +2420,7 @@ async def worker(bot: Bot):
             elif job["type"] == "live":
                 workdir, src = job["workdir"], job["src"]
                 st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None,
+                      "_camps": get_camps(job["uid"]),
                       "_src_name": job.get("channel", ""),
                       "_live": job.get("live_key") != "night"}   # эфир — быстро, ночной режим — максимум
                 if st.get("mode", "auto") == "auto":

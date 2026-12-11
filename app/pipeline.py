@@ -488,6 +488,20 @@ TYPE_STYLE = {
 }
 
 
+def _camp_nick(c: dict) -> str:
+    return ((c.get("req") or {}).get("nick") or (c.get("label") or "").split(":")[-1]).strip().lower()
+
+
+def _nick_in(nick: str, hay: str) -> bool:
+    """Ник стримера в названии/канале видео: «oneshotmlbb» ↔ «ONESHOT», «@oneshot_mlbb»."""
+    norm = lambda x: re.sub(r"[\W_]+", "", (x or "").lower())
+    n, h = norm(nick), norm(hay)
+    if not n:
+        return False
+    core = re.sub(r"(mlbb|pubgm|pubg|tv|live|stream|official|yt|ttv|\d+)", "", n) or n
+    return n in h or (len(core) >= 4 and core in h)
+
+
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
     if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
@@ -500,14 +514,22 @@ def _with_detected(st: dict, A: dict) -> dict:
     off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов
+    camps = st.get("_camps") or {}
+    if camps and st.get("content") in GAMES:
+        # несколько стримеров: кампанию выбираем по тому, чей это стрим, а не «включённую» —
+        # иначе стрим Oneshot выходил бы с ником и тегами Smetanduck
+        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
+        if hay.strip():
+            hit = next((cid for cid, c in camps.items() if _nick_in(_camp_nick(c), hay)), "")
+            c = camps.get(hit)
+            st = {**st, **off} if not c else {**st, "camp_id": hit, "camp_label": c.get("label", ""),
+                                              "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),
+                                              "camp_req": c.get("req") or {}}
     if st.get("camp_id") or st.get("camp_label"):
         req = st.get("camp_req") or {}
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
-        norm = lambda x: re.sub(r"[\W_]+", "", x)
-        # ник канала часто короче/длиннее ника кампании: «oneshotmlbb» ↔ канал «ONESHOT», @oneshot_mlbb
-        core = re.sub(r"(mlbb|pubg|pubgm|tv|live|stream|official|yt|ttv|\d+)", "", norm(nick)) or norm(nick)
-        if nick and hay.strip() and norm(nick) not in norm(hay) and (len(core) < 4 or core not in norm(hay)):
+        if nick and hay.strip() and not _nick_in(nick, hay):
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
             return {**st, **off}
