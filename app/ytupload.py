@@ -562,7 +562,8 @@ def _set_schedule(page, dt):
     tinp.press("Enter")
     page.wait_for_timeout(800)
     box = page.locator("ytcp-datetime-picker").first.inner_text(timeout=5000)
-    if str(dt.day) not in box or want_t not in box:
+    # дата целиком (не просто «день» — «2» есть и в «2026»), иначе можно выйти раньше времени
+    if want_d.replace(" г.", "") not in box or want_t not in box:
         raise RuntimeError(f"Studio не приняла дату/время ({want_d} {want_t}): «{box.strip()[:60]}»")
 
 
