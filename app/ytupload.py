@@ -292,6 +292,50 @@ def copyright_check(chan: str = "game") -> dict:
     return res
 
 
+def append_description(video_ids: list[str], extra: str, chan: str = "game", progress=None) -> dict:
+    """Дописать строку (теги кампании) в описание уже выложенных видео через Studio.
+    {'done': [...], 'skipped': [...] уже было, 'failed': {id: причина}}"""
+    from playwright.sync_api import sync_playwright
+    out = {"done": [], "skipped": [], "failed": {}}
+    words = extra.split()
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            for n, vid in enumerate(video_ids, 1):
+                progress and progress(f"🏷 Описания: {n}/{len(video_ids)}…")
+                try:
+                    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+                    if "accounts.google.com" in page.url:
+                        raise RuntimeError("не выполнен вход")
+                    box = page.locator("#description-textarea #textbox, ytcp-social-suggestions-textbox"
+                                       "[label*='Описание'] #textbox, #description-container #textbox").first
+                    box.wait_for(state="visible", timeout=60000)
+                    page.wait_for_timeout(2000)
+                    cur = (box.inner_text(timeout=5000) or "").strip()
+                    if all(w.lower() in cur.lower() for w in words):
+                        out["skipped"].append(vid)
+                        continue
+                    _type_box(page, "#description-textarea #textbox, #description-container #textbox",
+                              (cur + "\n\n" + extra).strip()[:4900])
+                    if not _click_first(page, ["ytcp-button#save", "#save", "button:has-text('Сохранить')",
+                                               "button:has-text('Save')"], 10000):
+                        raise RuntimeError("не нажимается «Сохранить»")
+                    page.wait_for_timeout(4000)
+                    page.reload(wait_until="domcontentloaded")   # проверка: правка правда сохранилась
+                    box = page.locator("#description-textarea #textbox, #description-container #textbox").first
+                    box.wait_for(state="visible", timeout=60000)
+                    page.wait_for_timeout(2000)
+                    if not all(w.lower() in (box.inner_text(timeout=5000) or "").lower() for w in words):
+                        raise RuntimeError("после сохранения тегов в описании нет")
+                    out["done"].append(vid)
+                except Exception as e:
+                    out["failed"][vid] = str(e)[:150]
+        finally:
+            ctx.close()
+    return out
+
+
 def verify_msg(chan: str) -> str:
     return (f"Google просит подтвердить личность для канала «{_chan(chan)['name']}». Загрузки на этот канал "
             "поставлены на паузу, чтобы не злить YouTube. Нажми «🔑 Войти» для этого канала: на ПК откроется окно "

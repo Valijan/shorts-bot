@@ -243,6 +243,15 @@ async def publish(bot: Bot, cid: str, chat: int):
     meta = json.loads(mf.read_text())
     g = B.get_global()
     chan = B.meta_chan(meta)
+    if meta.get("camp"):   # условия кампании стримера: без обязательных тегов просмотры не засчитают
+        owner = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
+        camp = B.get_camps(owner).get(meta["camp"], {}) if owner else {}
+        tags = camp.get("tags", "")
+        miss = B.camp_check(meta, {"camp_tags": tags})
+        if miss:
+            meta["desc"] = (meta.get("desc", "").rstrip() + "\n" + tags).strip()
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
+            log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
     names = ", ".join(PLAT_NAMES[p] for p in plats)
