@@ -939,7 +939,13 @@ async def _earnings(chat: int, uid: int, bot: Bot):
     loop = asyncio.get_running_loop()
     prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
     text, _ = await asyncio.to_thread(earn.report, get_camps(uid), prog)
-    parts = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+    parts, cur = [], ""   # режем по строкам, а не посреди HTML-тега (иначе Telegram отклонит сообщение)
+    for ln in text.split("\n"):
+        if len(cur) + len(ln) + 1 > 3900 and cur:
+            parts.append(cur)
+            cur = ""
+        cur += ln + "\n"
+    parts.append(cur or "—")
     await _safe_edit(msg, parts[0])
     for p in parts[1:]:
         await bot.send_message(chat, p, disable_web_page_preview=True)
