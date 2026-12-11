@@ -374,6 +374,7 @@ def camps_kb(uid) -> InlineKeyboardMarkup:
                      InlineKeyboardButton(text="ℹ️", callback_data=f"camp:info:{cid}"),
                      InlineKeyboardButton(text="📄", callback_data=f"camp:rep:{cid}"),
                      InlineKeyboardButton(text="🗑", callback_data=f"camp:del:{cid}")])
+    rows.append([InlineKeyboardButton(text="💵 Сколько заработал", callback_data="camp:earn:-")])
     rows.append([InlineKeyboardButton(text="➕ Добавить блогера", callback_data="camp:add:-"),
                  InlineKeyboardButton(text="⏹ Без кампании", callback_data="camp:off:-")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -447,7 +448,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Теги кампании в вышедшие Shorts"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Теги кампании в вышедшие Shorts"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -521,6 +522,9 @@ async def on_camp(c: CallbackQuery):
         if get_settings(uid).get("camp_id") == cid:
             activate_camp(uid, None)
         text = f"🗑 Удалил «{html.escape(name)}».\n\n" + CAMPS_HELP
+    elif act == "earn":
+        await c.answer()
+        return await _earnings(c.message.chat.id, c.from_user.id, c.bot)
     elif act == "rep" and cid in camps:   # ссылки на выложенные клипы — отправить менеджеру на выплату
         rows = []
         try:
@@ -921,6 +925,39 @@ async def campfix_cb(c: CallbackQuery):
         text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in res["failed"].items())
     text += "\nСписок ссылок для оплаты — /campaigns → 📄."
     await _safe_edit(msg, text[:4000])
+
+
+# ---------- 💵 заработок по кампаниям ----------
+@router.message(Command("earnings"))
+async def earnings_cmd(m: Message):
+    await _earnings(m.chat.id, m.from_user.id, m.bot)
+
+
+async def _earnings(chat: int, uid: int, bot: Bot):
+    from . import earn
+    msg = await bot.send_message(chat, "💵 Считаю: открываю каждый ролик кампаний на YouTube…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    text, _ = await asyncio.to_thread(earn.report, get_camps(uid), prog)
+    parts = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+    await _safe_edit(msg, parts[0])
+    for p in parts[1:]:
+        await bot.send_message(chat, p, disable_web_page_preview=True)
+
+
+async def views_snapshots():
+    """Раз в сутки — замер просмотров роликов кампаний: после 14 дней платят по просмотрам на 14-й день."""
+    from . import earn
+    await asyncio.sleep(600)
+    while True:
+        try:
+            owner = next(iter(cfg.ALLOWED_USERS), 0) or get_global().get("auto_chat", 0)
+            if owner:
+                n = await asyncio.to_thread(earn.snapshot, get_camps(owner))
+                log.info("просмотры кампаний: замеров %d", n)
+        except Exception:
+            log.exception("views snapshot")
+        await asyncio.sleep(86400)
 
 # ---------- 🧪 самопроверка ----------
 SELFTEST_STAMP = cfg.DATA_DIR / "selftest.txt"
@@ -2694,6 +2731,7 @@ async def main():
     await restore_jobs(bot)
     await ui.resume_publishing(bot)
     asyncio.create_task(auto_selftest(bot))
+    asyncio.create_task(views_snapshots())
     _migrate_camps()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
