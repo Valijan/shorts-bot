@@ -68,23 +68,28 @@ def _info(vid: str) -> dict:
             "ts": float(i.get("timestamp") or 0)}
 
 
-def campaign_videos(cid: str) -> list[dict]:
-    """Ролики кампании из журнала публикаций (YouTube, без повторов)."""
-    rows, seen = [], set()
+def owners() -> dict:
+    """id видео → кампания по ПОСЛЕДНЕЙ записи журнала (ролик принадлежит одному стримеру)."""
+    own = {}
     try:
         lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return rows
+        return own
     for ln in lines:
         try:
             x = json.loads(ln)
         except ValueError:
             continue
         m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
-        if x.get("camp") == cid and x.get("ok") and m and m.group(1) not in seen:
-            seen.add(m.group(1))
-            rows.append({"id": m.group(1), "ts": x["ts"], "fixed": bool(x.get("fixed")), "title": x.get("title", "")})
-    return rows
+        if m and "camp" in x and x.get("ok"):
+            own[m.group(1)] = {"camp": x["camp"], "ts": own.get(m.group(1), {}).get("ts", x["ts"]),
+                               "fixed": bool(x.get("fixed")), "title": x.get("title", "")}
+    return own
+
+
+def campaign_videos(cid: str) -> list[dict]:
+    """Ролики кампании (YouTube): только те, чья последняя привязка — к этой кампании."""
+    return [{"id": v, **o} for v, o in owners().items() if o["camp"] == cid]
 
 
 def snapshot(camps: dict, progress=None) -> int:
