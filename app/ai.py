@@ -401,9 +401,10 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
     for c in data.get("clips", []):
         try:
             clips.append({"start": float(c["start"]), "end": float(c["end"]),
-                          "title": str(c.get("title", ""))[:60], "score": float(c.get("score", 5)),
+                          "title": clean_title(str(c.get("title", "")), 60), "score": float(c.get("score", 5)),
                           "type": str(c.get("type", "best")), "hero": str(c.get("hero", ""))[:30],
-                          "cover": str(c.get("cover", ""))[:40],
+                          # обложка тоже без кликбейта (Moonton п.7); от «ШОК!!! 😱» ничего не осталось — возьмём заголовок
+                          "cover": re.sub(r"^\W+$", "", clean_title(str(c.get("cover", "")), 40)),
                           "pattern": str(c.get("pattern", ""))[:10]})
         except (KeyError, ValueError, TypeError):
             continue

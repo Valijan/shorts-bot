@@ -102,28 +102,82 @@ def pick_mood_track(mood: str) -> Path | None:
     return random.choice(files).resolve() if files else None
 
 
-def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, volume=0.16,
-                   track: Path | None = None) -> bool:
+# Громкость музыки — в LUFS через loudnorm, а не «volume=0.2»: треки сведены по-разному
+# (фонк бывает на 10 дБ громче спокойной музыки), и одинаковый множитель давал то шёпот, то «музыка глушит голос».
+MUSIC_LUFS = -28.0         # под речью/игрой: на ~14 дБ тише обычного клипа (около -14 LUFS)
+MUSIC_LUFS_MOVIE = -31.0   # под диалогом фильма — ещё тише
+MUSIC_LUFS_SOLO = -17.0    # у клипа нет своего звука — музыка и есть звук
+_DUR: dict[str, float] = {}
+
+
+def track_duration(p: Path) -> float:
+    k = str(p)
+    if k not in _DUR:
+        try:
+            _DUR[k] = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                 "-of", "csv=p=0", k]).strip() or 0)
+        except Exception:
+            _DUR[k] = 0.0
+    return _DUR[k]
+
+
+def pick_track(files: list[Path], need: float) -> Path | None:
+    """Случайный трек, которого хватает на весь клип (без «перезапуска» музыки посередине)."""
+    if not files:
+        return None
+    long_enough = [f for f in files if track_duration(f) >= need + 2]
+    return random.choice(long_enough or files).resolve()
+
+
+def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[float, float]] = (),
+                start: float = 0.0) -> str:
+    """Граф ffmpeg: [0:a] — звук клипа, [1:a] — трек → [a].
+
+    - тишину в начале трека срезаем (иначе музыка «вступала» на середине клипа);
+    - громкость трека выравниваем loudnorm до lufs;
+    - start — секунда клипа, с которой музыка входит (после тизера), quiet — куски, где она почти молчит
+      (килы, тизер), чтобы не забивала самое важное;
+    - под голосом/звуком игры музыка уходит вниз сильнее и не «качает» между словами.
+    """
+    dips = [(max(0.0, a), b) for a, b in quiet if b > a]
+    if start > 0:
+        dips.append((0.0, start))
+    vol = "1" if not dips else "if(" + "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in dips) + ",0.18,1)"
+    fin = min(0.8, max(0.1, (dur - start) / 4))
+    m = (f"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo:sample_rates=44100,"
+         f"silenceremove=start_periods=1:start_threshold=-45dB,asetpts=PTS-STARTPTS,"
+         f"loudnorm=I={lufs:.1f}:TP=-3:LRA=7,aresample=44100,"
+         f"adelay={int(start * 1000)}|{int(start * 1000)},"
+         f"volume='{vol}':eval=frame,"
+         f"afade=t=in:st={start:.2f}:d={fin:.2f},afade=t=out:st={max(start, dur - 1.5):.2f}:d=1.5")
+    if not has_audio:
+        return m + "[a]"
+    return (m + "[m];"
+            "[0:a]aformat=sample_fmts=fltp:channel_layouts=stereo:sample_rates=44100,asplit=2[k][o];"
+            "[m][k]sidechaincompress=threshold=0.01:ratio=20:attack=10:release=700[d];"
+            "[o][d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
+
+
+def mix_music(src: Path, out: Path, track: Path, has_audio=True, lufs=MUSIC_LUFS,
+              quiet: list[tuple[float, float]] = (), start: float = 0.0) -> bool:
+    from .media import probe
+    dur = probe(src)["duration"]
+    if dur - start < 3:
+        return False
+    cwd = src.parent
+    (cwd / "mus.txt").write_text(music_graph(dur, has_audio, lufs, quiet, start))
+    run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
+         "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.3f}",
+         "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
+    return True
+
+
+def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, track: Path | None = None) -> bool:
     """Тихая музыка под сцену фильма: приглушается под речью, плавно входит и уходит. Нет треков — False."""
     track = track or pick_mood_track(mood)
     if not track:
         return False
-    from .media import probe
-    dur = probe(src)["duration"]
-    fade = f"afade=t=in:d=1.5,afade=t=out:st={max(0.0, dur - 1.5):.2f}:d=1.5"
-    if has_audio:
-        g = (f"[1:a]aformat=channel_layouts=stereo:sample_rates=44100,volume={volume},{fade}[m];"
-             f"[0:a]aformat=channel_layouts=stereo:sample_rates=44100,asplit=2[k][o];"
-             f"[m][k]sidechaincompress=threshold=0.015:ratio=12:attack=20:release=500[d];"
-             f"[o][d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
-    else:
-        g = f"[1:a]aformat=channel_layouts=stereo,volume={volume * 2},{fade}[a]"
-    cwd = src.parent
-    (cwd / "mus.txt").write_text(g)
-    run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
-         "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}",
-         "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
-    return True
+    return mix_music(src, out, track, has_audio, MUSIC_LUFS_MOVIE if has_audio else MUSIC_LUFS_SOLO)
 
 
 def any_music() -> list[Path]:
@@ -134,22 +188,11 @@ def any_music() -> list[Path]:
     return files
 
 
-def add_music(src: Path, out: Path, has_audio=True, volume=0.22) -> bool:
-    files = any_music()
-    if not files:
+def add_music(src: Path, out: Path, has_audio=True, quiet: list[tuple[float, float]] = (),
+              start: float = 0.0) -> bool:
+    """Фоновая музыка к клипу: громкость по LUFS, тише на килах, после тизера, под голосом уходит вниз."""
+    from .media import probe
+    track = pick_track(any_music(), probe(src)["duration"] - start)
+    if not track:
         return False
-    track = random.choice(files).resolve()
-    cwd = src.parent
-    if has_audio:  # музыка приглушается, когда говорит стример
-        g = (f"[1:a]volume={volume},aformat=channel_layouts=stereo[m];"
-             f"[0:a]asplit=2[k][o];"
-             f"[m][k]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=350[d];"
-             f"[o][d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
-    else:
-        g = f"[1:a]volume={volume * 2}[a]"
-    (cwd / "mus.txt").write_text(g)
-    run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
-         "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-shortest",
-         "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name],
-        cwd=cwd)
-    return True
+    return mix_music(src, out, track, has_audio, MUSIC_LUFS if has_audio else MUSIC_LUFS_SOLO, quiet, start)

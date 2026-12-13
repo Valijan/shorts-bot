@@ -480,13 +480,16 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
 # Оформление под тип видео. Если в настройках стоит MLBB, а пришёл фильм, — мало сменить тип: пресет MLBB
 # оставлял игровой макет (mode=game, 60 к/с), субтитры по слову, хук-заголовок, «режиссёра». Фильм выходил
 # «под MLBB». При смене типа накладываем оформление нового типа (те же значения, что в пресетах бота).
+# Пресеты по требованиям владельца: конкурс Moonton (от 15 с, MLBB ≥ 50 %, без кликбейта в названии
+# и обложке, без чужой музыки — п.3, 7, 19) и условия стримеров (ник крупно, теги первыми, от 15 с).
+GAME_MIN = 15.0   # ролик игры не короче 15 с даже после вырезания пауз
 TYPE_STYLE = {
     "mlbb": {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
              "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
-             "director": "on"},
+             "director": "on", "music": "off"},
     "pubg": {"content": "pubg", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
              "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
-             "director": "on"},
+             "director": "on", "music": "off"},
     "movie": {"content": "movie", "pick": "best", "length": "auto", "mode": "auto", "title": "off",
               "sub_words": "3", "fx": "off", "jumpcut": "off", "teaser": "off", "music": "off", "subs": "orig",
               "director": "off"},
@@ -758,7 +761,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                     out = bp
                 except Exception as e:
                     log.warning("beep failed: %s", e)
+        pre = out
         out = _teaser(out, d, c, st, info)
+        out = _music(out, pre, d, c, st, info)
         if st.get("loop", "auto") == "on" or (st.get("loop", "auto") == "auto" and st.get("content") in GAMES):
             try:
                 lp = d / "loop.mp4"
@@ -843,6 +848,9 @@ def _keep_intervals(c, segments, st, info):
     cur[1] = L if L - cur[1] < 1.0 else cur[1] + 0.3
     keep.append(tuple(cur))
     removed = L - sum(b - a for a, b in keep)
+    floor = max(float(st.get("camp_min") or 0), GAME_MIN if st.get("content") in GAMES else 0.0)
+    if floor and L - removed < floor + 0.5:   # после вырезания пауз ролик стал бы короче 15 с — не режем
+        return None
     return keep if removed >= 1.0 else None
 
 
@@ -869,6 +877,24 @@ def _remap(c, segments, keep):
     c2 = {**c, "orig_start": c["start"], "orig_end": c["end"], "start": 0.0, "end": L,
           "fx_t": [m(t) for t in c.get("fx_t", [])]}
     return segs, c2
+
+
+def _music(out, pre, d, c, st, info):
+    """Фоновая музыка (/music) — после тизера, чтобы она не обрывалась и не начиналась заново после него.
+    На килах почти молчит (их звук — главное), под голосом уходит вниз."""
+    if st.get("music") != "on":
+        return out
+    try:
+        shift = 0.0
+        if out is not pre:   # тизер добавил кусок в начало — музыка входит после него, килы сдвигаются
+            shift = max(0.0, media.probe(out)["duration"] - media.probe(pre)["duration"])
+        quiet = [(t + shift - 0.3, t + shift + 1.5) for t in (c.get("fx_t") or [])]
+        dst = d / "music.mp4"
+        if fx.add_music(out, dst, has_audio=info["audio"], quiet=quiet, start=shift):
+            return dst
+    except Exception as e:
+        log.warning("music failed: %s", e)
+    return out
 
 
 def _teaser(out, d, c, st, info):
@@ -1024,7 +1050,7 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
 
 
 def _finish(out, d, c, st, info, progress, i, total):
-    """Эффекты на килах и фоновая музыка."""
+    """Эффекты на килах и тихая музыка к фильму (фоновая музыка к клипу — в _music, после тизера)."""
     fx_mode = st.get("fx", "auto")
     want_fx = fx_mode == "on" or (fx_mode == "auto" and st.get("content") in GAMES)
     if want_fx and c.get("fx_t"):
@@ -1036,14 +1062,7 @@ def _finish(out, d, c, st, info, progress, i, total):
             out = dst
         except Exception as e:
             log.warning("fx failed: %s", e)
-    if st.get("music") == "on":
-        try:
-            dst = d / "music.mp4"
-            if fx.add_music(out, dst, has_audio=info["audio"]):
-                out = dst
-        except Exception as e:
-            log.warning("music failed: %s", e)
-    elif st.get("content") == "movie" and st.get("movie_music", "on") == "on":
+    if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "on") == "on":
         # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
         try:
             dst = d / "music.mp4"

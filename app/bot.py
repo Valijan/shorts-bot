@@ -145,8 +145,9 @@ GLOBAL_KEYS = {"platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto",
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
-    # как у топовых кино-каналов: сцена 1.5–2 мин частями по ~30 с, кадр 1:1, белая шапка, светящиеся слова
-    "movie": ("🎥 Фильм / сериал", pipeline.TYPE_STYLE["movie"]),
+    # как у топовых кино-каналов: сцена до 51 с + эдит, весь ролик короче минуты (заявки Content ID)
+    # + эдит про героя в конце и тихая музыка под сценой (один трек: тихо под сценой, в полный голос на эдите)
+    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "on"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
