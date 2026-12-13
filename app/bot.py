@@ -1163,13 +1163,15 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
                 res[v["id"]] = earn._info(v["id"])
             except Exception as e:
                 res[v["id"]] = None
-                log.info("campfix check %s: %s", v["id"], str(e)[:100])
+                errs.append(re.sub(r"^ERROR:\s*(\[[^\]]*\]\s*)*", "", str(e)).strip())
+                log.info("campfix check %s: %s", v["id"], str(e)[:200])
             done[0] += 1
             if done[0] % 5 == 0 or done[0] == len(todo):
                 prog(f"🔍 {html.escape(camp['name'])}: открываю ролики канала {done[0]}/{len(todo)}…")
-        with ThreadPoolExecutor(4) as ex:
+        with ThreadPoolExecutor(2) as ex:   # 4 сразу YouTube чаще принимает за бота
             list(ex.map(one, todo))
         return res
+    errs: list[str] = []
     infos = await asyncio.to_thread(fetch_all) if todo else {}
     found = [v for v in rest if infos.get(v["id"]) and
              (earn.detect_camp(infos[v["id"]], camps, None) == cid or
@@ -1193,10 +1195,16 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
             + " Если его клипы всё же есть — привяжи их вручную 👇",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
+    win = earn.window_days(camp)
     for v in cand:
         i = infos.get(v["id"])
         if not i:
+            # YouTube не отдал данные ролика (не значит, что его нет): этот ролик уже его — правим прямо
+            # в Studio, она сама покажет текущее название и описание, а лишнее не тронет
             gone += 1
+            item = {"id": v["id"], "title": v["title"], "pub": v["pub"] or 0, "why": ["проверю прямо в Studio"]}
+            closed = bool(v["pub"]) and (time.time() - v["pub"]) / 86400 > win
+            (old if closed else fix).append(item)
             continue
         chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
         hand.update(chk["hand"])
@@ -1228,7 +1236,9 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
     if hand:
         lines.append("👀 Проверь глазами в ролике: " + ", ".join(sorted(hand)) + ".")
     if gone:
-        lines.append(f"❔ Не открылись (удалены или скрыты): {gone}")
+        why = f" Причина: {html.escape(errs[0][:120])}" if errs else ""
+        lines.append(f"❔ С YouTube не открылись {gone} — проверю и поправлю их прямо в Studio "
+                     f"(удалённые Studio не откроет и покажет это в итоге).{why}")
     text = "\n\n".join(lines)
     if len(text) > 4000:
         text = text[:3990].rsplit("\n", 1)[0] + "\n…"
