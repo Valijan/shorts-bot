@@ -398,7 +398,8 @@ def analyze(src: Path, st: dict, progress) -> dict:
         # стрим по игре в режиме «auto» резался как разговор: кадр цеплялся за лицо стримера,
         # описание писалось по болтовне. Узнаём игру и дальше работаем как с игрой.
         progress("🎮 Определяю, что за видео…")
-        found = ai.detect_content(src, dur, src_title)
+        # канал автора и имя присланного файла — подсказка для игры («Oneshot_MLBB», «mlbb_rank.mp4»)
+        found = ai.detect_content(src, dur, src_title, f"{src_owner} {st.get('_src_file', '')}")
         if found in DETECTABLE and found != saved:
             log.info("auto → %s", found)
             content = found

@@ -53,7 +53,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name")
 
 
 def jobs_sync():
@@ -1920,6 +1920,7 @@ async def on_file(m: Message):
         return await m.answer(f"Файл больше {mb} МБ — Telegram не даст боту его скачать. "
                               "Скачай видео в 480p/720p или обрежь до нужного куска и пришли снова.")
     await enqueue(m, {"type": "new", "src": "file", "file_id": f.file_id, "label": "видеофайл",
+                      "file_name": (getattr(f, "file_name", None) or "")[:120],
                       "over": parse_overrides(m.caption or "")})
 
 
@@ -2445,7 +2446,8 @@ async def worker(bot: Bot):
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
                 st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"],
-                      "_camps": get_camps(job["uid"])}   # кампания — по стримеру видео
+                      "_camps": get_camps(job["uid"]),   # кампания — по стримеру видео
+                      "_src_file": job.get("file_name", "")}   # имя файла — подсказка «это MLBB/PUBG»
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)

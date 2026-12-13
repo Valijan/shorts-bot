@@ -850,21 +850,45 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
         return base
 
 
-GAME_TITLE = {"mlbb": re.compile(r"mlbb|mobile ?legends|млбб|мобайл ?легенд|bang ?bang", re.I),
-              "pubg": re.compile(r"pubg|пубг|пабг|battlegrounds", re.I),
-              "movie": re.compile(r"фильм|сериал|кино\b|\bсерия\b|сезон|full movie|\bmovie\b|\bfilm\b|"
-                                  r"episode|\bs\d{1,2}e\d{1,2}\b|трейлер|сцена из", re.I)}
+GAME_TITLE = {"mlbb": re.compile(r"mlbb|mobile ?legends|млбб|мобайл ?легенд", re.I),   # без «bang bang»: так
+              "pubg": re.compile(r"pubg|пубг|пабг|battlegrounds", re.I)}                     # называются фильм и песни
+# Название само решает «фильм» только по прямым словам. «Серия», «сезон», «трейлер», «кино», «episode» сюда не
+# входят: «GTA RP серия 12», «Minecraft сезон 3», «трейлер GTA 6» — это игры, их резало как фильм и слало на кино-канал.
+MOVIE_TITLE = re.compile(r"фильм|сериал|full movie|\bmovie\b|\bfilm\b|\bs\d{1,2} ?e\d{1,2}\b|сцена из", re.I)
+# Другая игра или стрим в названии — точно не «фильм» по названию; тогда решают кадры.
+NOT_MOVIE = re.compile(r"\bgta\b|гта|minecraft|майнкрафт|fortnite|фортнайт|free ?fire|фри ?фаер|standoff|стандофф|"
+                       r"counter[- ]?strike|\bcs ?2\b|dota|дота|roblox|роблокс|brawl ?stars|бравл|genshin|геншин|"
+                       r"honor of kings|wild ?rift|call of duty|\bcod\b|valorant|валорант|warzone|"
+                       r"стрим|stream|\blive\b|летсплей|let'?s ?play|прохождение|gameplay|геймплей", re.I)
 
 
-def detect_content(src, dur: float, title: str = "") -> str:
+def title_guess(title: str, hint: str = "") -> str:
+    """Тип по словам: mlbb / pubg / movie или "" (не ясно — пусть смотрит ИИ).
+    hint — канал/ник автора или имя файла: по нему узнаём только игру («Oneshot_MLBB»), не фильм."""
+    t = title or ""
+    for k, rx in GAME_TITLE.items():
+        if rx.search(t):
+            return k
+    if NOT_MOVIE.search(t):
+        return ""
+    if MOVIE_TITLE.search(t):
+        return "movie"
+    for k, rx in GAME_TITLE.items():
+        if rx.search(hint or ""):
+            return k
+    return ""
+
+
+def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
     """Режим «auto»: понять, не игра ли это (тогда резать как игру, а не как разговор).
-    Сначала название видео, потом ИИ смотрит 6 кадров. Возвращает mlbb / pubg / movie / auto."""
+    Сначала название видео (и канал/имя файла — только для игры), потом ИИ смотрит 6 кадров.
+    Возвращает mlbb / pubg / movie / auto."""
     import base64
     import subprocess
 
-    for k, rx in GAME_TITLE.items():
-        if rx.search(title or ""):
-            return k
+    found = title_guess(title, hint)
+    if found:
+        return found
     if not cfg.LLM_ON or dur < 20:
         return "auto"
     ts = [dur * f for f in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)]
@@ -883,9 +907,13 @@ def detect_content(src, dur: float, title: str = "") -> str:
         blocks += [{"type": "text", "text": f"Кадр {i}"},
                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                 "data": base64.b64encode(img).decode()}}]
-    blocks.append({"type": "text", "text": """Что это за видео? Если на большинстве кадров геймплей
-Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой) — "mlbb"; если PUBG Mobile — "pubg";
-если это художественный фильм или сериал (актёры, кино-съёмка, часто чёрные полосы) — "movie"; иначе — "auto".
+    blocks.append({"type": "text", "text": """Что это за видео? Смотри, что на большинстве кадров:
+- геймплей Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой, выбор героев, лобби матча) — "mlbb";
+- геймплей PUBG Mobile — "pubg";
+- художественный фильм или сериал с актёрами, мультфильм (кино-съёмка, часто чёрные полосы) — "movie";
+- любая другая игра, даже реалистичная или кат-сцена в чёрных полосах (GTA, Honor of Kings, Wild Rift,
+  Free Fire и т.п.), разговорный стрим, обзор, влог — "auto". Не уверен — тоже "auto".
+Интерфейс игры (миникарта, счёт, кнопки, ник и HP над героем) — это игра, а не фильм.
 Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
     try:
         c = str((_json(llm(blocks, 200)) or {}).get("content", "auto")).lower()

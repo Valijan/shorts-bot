@@ -104,6 +104,19 @@ def run(settings: dict, progress=lambda s: None, ai_text: bool = True) -> tuple[
         return "ник стримера только на его стримах"
     step("Кампании", camp_foreign)
 
+    def title_type():
+        cases = {("GTA 5 RP серия 12", ""): "", ("Minecraft выживание, сезон 3", ""): "", ("Трейлер GTA 6", ""): "",
+                 ("Bang Bang (2014) лучшие сцены", ""): "", ("Смотрим фильм на стриме", ""): "",
+                 ("Менталист 2 сезон 5 серия — сериал", ""): "movie", ("Сибирь (2018) фильм", ""): "movie",
+                 ("ДОРОГА К МИФУ", "Oneshot_MLBB"): "mlbb", ("Mobile Legends: Bang Bang ранг", ""): "mlbb",
+                 ("Сибирь (2018) фильм", "mlbb_clips.mp4"): "movie", ("ПАБГ мобайл 1 vs 4", ""): "pubg"}
+        bad = [f"{t!r}→{ai.title_guess(t, h) or 'кадры'}" for (t, h), want in cases.items()
+               if ai.title_guess(t, h) != want]
+        if bad:
+            raise RuntimeError("тип по названию: " + "; ".join(bad))
+        return "игры с «серия/сезон/трейлер» не уходят в фильмы"
+    step("Игра или фильм", title_type)
+
     # 3. настоящий монтаж
     src = None
 
