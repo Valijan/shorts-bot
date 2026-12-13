@@ -142,7 +142,7 @@ MENUS = {
     "srv": ("🖥 Сервер", ["autostop"]),
 }
 GLOBAL_KEYS = {"platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
-               "auto_list", "auto_chat", "platforms", "sched", "yt_channel"}
+               "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
@@ -1053,6 +1053,9 @@ async def campfix_cmd(m: Message):
     rows = [[InlineKeyboardButton(text=f"💰 {c['name']}: {c.get('tags', '')}", callback_data=f"campfix:c:{cid}")]
             for cid, c in camps.items()]
     rows.append([InlineKeyboardButton(text="🧹 Ролики не по теме канала", callback_data="campfix:off")])
+    auto = get_global().get("campfix_auto", "on") == "on"
+    rows.append([InlineKeyboardButton(text=f"🤖 Автоисправление раз в сутки: {'вкл' if auto else 'выкл'}",
+                                      callback_data="campfix:auto")])
     await m.answer("🏷 Чьи ролики проверить? Выбери стримера — проверю все его Shorts по всем его условиям "
                    "и предложу исправить то, из-за чего не заплатят. 🧹 — найти ролики не по теме канала.",
                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -1119,16 +1122,16 @@ def _camp_rules_line(c: dict) -> str:
     return out
 
 
-async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
-    """Шаг 2 — проверить ВСЕ ролики стримера по ВСЕМ его условиям и предложить исправить то, что
-    исправляется правкой названия/описания. Остальное — список, что сделать руками."""
+async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
+    """Найти ВСЕ ролики стримера на канале и проверить каждый по ВСЕМ его условиям.
+    Общая часть для /campfix (с кнопками) и автоисправления раз в сутки."""
     from . import earn
+    prog = prog or (lambda t: None)
     camps = get_camps(uid)
     camp = camps[cid]
     if "req" not in camp and (camp.get("raw") or camp.get("rules")):   # кампания до разбора условий — перечитать
         camp["req"] = await asyncio.to_thread(ai.campaign_rules, camp.get("raw") or camp.get("rules"))
         save_camps(uid, camps)
-    await _safe_edit(c.message, f"🔍 {html.escape(camp['name'])}: собираю ролики канала…")
     own = earn.owners()
     vids, err = await asyncio.to_thread(_game_shorts)
     tags = (camp.get("tags") or "").split()
@@ -1139,19 +1142,10 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
     def by_text(text: str) -> bool:   # теги стримера или его ник в тексте
         return any(earn._has(t, text) for t in tags) or bool(nick_re and nick_re.search(text))
     # сразу его: привязка в журнале, теги или ник в названии. Остальные ролики без привязки к другим
-    # стримерам открываем и ищем теги/ник в описании (раньше такие ролики не находились вовсе)
+    # стримерам открываем и ищем теги/ник в описании
     quick = [v for v in vids if own.get(v["id"], {}).get("camp") == cid or by_text(v["title"])]
     qid = {v["id"] for v in quick}
     rest = [v for v in vids if v["id"] not in qid and not own.get(v["id"], {}).get("camp")]
-    rows_nav = [[InlineKeyboardButton(text="🏷 Привязать другие ролики", callback_data="campfix:l"),
-                 InlineKeyboardButton(text="✖️ Закрыть", callback_data="campfix:no")]]
-    CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "mid": c.message.message_id,
-                    "fix": [], "old": []}
-    head = f"🔍 <b>{html.escape(camp['name'])}</b>\n{html.escape(_camp_rules_line(camp))}\n"
-    if err:
-        head += f"❗ Список канала не открылся ({html.escape(err)}) — проверяю только журнал бота.\n"
-    loop = asyncio.get_running_loop()
-    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(c.message, t), loop)
     todo = quick + rest
 
     def fetch_all() -> dict:
@@ -1183,15 +1177,6 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
         seen = await asyncio.to_thread(ai.nicks_on_videos, [v["id"] for v in blind], nicks, prog)
     by_pic = [v for v in blind if seen.get(v["id"], "").lower() == nick.lower()]
     cand = quick + found + by_pic
-    if by_pic:
-        head += f"🖼 По нику на видео нашёл ещё {len(by_pic)} — в тексте у них ни тегов, ни ника.\n"
-    if not cand:
-        return await c.message.edit_text(
-            head + f"\nПросмотрел {len(vids)} Shorts канала: ни в журнале бота, ни в названиях, описаниях"
-            + (" и на обложках" if cfg.LLM_ON else "") + f" нет тегов или ника {html.escape(nick or camp['name'])}."
-            + ("" if cfg.LLM_ON else " Ник на самом видео без ИИ не прочитать.")
-            + " Если его клипы всё же есть — привяжи их вручную 👇",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
     for v in cand:
         i = infos.get(v["id"])
@@ -1201,43 +1186,80 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
         chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
         hand.update(chk["hand"])
         item = {"id": v["id"], "title": i["title"] or v["title"], "pub": v["pub"] or i.get("ts") or 0,
-                "why": chk["fix"] + chk["manual"]}
+                "why": chk["fix"] + chk["manual"], "dup": v["dup"]}
         if chk["fix"]:
             (old if chk["closed"] else fix).append(item)
         if chk["manual"]:
             manual.append(item)
         if not chk["fix"] and not chk["manual"]:
             ok += 1
-    d = CAMPFIX[uid]
-    d.update(fix=fix, old=old, nick=(req.get("nick") or (camp.get("label") or "").split(":")[-1]).strip()
-             if req.get("nick_in_title") else "", line=(req.get("desc_line") or "").strip())
-    lines = [head.rstrip(), f"✅ Всё выполнено: {ok} из {len(cand)}"]
+    others = [t for cid2, c2 in camps.items() if cid2 != cid for t in (c2.get("tags") or "").split()
+              if t.lower() not in {w.lower() for w in tags} | {"#shorts"}]
+    return {"camp": camp, "cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "err": err, "nick": nick,
+            "vids": len(vids), "cand": cand, "by_pic": by_pic, "ok": ok, "fix": fix, "old": old, "manual": manual,
+            "gone": gone, "hand": hand, "others": others,
+            "fix_nick": nick if req.get("nick_in_title") else "", "line": (req.get("desc_line") or "").strip()}
+
+
+def _campfix_write(cid: str, sel: list[dict], res: dict):
+    """Исправленные ролики — в журнал публикаций (отчёт 📄 и заработок), окно оплаты — от выхода ролика."""
+    done = set(res["done"]) | set(res["skipped"])
+    with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:
+        for x in sel:
+            if x["id"] in done:
+                f.write(json.dumps({"ts": time.time(), "pub": x.get("pub") or None, "plat": "yt",
+                                    "title": x["title"], "ok": True, "url": f"https://youtube.com/shorts/{x['id']}",
+                                    "camp": cid, "fixed": True}, ensure_ascii=False) + "\n")
+
+
+async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
+    """Шаг 2 — проверить ВСЕ ролики стримера по ВСЕМ его условиям и предложить исправить то, что
+    исправляется правкой названия/описания. Остальное — список, что сделать руками."""
+    camp = get_camps(uid)[cid]
+    await _safe_edit(c.message, f"🔍 {html.escape(camp['name'])}: собираю ролики канала…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(c.message, t), loop)
+    r = await _campfix_scan(uid, cid, prog)
+    camp = r["camp"]
+    rows_nav = [[InlineKeyboardButton(text="🏷 Привязать другие ролики", callback_data="campfix:l"),
+                 InlineKeyboardButton(text="✖️ Закрыть", callback_data="campfix:no")]]
+    CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "mid": c.message.message_id,
+                    "fix": r["fix"] + r["old"], "nick": r["fix_nick"], "line": r["line"]}
+    head = f"🔍 <b>{html.escape(camp['name'])}</b>\n{html.escape(_camp_rules_line(camp))}\n"
+    if r["err"]:
+        head += f"❗ Список канала не открылся ({html.escape(r['err'])}) — проверяю только журнал бота.\n"
+    if r["by_pic"]:
+        head += f"🖼 По нику на видео нашёл ещё {len(r['by_pic'])} — в тексте у них ни тегов, ни ника.\n"
+    if not r["cand"]:
+        return await c.message.edit_text(
+            head + f"\nПросмотрел {r['vids']} Shorts канала: ни в журнале бота, ни в названиях, описаниях"
+            + (" и на обложках" if cfg.LLM_ON else "") + f" нет тегов или ника {html.escape(r['nick'] or camp['name'])}."
+            + ("" if cfg.LLM_ON else " Ник на самом видео без ИИ не прочитать.")
+            + " Если его клипы всё же есть — привяжи их вручную 👇",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
+    fix, manual = r["fix"] + r["old"], r["manual"]
+    lines = [head.rstrip(), f"✅ Всё выполнено: {r['ok']} из {len(r['cand'])}"]
 
     def _lst(xs):
         return "\n".join(f"• <a href='https://youtube.com/shorts/{x['id']}'>{html.escape(x['title'][:40])}</a> — "
                          f"{html.escape('; '.join(x['why']))}" for x in xs[:12]) + \
             (f"\n…и ещё {len(xs) - 12}" if len(xs) > 12 else "")
     if fix:
-        lines.append(f"🛠 Исправлю правкой названия и описания ({len(fix)}):\n" + _lst(fix))
-    if old:
-        lines.append(f"⌛ Окно учёта уже закрыто, правка денег не добавит ({len(old)}) — по умолчанию не трогаю.")
-    only_manual = [x for x in manual if x not in fix and x not in old]
+        lines.append(f"🛠 Исправлю правкой названия и описания ({len(fix)}):\n" + _lst(fix)
+                     + (f"\n⌛ У {len(r['old'])} из них 14 дней учёта уже прошли — денег не добавят, но будут по условиям."
+                        if r["old"] else ""))
+    only_manual = [x for x in manual if x not in fix]
     if manual:
         lines.append(f"✋ Правкой текста не исправить ({len(manual)}) — перережь клип или удали лишнюю копию:\n"
                      + _lst(only_manual or manual))
-    if hand:
-        lines.append("👀 Проверь глазами в ролике: " + ", ".join(sorted(hand)) + ".")
-    if gone:
-        lines.append(f"❔ Не открылись (удалены или скрыты): {gone}")
+    if r["hand"]:
+        lines.append("👀 Проверь глазами в ролике: " + ", ".join(sorted(r["hand"])) + ".")
+    if r["gone"]:
+        lines.append(f"❔ Не открылись (удалены или скрыты): {r['gone']}")
     text = "\n\n".join(lines)
     if len(text) > 4000:
         text = text[:3990].rsplit("\n", 1)[0] + "\n…"
-    kb = []
-    if fix:
-        kb.append([InlineKeyboardButton(text=f"🛠 Исправить {len(fix)}", callback_data="campfix:fx")])
-    if old:
-        kb.append([InlineKeyboardButton(text=f"🛠 Исправить и старые ({len(fix) + len(old)})",
-                                        callback_data="campfix:fa")])
+    kb = [[InlineKeyboardButton(text=f"🛠 Исправить все ({len(fix)})", callback_data="campfix:fx")]] if fix else []
     await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb + rows_nav),
                               disable_web_page_preview=True)
 
@@ -1271,13 +1293,8 @@ async def _campfix_apply(c: CallbackQuery, uid: int, d: dict, sel: list[dict]):
               if t.lower() not in mine]
     res = await asyncio.to_thread(ytupload.set_campaign_tags, [x["id"] for x in sel], d["tags"], others, "game",
                                   prog, d.get("nick", ""), d.get("line", ""))
+    _campfix_write(d["cid"], sel, res)
     done = set(res["done"]) | set(res["skipped"])
-    with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
-        for x in sel:
-            if x["id"] in done:   # pub — когда ролик вышел: от него считают окно оплаты, а не от правки
-                f.write(json.dumps({"ts": time.time(), "pub": x.get("pub") or None, "plat": "yt",
-                                    "title": x["title"], "ok": True, "url": f"https://youtube.com/shorts/{x['id']}",
-                                    "camp": d["cid"], "fixed": True}, ensure_ascii=False) + "\n")
     title = {x["id"]: x["title"] for x in sel}
     text = f"🏷 {html.escape(d['name'])}: исправил {len(res['done'])}, уже были в порядке {len(res['skipped'])}."
     if res["failed"]:
@@ -1407,6 +1424,22 @@ async def campfix_cb(c: CallbackQuery):
             return await c.answer("Кампания не найдена", show_alert=True)
         await c.answer()
         return await _campfix_check(c, uid, cid)
+    if c.data == "campfix:auto":
+        on = get_global().get("campfix_auto", "on") != "on"
+        set_setting(uid, "campfix_auto", "on" if on else "off")
+        await c.answer("Автоисправление включено: раз в сутки бот сам поправит теги в Shorts" if on
+                       else "Автоисправление выключено", show_alert=True)
+        kb = c.message.reply_markup
+        if kb:
+            for row in kb.inline_keyboard:
+                for b in row:
+                    if b.callback_data == "campfix:auto":
+                        b.text = f"🤖 Автоисправление раз в сутки: {'вкл' if on else 'выкл'}"
+            try:
+                await c.message.edit_reply_markup(reply_markup=kb)
+            except TelegramBadRequest:
+                pass
+        return
     if c.data == "campfix:off":
         await c.answer()
         return await _offtopic_start(c, uid)
@@ -1489,6 +1522,39 @@ async def views_snapshots():
         except Exception:
             log.exception("views snapshot")
         await asyncio.sleep(86400)
+
+async def campfix_auto(bot: Bot):
+    """Раз в сутки (и через 15 минут после запуска/обновления): по каждой кампании найти ролики стримера
+    и сам исправить в Studio всё, что правится названием и описанием (теги, ник, строка, чужие теги).
+    Владельцу — короткий отчёт. Выключить: /campfix → «🤖 Автоисправление»."""
+    await asyncio.sleep(900)
+    while True:
+        try:
+            owner = next(iter(cfg.ALLOWED_USERS), 0)
+            if owner and get_global().get("campfix_auto", "on") == "on":
+                out = []
+                for cid, camp in get_camps(owner).items():
+                    if not (camp.get("tags") or "").strip():
+                        continue
+                    r = await _campfix_scan(owner, cid)
+                    sel = r["fix"] + r["old"]
+                    if not sel:
+                        continue
+                    res = await asyncio.to_thread(ytupload.set_campaign_tags, [x["id"] for x in sel], r["tags"],
+                                                  r["others"], "game", None, r["fix_nick"], r["line"])
+                    _campfix_write(cid, sel, res)
+                    line = f"• {html.escape(camp['name'])}: исправил {len(res['done'])} из {len(sel)}"
+                    if res["failed"]:
+                        line += f", не вышло {len(res['failed'])} ({html.escape(next(iter(res['failed'].values()))[:80])})"
+                    out.append(line)
+                    log.info("campfix auto %s: %s", cid, res)
+                if out:
+                    await bot.send_message(owner, "🏷 Автоисправление тегов в вышедших Shorts:\n" + "\n".join(out)
+                                           + "\nПодробности по каждому ролику — /campfix.")
+        except Exception:
+            log.exception("campfix auto")
+        await asyncio.sleep(86400)
+
 
 # ---------- 🧪 самопроверка ----------
 SELFTEST_STAMP = cfg.DATA_DIR / "selftest.txt"
@@ -3416,6 +3482,7 @@ async def main():
     await ui.resume_publishing(bot)
     asyncio.create_task(auto_selftest(bot))
     asyncio.create_task(views_snapshots())
+    asyncio.create_task(campfix_auto(bot))
     _migrate_camps()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
