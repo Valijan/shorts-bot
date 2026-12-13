@@ -1157,13 +1157,15 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
                 res[v["id"]] = earn._info(v["id"])
             except Exception as e:
                 res[v["id"]] = None
-                log.info("campfix check %s: %s", v["id"], str(e)[:100])
+                errs.append(re.sub(r"^ERROR:\s*(\[[^\]]*\]\s*)*", "", str(e)).strip())
+                log.info("campfix check %s: %s", v["id"], str(e)[:200])
             done[0] += 1
             if done[0] % 5 == 0 or done[0] == len(todo):
                 prog(f"🔍 {html.escape(camp['name'])}: открываю ролики канала {done[0]}/{len(todo)}…")
-        with ThreadPoolExecutor(4) as ex:
+        with ThreadPoolExecutor(2) as ex:   # 4 сразу YouTube чаще принимает за бота
             list(ex.map(one, todo))
         return res
+    errs: list[str] = []
     infos = await asyncio.to_thread(fetch_all) if todo else {}
     found = [v for v in rest if infos.get(v["id"]) and
              (earn.detect_camp(infos[v["id"]], camps, None) == cid or
@@ -1178,10 +1180,17 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
     by_pic = [v for v in blind if seen.get(v["id"], "").lower() == nick.lower()]
     cand = quick + found + by_pic
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
+    win = earn.window_days(camp)
     for v in cand:
         i = infos.get(v["id"])
         if not i:
+            # YouTube не отдал данные ролика (не значит, что его нет): этот ролик уже его — правим прямо
+            # в Studio, она сама покажет текущее название и описание, а лишнее не тронет
             gone += 1
+            item = {"id": v["id"], "title": v["title"], "pub": v["pub"] or 0, "why": ["проверю прямо в Studio"],
+                    "dup": v["dup"]}
+            closed = bool(v["pub"]) and (time.time() - v["pub"]) / 86400 > win
+            (old if closed else fix).append(item)
             continue
         chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
         hand.update(chk["hand"])
@@ -1197,7 +1206,7 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
               if t.lower() not in {w.lower() for w in tags} | {"#shorts"}]
     return {"camp": camp, "cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "err": err, "nick": nick,
             "vids": len(vids), "cand": cand, "by_pic": by_pic, "ok": ok, "fix": fix, "old": old, "manual": manual,
-            "gone": gone, "hand": hand, "others": others,
+            "gone": gone, "gone_why": errs[0][:120] if errs else "", "hand": hand, "others": others,
             "fix_nick": nick if req.get("nick_in_title") else "", "line": (req.get("desc_line") or "").strip()}
 
 
@@ -1255,7 +1264,9 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
     if r["hand"]:
         lines.append("👀 Проверь глазами в ролике: " + ", ".join(sorted(r["hand"])) + ".")
     if r["gone"]:
-        lines.append(f"❔ Не открылись (удалены или скрыты): {r['gone']}")
+        why = f" Причина: {html.escape(r['gone_why'])}" if r["gone_why"] else ""
+        lines.append(f"❔ С YouTube не открылись {r['gone']} — проверю и поправлю их прямо в Studio "
+                     f"(удалённые Studio не откроет и покажет это в итоге).{why}")
     text = "\n\n".join(lines)
     if len(text) > 4000:
         text = text[:3990].rsplit("\n", 1)[0] + "\n…"

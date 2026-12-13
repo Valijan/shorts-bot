@@ -60,8 +60,16 @@ def _load_snap() -> dict:
 
 
 def _info(vid: str) -> dict:
+    """Название, описание, длина, просмотры ролика. Нужны только данные, не видео: если YouTube не отдаёт
+    форматы (бывает без входа), yt-dlp раньше падал на «Requested format is not available» и ролик
+    считался «не открылся», хотя данные были."""
     from yt_dlp import YoutubeDL
-    with YoutubeDL({"quiet": True, "skip_download": True, "noplaylist": True}) as y:
+    from pathlib import Path
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "ignore_no_formats_error": True, "socket_timeout": 30, "extractor_retries": 3}
+    if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
+        opts["cookiefile"] = cfg.YTDLP_COOKIES
+    with YoutubeDL(opts) as y:
         i = y.extract_info(f"https://www.youtube.com/shorts/{vid}", download=False)
     return {"views": int(i.get("view_count") or 0), "dur": float(i.get("duration") or 0),
             "title": i.get("title") or "", "desc": i.get("description") or "",
