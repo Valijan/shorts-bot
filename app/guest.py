@@ -23,11 +23,11 @@ def parse_people(raw: str) -> tuple[set[int], set[str]]:
 
 # команды, которые гостю отвечают (остальные — «недоступно»)
 HELP_CMDS = {"start", "help", "menu"}
-PASS_CMDS = {"id", "cancel", "watermark"}
+PASS_CMDS = {"id", "cancel", "watermark", "test"}
 SETTINGS_CMDS = {"settings"}
 SECTIONS = ("cut", "look", "fx")   # разделы настроек гостя: нарезка, оформление, эффекты (без «Сервера»)
 # кнопки под его же видео: выбор моментов, «монтировать», «ещё 3», «топ-5», «закончить», «качать мыльное»
-CALLBACKS = ("sel:", "go:", "more:", "top:", "end:", "lowq:", "menu:", "set:", "preset:", "noop")
+CALLBACKS = ("sel:", "go:", "more:", "top:", "end:", "lowq:", "menu:", "set:", "preset:", "noop", "test:")
 SESSION_CALLBACKS = ("sel:", "go:", "more:", "top:", "end:")
 MAX_JOBS = 3   # сколько его видео может ждать в очереди одновременно
 
@@ -37,7 +37,8 @@ HELP = ("✂️ <b>Нарезка видео в Shorts</b>\n\n"
         "В подписи можно указать:\n"
         "• <code>mlbb 3</code>, <code>pubg</code>, <code>фильм 5</code> — тип видео и число клипов\n"
         "• <code>1:20-2:05</code> — вырезать именно этот кусок\n"
-        "• <code>топ</code> — один ролик «Топ-5 моментов»\n\n"
+        "• <code>топ</code> — один ролик «Топ-5 моментов»\n"
+        "• <code>тест</code> — 🧪 проба: один клип с замерами громкости и длины (или /test)\n\n"
         "/settings — твои настройки нарезки (только твои, у владельца свои)\n"
         "/watermark @ник — твой ник на клипах\n"
         "/cancel — отменить свои видео · /id — твой ID\n"
@@ -45,7 +46,7 @@ HELP = ("✂️ <b>Нарезка видео в Shorts</b>\n\n"
 DENIED = "🔒 Тебе доступны нарезка своих видео и свои настройки (/settings). Пришли файл или ссылку. /help — подсказка."
 
 COMMANDS = [("help", "✂️ Как нарезать видео"), ("settings", "⚙️ Мои настройки нарезки"),
-            ("watermark", "🏷 Мой ник на клипах"), ("cancel", "🛑 Отменить мои видео"), ("id", "🆔 Мой ID")]
+            ("watermark", "🏷 Мой ник на клипах"), ("test", "🧪 Тест-нарезка"), ("cancel", "🛑 Отменить мои видео"), ("id", "🆔 Мой ID")]
 
 
 def command_of(text: str) -> str:
