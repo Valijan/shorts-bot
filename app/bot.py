@@ -48,6 +48,7 @@ RANGE_RE = re.compile(rf"({TC})\s*[-–—]\s*({TC})")
 router = Router()
 queue: asyncio.Queue = asyncio.Queue()
 STATE = {"busy": False, "cancel": False, "job": None, "last": time.time(), "warned": False}
+SELFTEST = {"on": False}   # идёт самопроверка — нарезка ждёт её конца (вдвоём на слабом ПК не хватает памяти)
 SESSIONS: dict[str, dict] = {}
 
 # ---------- очередь видео переживает перезапуск ----------
@@ -1649,8 +1650,15 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
             return   # бот занят нарезкой — проверим при следующем запуске
         return await bot.send_message(chat, "🧪 Бот сейчас режет видео — самопроверку запущу, когда освободится. "
                                             "Или дождись конца и повтори /selftest.")
-    status = await bot.send_message(chat, "🧪 Самопроверка" + (" после обновления" if auto else "") +
-                                    ": прогоняю монтаж на тестовом видео, ~3–6 минут…")
+    SELFTEST["on"] = True   # сразу, до первого await: иначе видео из очереди начнёт резаться параллельно
+    STATE.update(busy=True, stage_t=time.time())
+    try:
+        status = await bot.send_message(chat, "🧪 Самопроверка" + (" после обновления" if auto else "") +
+                                        ": прогоняю монтаж на тестовом видео, ~3–6 минут…")
+    except Exception:
+        SELFTEST["on"] = False
+        STATE["busy"] = STATE.get("job") is not None
+        raise
     loop = asyncio.get_running_loop()
     last = {"t": 0.0}
 
@@ -1660,11 +1668,11 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
             last["t"] = time.time()
             asyncio.run_coroutine_threadsafe(_safe_edit(status, m), loop)
 
-    STATE.update(busy=True, stage_t=time.time())
     try:
         steps, files, d = await asyncio.to_thread(selftest.run, get_settings(uid), progress)
     finally:
-        STATE["busy"] = False
+        SELFTEST["on"] = False
+        STATE["busy"] = STATE.get("job") is not None   # нарезку, которая ждёт или идёт, не «освобождаем»
     text = selftest.report([(n, ok, html.escape(det)) for n, ok, det in steps])
     await bot.send_message(chat, text)
     for f in files:   # отправка — тоже проверка: так ловится «Telegram не принял обложку»
@@ -3256,10 +3264,36 @@ async def send_test_clip(bot: Bot, chat: int, r: dict, st: dict, A: dict, job: d
     await bot.send_message(chat, testrun.report_text(r, m, preset, time.time() - (job.get("_t0") or time.time()), loud))
 
 
+async def wait_selftest(bot: Bot, job: dict) -> bool:
+    """Видео пришло во время самопроверки: ждём её конца, а не режем параллельно.
+    False — пока ждали, видео отменили."""
+    STATE.update(busy=True, cancel=False, job=job, stage="жду конца самопроверки", stage_t=time.time())
+    jobs_sync()
+    try:
+        await bot.edit_message_text("⏳ Идёт самопроверка бота (3–6 мин) — начну это видео сразу после неё.",
+                                    chat_id=job["chat_id"], message_id=job["status_id"])
+    except Exception:
+        pass
+    while SELFTEST["on"]:
+        if STATE.get("cancel"):
+            STATE.update(busy=False, cancel=False, job=None, stage="")
+            jobs_sync()
+            try:
+                await bot.edit_message_text("🛑 Отменено.", chat_id=job["chat_id"], message_id=job["status_id"])
+            except Exception:
+                pass
+            return False
+        await asyncio.sleep(2)
+    return True
+
+
 async def worker(bot: Bot):
     loop = asyncio.get_running_loop()
     while True:
         job = take_owner_first(await queue.get())
+        if SELFTEST["on"] and not await wait_selftest(bot, job):
+            queue.task_done()
+            continue
         job["_t0"] = time.time()
         STATE.update(busy=True, cancel=False, job=job, stage_t=time.time())
         jobs_sync()
