@@ -69,7 +69,8 @@ def cleanup(protect: set[str] = frozenset()):
                 f.unlink(missing_ok=True)
     if not ROOT.is_dir():
         return
-    busy = set(protect) | {str((ROOT / k).resolve()) for k in IN_USE}
+    # IN_USE меняет бот в своём потоке, а чистка идёт в отдельном — берём снимок (tuple копирует атомарно)
+    busy = set(protect) | {str((ROOT / k).resolve()) for k in tuple(IN_USE)}
     alive = []
     for d in ROOT.iterdir():
         try:
@@ -79,6 +80,8 @@ def cleanup(protect: set[str] = frozenset()):
             age = now - (done.stat().st_mtime if done.exists() else d.stat().st_mtime)
             limit = (KEEP_DAYS if done.exists() else PARTIAL_DAYS) * 86400
             if not on() or age > limit:
+                if d.name in IN_USE:   # задача взяла его, пока шла чистка
+                    continue
                 shutil.rmtree(d, ignore_errors=True)
                 log.info("кэш исходников: удалил %s", d.name)
             else:
@@ -89,6 +92,8 @@ def cleanup(protect: set[str] = frozenset()):
     for age, size, d in sorted(alive, key=lambda x: -x[0]):   # сначала самые давние
         if total <= MAX_GB * 2 ** 30:
             break
+        if d.name in IN_USE:
+            continue
         shutil.rmtree(d, ignore_errors=True)
         total -= size
         log.info("кэш исходников больше %.0f ГБ — удалил %s", MAX_GB, d.name)
