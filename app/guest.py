@@ -1,7 +1,8 @@
 """Гости: люди, которым можно только нарезать свои видео (CUT_ONLY_USERS в .env).
 
-Гость присылает файл или ссылку и получает клипы обратно в Telegram. Выкладка на каналы владельца,
-кампании, настройки, ключ ИИ, /update, эфиры, очередь и клипы владельца ему закрыты.
+Гость присылает файл или ссылку и получает клипы обратно в Telegram. У него свои настройки нарезки
+(хранятся отдельно и на владельца не влияют). Выкладка на каналы владельца, кампании, ключ ИИ,
+/update, эфиры, очередь и клипы владельца ему закрыты.
 Здесь — только правила, без Telegram: их легко проверить отдельно (python -m app.guest)."""
 import re
 
@@ -22,9 +23,11 @@ def parse_people(raw: str) -> tuple[set[int], set[str]]:
 
 # команды, которые гостю отвечают (остальные — «недоступно»)
 HELP_CMDS = {"start", "help", "menu"}
-PASS_CMDS = {"id", "cancel"}
+PASS_CMDS = {"id", "cancel", "watermark"}
+SETTINGS_CMDS = {"settings"}
+SECTIONS = ("cut", "look", "fx")   # разделы настроек гостя: нарезка, оформление, эффекты (без «Сервера»)
 # кнопки под его же видео: выбор моментов, «монтировать», «ещё 3», «топ-5», «закончить», «качать мыльное»
-CALLBACKS = ("sel:", "go:", "more:", "top:", "end:", "lowq:")
+CALLBACKS = ("sel:", "go:", "more:", "top:", "end:", "lowq:", "menu:", "set:", "preset:", "noop")
 SESSION_CALLBACKS = ("sel:", "go:", "more:", "top:", "end:")
 MAX_JOBS = 3   # сколько его видео может ждать в очереди одновременно
 
@@ -35,11 +38,14 @@ HELP = ("✂️ <b>Нарезка видео в Shorts</b>\n\n"
         "• <code>mlbb 3</code>, <code>pubg</code>, <code>фильм 5</code> — тип видео и число клипов\n"
         "• <code>1:20-2:05</code> — вырезать именно этот кусок\n"
         "• <code>топ</code> — один ролик «Топ-5 моментов»\n\n"
+        "/settings — твои настройки нарезки (только твои, у владельца свои)\n"
+        "/watermark @ник — твой ник на клипах\n"
         "/cancel — отменить свои видео · /id — твой ID\n"
         "Если бот занят видео владельца, твоё подождёт в очереди.")
-DENIED = "🔒 Тебе доступна только нарезка своих видео. Пришли файл или ссылку. /help — подсказка."
+DENIED = "🔒 Тебе доступны нарезка своих видео и свои настройки (/settings). Пришли файл или ссылку. /help — подсказка."
 
-COMMANDS = [("help", "✂️ Как нарезать видео"), ("cancel", "🛑 Отменить мои видео"), ("id", "🆔 Мой ID")]
+COMMANDS = [("help", "✂️ Как нарезать видео"), ("settings", "⚙️ Мои настройки нарезки"),
+            ("watermark", "🏷 Мой ник на клипах"), ("cancel", "🛑 Отменить мои видео"), ("id", "🆔 Мой ID")]
 
 
 def command_of(text: str) -> str:
@@ -52,11 +58,14 @@ def command_of(text: str) -> str:
 
 def message_verdict(text: str, has_video: bool, has_url: bool, looks_like_key: bool) -> str:
     """Что делать с сообщением гостя: "pass" — пустить к обработчику, "help" — показать подсказку,
-    "deny" — сказать, что недоступно, "video" — пустить как новое видео (проверив лимит очереди)."""
+    "settings" — показать его настройки, "deny" — сказать, что недоступно,
+    "video" — пустить как новое видео (проверив лимит очереди)."""
     cmd = command_of(text)
     if cmd:
         if cmd in HELP_CMDS:
             return "help"
+        if cmd in SETTINGS_CMDS:
+            return "settings"
         return "pass" if cmd in PASS_CMDS else "deny"
     if has_video:
         return "video"
@@ -65,8 +74,24 @@ def message_verdict(text: str, has_video: bool, has_url: bool, looks_like_key: b
     return "help"
 
 
-def callback_allowed(data: str) -> bool:
-    return any((data or "").startswith(p) for p in CALLBACKS)
+def callback_allowed(data: str, menus: dict | None = None, global_keys=(), presets: dict | None = None) -> bool:
+    """Кнопка гостю разрешена? Настройки — только разделы SECTIONS и только личные (не общие) ключи."""
+    d = data or ""
+    if not any(d.startswith(p) for p in CALLBACKS):
+        return False
+    menus = menus or {}
+    if d.startswith("menu:"):
+        return d[5:] == "root" or d[5:] in SECTIONS
+    if d.startswith("set:"):
+        parts = d.split(":", 3)
+        if len(parts) < 4:
+            return False
+        sec, key = parts[1], parts[2]
+        return sec in SECTIONS and key in (menus.get(sec, ("", []))[1]) and key not in global_keys
+    if d.startswith("preset:"):
+        p = (presets or {}).get(d[7:])
+        return bool(p) and not (set(p[1]) & set(global_keys))
+    return True
 
 
 def session_id(data: str) -> str:
@@ -99,18 +124,27 @@ def _selfcheck():
     assert v("/start", False, False, False) == "help"
     assert v("/menu", False, False, False) == "help"
     assert v("/id", False, False, False) == "pass"
+    assert v("/settings", False, False, False) == "settings"
+    assert v("/watermark @me", False, False, False) == "pass"
     assert v("/cancel", False, False, False) == "pass"
-    for cmd in ("/settings", "/update", "/aikey sk-1", "/campfix", "/youtube", "/queue", "/live x",
-                "/stop", "/log", "/digest", "/night a", "/watermark @x", "/addcampaign", "/banfilm x"):
+    for cmd in ("/update", "/aikey sk-1", "/campfix", "/youtube", "/queue", "/live x",
+                "/stop", "/log", "/digest", "/night a", "/addcampaign", "/music", "/banfilm x"):
         assert v(cmd, False, False, False) == "deny", cmd
     assert v("", True, False, False) == "video"
     assert v("фильм 3 https://youtu.be/x", False, True, False) == "video"
     assert v("https://x.y sk-ant-api03-zzz", False, True, True) == "help"
     assert v("⚙️ Настройки", False, False, False) == "help"
     assert callback_allowed("go:ab12") and callback_allowed("lowq:go:k")
-    for d in ("set:cut:clips:5", "camp:on:x", "ytup:1", "ui:home", "campfix:x", "dash:x", "preset:mlbb",
-              "recut:x", "ytset:x", "dg:7", "livestop:x", "menu:root"):
-        assert not callback_allowed(d), d
+    menus = {"cut": ("", ["clips", "length"]), "look": ("", ["mode"]), "fx": ("", ["music"]),
+             "srv": ("", ["autostop"])}
+    gk = {"autostop", "yt_mode"}
+    presets = {"mlbb": ("MLBB", {"clips": 3}), "bad": ("x", {"yt_mode": "auto"})}
+    ok = lambda d: callback_allowed(d, menus, gk, presets)
+    assert ok("set:cut:clips:5") and ok("menu:root") and ok("menu:look") and ok("preset:mlbb") and ok("noop")
+    for d in ("set:srv:autostop:0", "menu:srv", "set:cut:yt_mode:auto", "set:cut:mode:x", "set:fx",
+              "preset:bad", "preset:nope", "camp:on:x", "ytup:1", "ui:home", "campfix:x", "dash:x",
+              "recut:x", "ytset:x", "dg:7", "livestop:x", "ui:preset:mlbb"):
+        assert not ok(d), d
     assert session_id("sel:ab12cd34:3") == "ab12cd34" and session_id("lowq:go:k") == ""
     b = {}
     assert bind_name(b, "uae_km", 5) and bind_name(b, "uae_km", 5) and not bind_name(b, "uae_km", 6)

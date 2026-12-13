@@ -180,8 +180,14 @@ def _label(key, val):
     return dict((v, l) for l, v in OPTIONS[key]).get(val, str(val))
 
 
-def menu_kb() -> InlineKeyboardMarkup:
+def menu_kb(uid: int | None = None) -> InlineKeyboardMarkup:
     presets = [InlineKeyboardButton(text=t, callback_data=f"preset:{k}") for k, (t, _) in PRESETS.items()]
+    if is_guest(uid):   # гостю — только его разделы нарезки, без кампаний, «Сервера» и меню владельца
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="— 🎛 Пресет в одну кнопку —", callback_data="noop")],
+            presets[:2], presets[2:],
+            *[[InlineKeyboardButton(text=MENUS[k][0], callback_data=f"menu:{k}")] for k in guest.SECTIONS],
+        ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="— 🎛 Пресет в одну кнопку —", callback_data="noop")],
         presets[:2], presets[2:],
@@ -216,8 +222,9 @@ def settings_text(uid: int) -> str:
             f"Субтитры: {_label('subs', st['subs'])} {_label('sub_color', st['sub_color'])} "
             f"{st['sub_size'].upper()} · Кадр: {_label('mode', st['mode'])}\n"
             f"Эффекты: {_label('fx', st['fx'])} · Музыка: {_label('music', st['music'])}\n"
-            f"Ник на видео: {html.escape(st['mark']) or 'нет (/watermark)'} · Автостоп: {stop}\n"
-            f"💰 Кампания: {html.escape(st['camp_label']) or 'нет (/campaigns)'}")
+            f"Ник на видео: {html.escape(st['mark']) or 'нет (/watermark)'}"
+            + ("\n<i>Это твои настройки — на настройки владельца они не влияют.</i>" if is_guest(uid) else
+               f" · Автостоп: {stop}\n💰 Кампания: {html.escape(st['camp_label']) or 'нет (/campaigns)'}"))
 
 
 # ---------- Кампании (клиппинг у разных блогеров) ----------
@@ -544,7 +551,7 @@ async def _guest_gate(event) -> bool:
     """Гость: пускаем только к нарезке своих видео. False — событие дальше не идёт."""
     uid = event.from_user.id
     if isinstance(event, CallbackQuery):
-        if not guest.callback_allowed(event.data or ""):
+        if not guest.callback_allowed(event.data or "", MENUS, GLOBAL_KEYS, PRESETS):
             await event.answer("🔒 Тебе доступна только нарезка своих видео.", show_alert=True)
             return False
         sid = guest.session_id(event.data or "")
@@ -567,6 +574,9 @@ async def _guest_gate(event) -> bool:
                                     bool(m.text and URL_RE.search(m.text)), bool(KEY_RE.search(text)))
     if verdict == "help":
         await m.answer(guest.HELP)
+        return False
+    if verdict == "settings":   # свои настройки, а не экран владельца из нового меню
+        await m.answer(settings_text(uid), reply_markup=menu_kb(uid))
         return False
     if verdict == "deny":
         await m.answer(guest.DENIED)
@@ -2342,7 +2352,7 @@ async def on_menu(c: CallbackQuery):
     uid = c.from_user.id
     try:
         if sec == "root":
-            await c.message.edit_text(settings_text(uid), reply_markup=menu_kb())
+            await c.message.edit_text(settings_text(uid), reply_markup=menu_kb(uid))
         else:
             await c.message.edit_text(f"{MENUS[sec][0]}\n\n" + settings_text(uid),
                                       reply_markup=section_kb(uid, sec))
@@ -2358,7 +2368,7 @@ async def on_preset(c: CallbackQuery):
         set_setting(c.from_user.id, k, v)
     try:
         await c.message.edit_text(f"✅ Пресет «{name}»\n\n" + settings_text(c.from_user.id),
-                                  reply_markup=menu_kb())
+                                  reply_markup=menu_kb(c.from_user.id))
     except TelegramBadRequest:
         pass
     await c.answer(f"Пресет {name}")
@@ -2912,9 +2922,10 @@ def pub_text(r: dict, st: dict, segments, lang) -> dict:
 
 
 def guest_settings(st: dict) -> dict:
-    """Гость режет со своими (стандартными) настройками: без кампаний, ника и музыки владельца."""
+    """Гость режет со своими настройками (/settings гостя хранятся под его ID), но без кампаний
+    владельца и без ника владельца из .env (WATERMARK) — только свой /watermark."""
     return {**st, "_camps": {}, "camp_id": "", "camp_label": "", "camp_tags": "", "camp_min": 0, "camp_req": {},
-            "mark": "", "music": "off", "review": "off", "kino_review": "off", "_guest": True}
+            "_guest": True}
 
 
 def caption_for(r: dict, st: dict, segments, lang) -> str:
