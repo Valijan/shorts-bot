@@ -504,7 +504,7 @@ class AccessMiddleware(BaseMiddleware):
             if not await _guest_gate(event):
                 return
             STATE["last"], STATE["warned"] = time.time(), False
-            return await handler(event, data)
+            return await _run_or_report(handler, event, data)
         if user and not cfg.ALLOWED_USERS and not cfg.ALLOWED_NAMES:   # бот ещё ни за кем не закреплён — первый написавший владелец
             cfg.ALLOWED_USERS.add(user.id)
             _save_owners(cfg.ALLOWED_USERS)
@@ -517,7 +517,27 @@ class AccessMiddleware(BaseMiddleware):
                 await event.answer(f"⛔ Нет доступа. Ваш ID: <code>{user.id}</code>")
             return
         STATE["last"], STATE["warned"] = time.time(), False
+        return await _run_or_report(handler, event, data)
+
+
+async def _run_or_report(handler, event, data):
+    """Ошибка в обработчике раньше уходила только в журнал, и человек видел молчание. Теперь — ответ."""
+    try:
         return await handler(event, data)
+    except Exception as e:
+        if type(e).__name__ in ("SkipHandler", "CancelHandler"):
+            raise
+        log.exception("обработчик упал")
+        try:
+            text = "❌ " + friendly_error(e)
+            if is_guest(event.from_user.id):
+                text = text.replace("\nПодробности — /log", "").replace(". Подробности — /log", ".")
+            if isinstance(event, CallbackQuery):
+                await event.answer(text[:190], show_alert=True)
+            elif isinstance(event, Message):
+                await event.answer(text)
+        except Exception:
+            pass
 
 
 async def _guest_gate(event) -> bool:
@@ -2418,12 +2438,21 @@ def describe_over(over: dict) -> str:
     return "\n🎯 Для этого видео: " + ", ".join(bits)
 
 
-async def enqueue(m: Message, job: dict, uid: int | None = None):
+async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
     uid = uid or m.from_user.id
     pos = queue.qsize() + (1 if STATE["busy"] else 0)
-    status = await m.answer(
-        "📥 Принял! " + (f"В очереди: {pos}." if pos else "Начинаю…")
-        + describe_over(job.get("over") or {}) + "\n" + settings_text(uid))
+    if is_guest(uid):   # гостевое видео встаёт после всех видео владельца
+        pos = sum(1 for j in list(queue._queue) if not is_guest(j.get("uid"))) + \
+              sum(1 for j in list(queue._queue) if j.get("uid") == uid) + (1 if STATE["busy"] else 0)
+    text = ("📥 Принял! " + (f"В очереди: {pos}." if pos else "Начинаю…")
+            + describe_over(job.get("over") or {}) + ("" if is_guest(uid) else "\n" + settings_text(uid)))
+    if status:
+        try:
+            status = await status.edit_text(text)
+        except TelegramBadRequest:
+            status = await m.answer(text)
+    else:
+        status = await m.answer(text)
     job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id)
     job.setdefault("qid", uuid.uuid4().hex[:8])
     job.setdefault("added", time.time())
@@ -2495,24 +2524,25 @@ async def on_link(m: Message, bot: Bot):
     if len(urls) > 1:
         return await on_many_links(m, urls)
     url = urls[0]
+    uid, guest_user = m.from_user.id, is_guest(m.from_user.id)
+    log.info("ссылка от %s%s: %s", uid, " (гость)" if guest_user else "", url[:80])
     src = live.parse_source(url)
-    if is_guest(m.from_user.id) and src and (src["platform"] == "twitch" or "/live/" in url
-                                             or (src["platform"] == "youtube" and
-                                                 (await asyncio.to_thread(live.yt_resolve, url))[1]
-                                                 in ("live", "upcoming"))):
-        return await m.answer("🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл.")
+    live_msg = "🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл." if guest_user \
+        else "🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится)."
     if src and (src["platform"] == "twitch" or "/live/" in url):
         # ссылка на канал Twitch или на эфир YouTube — это стрим, а не готовое видео
-        await m.answer("🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится).")
-        return await start_live(m, bot, src)
+        await m.answer(live_msg)
+        return None if guest_user else await start_live(m, bot, src)
+    # проверки ссылки через YouTube идут до полуминуты — сразу отвечаем, чтобы бот не «молчал»
+    status = await m.answer("🔎 Смотрю ссылку…")
     if src and src["platform"] == "youtube":
-        vid, status = await asyncio.to_thread(live.yt_resolve, url)
-        if status in ("live", "upcoming"):
-            await m.answer("🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится).")
-            return await start_live(m, bot, src)
+        _, yst = await _lookup(live.yt_resolve, url, (None, "timeout"))
+        if yst in ("live", "upcoming"):
+            await status.edit_text(live_msg)
+            return None if guest_user else await start_live(m, bot, src)
     job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": parse_overrides(m.text),
-           "uid": m.from_user.id}
-    best = await asyncio.to_thread(best_quality, url)
+           "uid": uid}
+    best = await _lookup(best_quality, url, 0)
     if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
         key = uuid.uuid4().hex[:10]
         PENDING_LOWQ[key] = job
@@ -2520,10 +2550,23 @@ async def on_link(m: Message, bot: Bot):
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬇️ Всё равно качать", callback_data=f"lowq:go:{key}")],
             [InlineKeyboardButton(text="🔎 Поищу другую ссылку", callback_data=f"lowq:no:{key}")]])
-        return await m.answer(f"⚠️ По этой ссылке максимум {best}p — клипы выйдут мягкими.\n"
-                              "Лучше найди версию 720p/1080p или пришли фильм файлом (📎 → «Файл»).",
-                              reply_markup=kb)
-    await enqueue(m, job)
+        return await status.edit_text(f"⚠️ По этой ссылке максимум {best}p — клипы выйдут мягкими.\n"
+                                      "Лучше найди версию 720p/1080p или пришли фильм файлом (📎 → «Файл»).",
+                                      reply_markup=kb)
+    await enqueue(m, job, status=status)
+
+
+LOOKUP_TIMEOUT = 45   # с: проверка ссылки (эфир ли, какое качество) не должна держать ответ дольше
+
+
+async def _lookup(fn, url: str, default):
+    """yt-dlp иногда долго ждёт YouTube (проверка «не бот ли», медленная сеть). Не ждём дольше
+    LOOKUP_TIMEOUT: без ответа считаем, что проверка не удалась, и режем как обычное видео."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(fn, url), LOOKUP_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.warning("%s: нет ответа за %d с — пропускаю проверку (%s)", fn.__name__, LOOKUP_TIMEOUT, url[:80])
+        return default
 
 
 LOWQ_FILE = cfg.DATA_DIR / "pending_lowq.json"

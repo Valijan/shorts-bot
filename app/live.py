@@ -123,7 +123,8 @@ def _http(url: str, data: bytes | None = None, timeout: int = 20) -> str:
 def yt_resolve(url: str) -> tuple[str | None, str]:
     """(id идущего эфира или None, статус: live / offline / upcoming / ended / текст ошибки)."""
     from yt_dlp import YoutubeDL
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "socket_timeout": 15}
     if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
     try:
