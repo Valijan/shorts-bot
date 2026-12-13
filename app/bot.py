@@ -448,7 +448,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Теги кампании в вышедшие Shorts"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -787,92 +787,290 @@ async def set_ai_key(m: Message, key: str):
 
 
 
-# ---------- /campfix: дописать теги кампании в уже вышедшие игровые Shorts ----------
-CAMPFIX: dict[int, list] = {}
-
-
-def _game_shorts(days: int = 14) -> list[tuple[str, str]]:
-    """(id видео, название) — игровые Shorts из журнала публикаций за N дней (фильмы отсеиваем)."""
-    out, seen = [], set()
-    try:
-        lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return out
-    for ln in lines:
-        try:
-            x = json.loads(ln)
-        except ValueError:
-            continue
-        m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
-        t = x.get("title", "")
-        if (x.get("plat") != "yt" or not x.get("ok") or time.time() - x["ts"] > days * 86400
-                or re.search(r"(?i)часть \d|\| фильм|#фильм|#кино", t)):
-            continue
-        vid = m.group(1) if m else ""
-        if not vid:   # старые записи хранили ссылку на канал вместо видео — найдём id по названию
-            vid = _shorts_by_title().get(_tnorm(t), "")
-        if vid and vid not in seen:
-            seen.add(vid)
-            out.append((vid, t))
-    # плюс все остальные Shorts канала (выложенные вручную или до журнала) — по списку YouTube
-    for t_norm, vid in _shorts_by_title().items():
-        if vid not in seen:
-            seen.add(vid)
-            out.append((vid, _SHORTS_CACHE.get("titles", {}).get(vid, t_norm)))
-    return out
+# ---------- /campfix: проверить вышедшие игровые Shorts по условиям стримера и исправить ----------
+CAMPFIX: dict[int, dict] = {}
+CAMPFIX_PAGE = 8          # роликов на странице (у Telegram лимит ~100 кнопок на сообщение)
+CAMPFIX_DAYS = 60         # сколько дней журнала публикаций смотрим
+_MOVIE_T = re.compile(r"(?i)часть \d|\| фильм|#фильм|#кино")
+_GENERIC_T = {"моментсострима", "моментизфильма", "топ5моментов"}   # одинаковые названия — не дубли
 
 
 def _tnorm(t: str) -> str:
     return re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())[:40]
 
 
-_SHORTS_CACHE: dict = {}
+def _views_txt(v) -> str:
+    if v is None:
+        return ""
+    return f"{v / 1e6:.1f}M".replace(".0M", "M") if v >= 10 ** 6 else (
+        f"{v / 1e3:.1f}K".replace(".0K", "K") if v >= 1000 else str(v))
 
 
-def _shorts_by_title() -> dict:
-    """Название → id Shorts игрового канала (yt-dlp, без входа). Кэш на запуск."""
-    if "map" not in _SHORTS_CACHE:
-        mp = {}
+def _channel_shorts_list(limit: int = 200) -> tuple[list[dict], str]:
+    """Все Shorts игрового канала (новые первыми): [{id, title, views}], текст ошибки. Каждая копия отдельно —
+    раньше копии с одинаковым названием склеивались в одну, и копию с просмотрами нельзя было выбрать."""
+    try:
+        from yt_dlp import YoutubeDL
+        url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['game']['id']}/shorts"
+        with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": limit, "skip_download": True}) as y:
+            ents = y.extract_info(url, download=False).get("entries") or []
+        return [{"id": e["id"], "title": e.get("title") or e["id"],
+                 "views": e.get("view_count") if isinstance(e.get("view_count"), int) else None}
+                for e in ents if e.get("id")], ""
+    except Exception as e:
+        log.warning("shorts list: %s", e)
+        return [], str(e)[:120]
+
+
+def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
+    """Игровые Shorts для /campfix: весь список канала + ролики из журнала публикаций за N дней.
+    [{id, title, views, pub (время выкладки из журнала или 0), dup}], ошибка списка канала."""
+    chan, err = _channel_shorts_list()
+    by_title: dict[str, list[str]] = {}
+    for x in chan:
+        by_title.setdefault(_tnorm(x["title"]), []).append(x["id"])
+    items: dict[str, dict] = {x["id"]: {**x, "pub": 0.0} for x in chan if not _MOVIE_T.search(x["title"])}
+    try:
+        lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for ln in lines:
         try:
-            from yt_dlp import YoutubeDL
-            url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['game']['id']}/shorts"
-            with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 100, "skip_download": True}) as y:
-                for e in y.extract_info(url, download=False).get("entries") or []:
-                    if e.get("id"):
-                        mp.setdefault(_tnorm(e.get("title")), e["id"])
-                        _SHORTS_CACHE.setdefault("titles", {})[e["id"]] = e.get("title") or e["id"]
-        except Exception as e:
-            log.warning("shorts list: %s", e)
-        _SHORTS_CACHE["map"] = mp
-    return _SHORTS_CACHE["map"]
+            x = json.loads(ln)
+        except ValueError:
+            continue
+        t = x.get("title", "")
+        if x.get("plat") != "yt" or not x.get("ok") or _MOVIE_T.search(t):
+            continue
+        m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
+        # старые записи хранили ссылку на канал вместо видео — берём ВСЕ копии с таким названием
+        ids = [m.group(1)] if m else by_title.get(_tnorm(t), [])
+        for vid in ids:
+            ts = x.get("pub") or x.get("ts") or 0
+            it = items.get(vid)
+            if it is None:
+                if time.time() - (x.get("ts") or 0) > days * 86400:
+                    continue
+                it = items[vid] = {"id": vid, "title": t, "views": None, "pub": 0.0}
+            if ts and (not it["pub"] or ts < it["pub"]):
+                it["pub"] = ts
+    out = list(items.values())
+    cnt: dict[str, int] = {}
+    for it in out:
+        k = _tnorm(it["title"])
+        cnt[k] = cnt.get(k, 0) + 1
+    for it in out:
+        k = _tnorm(it["title"])
+        it["dup"] = cnt[k] > 1 and len(k) >= 8 and k not in _GENERIC_T and not re.fullmatch(r"часть\d+", k)
+    return out, err
 
 
 @router.message(Command("campfix"))
 async def campfix_cmd(m: Message):
-    """Шаг 1 — чей это стрим: у каждого стримера свои теги (раньше бралась «включённая» кампания для всех)."""
+    """Шаг 1 — чей это стрим: у каждого стримера свои теги."""
     camps = get_camps(m.from_user.id)
     if not camps:
         return await m.answer("Кампаний нет — добавь в /campaigns.")
     rows = [[InlineKeyboardButton(text=f"💰 {c['name']}: {c.get('tags', '')}", callback_data=f"campfix:c:{cid}")]
             for cid, c in camps.items()]
-    await m.answer("🏷 Чьи клипы правим? Выбери стримера — покажу его ролики без его тегов.",
+    await m.answer("🏷 Чьи ролики проверить? Выбери стримера — проверю все его Shorts по всем его условиям "
+                   "и предложу исправить то, из-за чего не заплатят.",
                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 def _campfix_view(uid: int):
     d = CAMPFIX[uid]
     names = {cid: c["name"] for cid, c in get_camps(uid).items()}
+    items, page = d["items"], d["page"]
+    pages = max(1, -(-len(items) // CAMPFIX_PAGE))
+    page = d["page"] = min(max(0, page), pages - 1)
     rows = []
-    for i, (_, t, on, own) in enumerate(d["items"]):
-        who = f" · сейчас: {names.get(own, own)}" if own else ""
-        rows.append([InlineKeyboardButton(text=("✅ " if on else "⬜ ") + t[:34] + who, callback_data=f"campfix:t:{i}")])
-    rows.append([InlineKeyboardButton(text=f"🏷 Применить ({sum(1 for x in d['items'] if x[2])})",
+    for i in range(page * CAMPFIX_PAGE, min(len(items), (page + 1) * CAMPFIX_PAGE)):
+        it = items[i]
+        own = it["own"]
+        who = "" if not own else (" · уже его" if own == d["cid"] else f" · {names.get(own, own)}")
+        vw = _views_txt(it["views"])
+        text = (("✅ " if it["on"] else "⬜ ") + (f"{vw}👁 " if vw else "") + ("⚠️" if it["dup"] else "")
+                + (re.sub(r"\s*#\S+", "", it["title"]).strip() or it["title"])[:30] + who)
+        rows.append([InlineKeyboardButton(text=text, callback_data=f"campfix:t:{i}")])
+    if pages > 1:
+        rows.append([InlineKeyboardButton(text="◀️", callback_data=f"campfix:p:{page - 1}"),
+                     InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data=f"campfix:p:{page}"),
+                     InlineKeyboardButton(text="▶️", callback_data=f"campfix:p:{page + 1}")])
+    rows.append([InlineKeyboardButton(text=f"🏷 Применить ({sum(1 for x in items if x['on'])})",
                                       callback_data="campfix:go"),
                  InlineKeyboardButton(text="✖️ Отмена", callback_data="campfix:no")])
-    return (f"🏷 <b>{html.escape(d['name'])}</b>: отмеченные ролики станут ЕГО — в названии и описании будут "
+    his = sum(1 for x in items if x["own"] == d["cid"])
+    dups = sum(1 for x in items if x["dup"])
+    text = (f"🏷 <b>{html.escape(d['name'])}</b>: отмеченные ролики станут ЕГО — в названии и описании будут "
             f"<b>{html.escape(d['tags'])}</b>, а теги других стримеров уберу.\n"
-            "Отметь только ролики с его стримов. «сейчас: …» — к кому ролик привязан сейчас.",
-            InlineKeyboardMarkup(inline_keyboard=rows))
+            f"Роликов: {len(items)}, уже его: {his}. Сверху — ещё не его, новые первыми.\n"
+            "👁 — просмотры, «· имя» — к кому ролик привязан сейчас.")
+    if dups:
+        text += ("\n⚠️ — у ролика есть копия с тем же названием. Стример платит за клип один раз: "
+                 "отмечай копию с бо́льшими просмотрами, лишнюю удали в Studio.")
+    if d.get("err"):
+        text += f"\n❗ Список канала не открылся ({html.escape(d['err'])}) — показываю только журнал бота."
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _camp_rules_line(c: dict) -> str:
+    """Условия кампании одной строкой — что бот проверяет у каждого ролика."""
+    from . import earn
+    req = earn.camp_req(c)
+    bits = []
+    if req["tags"]:
+        bits.append("теги " + " ".join(req["tags"]) + " в названии и описании")
+    if req.get("nick_in_title"):
+        bits.append("ник в названии")
+    if req.get("desc_line"):
+        bits.append(f"строка в описании «{req['desc_line'][:50]}»")
+    if req["min_len"]:
+        bits.append(f"от {req['min_len']} с")
+    if req.get("max_len"):
+        bits.append(f"до {req['max_len']} с")
+    if req.get("platforms"):
+        bits.append("площадки: " + ", ".join(req["platforms"]))
+    bits.append("без чужих тегов и повторов")
+    bits.append(f"просмотры считают {earn.window_days(c)} дн")
+    out = "📋 Условия: " + "; ".join(bits) + "."
+    if req.get("other"):
+        out += "\n✋ Бот не проверит, глянь сам: " + req["other"]
+    return out
+
+
+async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
+    """Шаг 2 — проверить ВСЕ ролики стримера по ВСЕМ его условиям и предложить исправить то, что
+    исправляется правкой названия/описания. Остальное — список, что сделать руками."""
+    from . import earn
+    camps = get_camps(uid)
+    camp = camps[cid]
+    if "req" not in camp and (camp.get("raw") or camp.get("rules")):   # кампания до разбора условий — перечитать
+        camp["req"] = await asyncio.to_thread(ai.campaign_rules, camp.get("raw") or camp.get("rules"))
+        save_camps(uid, camps)
+    await _safe_edit(c.message, f"🔍 {html.escape(camp['name'])}: собираю ролики канала…")
+    own = earn.owners()
+    vids, err = await asyncio.to_thread(_game_shorts)
+    tags = (camp.get("tags") or "").split()
+    cand = [v for v in vids if own.get(v["id"], {}).get("camp") == cid or
+            any(earn._has(t, v["title"]) for t in tags)]
+    rows_nav = [[InlineKeyboardButton(text="🏷 Привязать другие ролики", callback_data="campfix:l"),
+                 InlineKeyboardButton(text="✖️ Закрыть", callback_data="campfix:no")]]
+    CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "mid": c.message.message_id,
+                    "fix": [], "old": []}
+    head = f"🔍 <b>{html.escape(camp['name'])}</b>\n{html.escape(_camp_rules_line(camp))}\n"
+    if err:
+        head += f"❗ Список канала не открылся ({html.escape(err)}) — проверяю только журнал бота.\n"
+    if not cand:
+        return await c.message.edit_text(head + "\nРоликов этого стримера не нашёл. Привяжи их вручную 👇",
+                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
+    ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
+    for n, v in enumerate(cand, 1):
+        if n == 1 or n % 3 == 0:
+            await _safe_edit(c.message, f"🔍 {html.escape(camp['name'])}: проверяю ролик {n}/{len(cand)}…")
+        try:
+            i = await asyncio.to_thread(earn._info, v["id"])
+        except Exception as e:
+            gone += 1
+            log.info("campfix check %s: %s", v["id"], str(e)[:100])
+            continue
+        chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
+        hand.update(chk["hand"])
+        item = {"id": v["id"], "title": i["title"] or v["title"], "pub": v["pub"] or i.get("ts") or 0,
+                "why": chk["fix"] + chk["manual"]}
+        if chk["fix"]:
+            (old if chk["closed"] else fix).append(item)
+        if chk["manual"]:
+            manual.append(item)
+        if not chk["fix"] and not chk["manual"]:
+            ok += 1
+    d = CAMPFIX[uid]
+    req = earn.camp_req(camp)
+    d.update(fix=fix, old=old, nick=(req.get("nick") or (camp.get("label") or "").split(":")[-1]).strip()
+             if req.get("nick_in_title") else "", line=(req.get("desc_line") or "").strip())
+    lines = [head.rstrip(), f"✅ Всё выполнено: {ok} из {len(cand)}"]
+
+    def _lst(xs):
+        return "\n".join(f"• <a href='https://youtube.com/shorts/{x['id']}'>{html.escape(x['title'][:40])}</a> — "
+                         f"{html.escape('; '.join(x['why']))}" for x in xs[:12]) + \
+            (f"\n…и ещё {len(xs) - 12}" if len(xs) > 12 else "")
+    if fix:
+        lines.append(f"🛠 Исправлю правкой названия и описания ({len(fix)}):\n" + _lst(fix))
+    if old:
+        lines.append(f"⌛ Окно учёта уже закрыто, правка денег не добавит ({len(old)}) — по умолчанию не трогаю.")
+    only_manual = [x for x in manual if x not in fix and x not in old]
+    if manual:
+        lines.append(f"✋ Правкой текста не исправить ({len(manual)}) — перережь клип или удали лишнюю копию:\n"
+                     + _lst(only_manual or manual))
+    if hand:
+        lines.append("👀 Проверь глазами в ролике: " + ", ".join(sorted(hand)) + ".")
+    if gone:
+        lines.append(f"❔ Не открылись (удалены или скрыты): {gone}")
+    text = "\n\n".join(lines)
+    if len(text) > 4000:
+        text = text[:3990].rsplit("\n", 1)[0] + "\n…"
+    kb = []
+    if fix:
+        kb.append([InlineKeyboardButton(text=f"🛠 Исправить {len(fix)}", callback_data="campfix:fx")])
+    if old:
+        kb.append([InlineKeyboardButton(text=f"🛠 Исправить и старые ({len(fix) + len(old)})",
+                                        callback_data="campfix:fa")])
+    await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb + rows_nav),
+                              disable_web_page_preview=True)
+
+
+async def _campfix_list(c: CallbackQuery, uid: int, cid: str):
+    """Ручная привязка: весь список Shorts канала, отметить ролики этого стримера."""
+    camp = get_camps(uid)[cid]
+    await _safe_edit(c.message, f"🏷 {html.escape(camp['name'])}: загружаю список Shorts канала…")
+    from . import earn
+    own = earn.owners()
+    vids, err = await asyncio.to_thread(_game_shorts)   # yt-dlp — в потоке, чтобы бот не замирал
+    if not vids:
+        CAMPFIX.pop(uid, None)
+        return await _safe_edit(c.message, "Игровых Shorts не нашёл: ни на канале, ни в журнале бота за "
+                                           f"{CAMPFIX_DAYS} дней." + (f"\n❗ {html.escape(err)}" if err else ""))
+    items = [{**v, "on": False, "own": own.get(v["id"], {}).get("camp", "")} for v in vids]
+    items.sort(key=lambda x: x["own"] == cid)   # ещё не его — сверху (порядок внутри групп сохраняется)
+    CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "items": items,
+                    "page": 0, "err": err, "mid": c.message.message_id}
+    text, kb = _campfix_view(uid)
+    await c.message.edit_text(text, reply_markup=kb)
+
+
+async def _campfix_apply(c: CallbackQuery, uid: int, d: dict, sel: list[dict]):
+    """Правка в Studio: теги этого стримера (и ник/строка, если требуют), чужие теги — убрать."""
+    msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю {len(sel)} ролик(ов)…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    mine = {w.lower() for w in d["tags"].split()} | {"#shorts"}   # общие теги и #shorts чужими не считаем
+    others = [t for cid2, c2 in get_camps(uid).items() if cid2 != d["cid"] for t in (c2.get("tags") or "").split()
+              if t.lower() not in mine]
+    res = await asyncio.to_thread(ytupload.set_campaign_tags, [x["id"] for x in sel], d["tags"], others, "game",
+                                  prog, d.get("nick", ""), d.get("line", ""))
+    done = set(res["done"]) | set(res["skipped"])
+    with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
+        for x in sel:
+            if x["id"] in done:   # pub — когда ролик вышел: от него считают окно оплаты, а не от правки
+                f.write(json.dumps({"ts": time.time(), "pub": x.get("pub") or None, "plat": "yt",
+                                    "title": x["title"], "ok": True, "url": f"https://youtube.com/shorts/{x['id']}",
+                                    "camp": d["cid"], "fixed": True}, ensure_ascii=False) + "\n")
+    title = {x["id"]: x["title"] for x in sel}
+    text = f"🏷 {html.escape(d['name'])}: исправил {len(res['done'])}, уже были в порядке {len(res['skipped'])}."
+    if res["failed"]:
+        text += "\n❌ Не вышло:\n" + "\n".join(f"• {html.escape(title.get(k, k)[:40])}: {html.escape(v)}"
+                                              for k, v in res["failed"].items())
+        text += "\nПовтори /campfix — бот снова проверит и предложит исправить оставшиеся."
+    twins = {}
+    for x in sel:
+        if x.get("dup") and x["id"] in done:
+            twins.setdefault(_tnorm(x["title"]), []).append(x["title"])
+    twins = [v[0] for v in twins.values() if len(v) > 1]
+    if twins:
+        text += ("\n⚠️ Привязал несколько копий одного клипа: " + "; ".join(html.escape(t[:30]) for t in twins)
+                 + ". Заплатят за одну — лишние удали в Studio.")
+    text += "\nСписок ссылок для оплаты — /campaigns → 📄."
+    await _safe_edit(msg, text[:4000])
 
 
 @router.callback_query(F.data.startswith("campfix:"))
@@ -880,47 +1078,48 @@ async def campfix_cb(c: CallbackQuery):
     uid = c.from_user.id
     if c.data.startswith("campfix:c:"):
         cid = c.data.split(":", 2)[2]
-        camp = get_camps(uid).get(cid)
-        if not camp:
+        if not get_camps(uid).get(cid):
             return await c.answer("Кампания не найдена", show_alert=True)
-        from . import earn
-        own = earn.owners()
-        _SHORTS_CACHE.clear()   # свежий список канала
-        vids = _game_shorts(days=60)
-        if not vids:
-            return await c.message.edit_text("За 2 недели игровых Shorts в журнале нет.")
-        CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""),
-                        "items": [[v, t, False, own.get(v, {}).get("camp", "")] for v, t in vids]}
+        await c.answer()
+        return await _campfix_check(c, uid, cid)
+    d = CAMPFIX.get(uid)
+    if not d or d.get("mid") != c.message.message_id:   # бот перезапускался или это старый список
+        await c.answer()
+        return await _safe_edit(c.message, "Этот список устарел — набери /campfix заново.")
+    if c.data == "campfix:l":
+        await c.answer()
+        return await _campfix_list(c, uid, d["cid"])
+    if c.data in ("campfix:fx", "campfix:fa"):
+        CAMPFIX.pop(uid, None)
+        await c.answer()
+        return await _campfix_apply(c, uid, d, d.get("fix", []) + (d.get("old", []) if c.data == "campfix:fa" else []))
+    if c.data.startswith("campfix:p:") and "items" in d:
+        d["page"] = int(c.data.split(":")[2])
+        text, kb = _campfix_view(uid)
+        await c.answer()
+        try:
+            await c.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:   # нажали на номер страницы — ничего не изменилось
+            pass
+        return
+    if c.data.startswith("campfix:t:") and "items" in d:
+        i = int(c.data.split(":")[2])
+        if not 0 <= i < len(d["items"]):
+            return await c.answer()
+        it = d["items"][i]
+        it["on"] = not it["on"]
+        twin = it["on"] and it["dup"] and any(x is not it and x["on"] and _tnorm(x["title"]) == _tnorm(it["title"])
+                                              for x in d["items"])
+        await c.answer("⚠️ Копия этого клипа уже отмечена — за дубль не заплатят" if twin else "",
+                       show_alert=twin)
         text, kb = _campfix_view(uid)
         return await c.message.edit_text(text, reply_markup=kb)
-    if c.data.startswith("campfix:t:") and uid in CAMPFIX:
-        it = CAMPFIX[uid]["items"][int(c.data.split(":")[2])]   # [id, название, отмечен, чей сейчас]
-        it[2] = not it[2]
-        text, kb = _campfix_view(uid)
-        return await c.message.edit_text(text, reply_markup=kb)
-    d = CAMPFIX.pop(uid, None)
-    vids = [(v, t) for v, t, on, _ in (d or {}).get("items", []) if on]
-    if c.data.endswith("no") or not vids:
-        return await c.message.edit_text("Отменено." if c.data.endswith("no") else "Ничего не отмечено.")
-    msg = await c.message.edit_text(f"🏷 Открываю Studio, правлю {len(vids)} ролик(ов)…")
-    loop = asyncio.get_running_loop()
-    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
-    mine = {w.lower() for w in d["tags"].split()} | {"#shorts"}   # общие теги и #shorts чужими не считаем
-    others = [t for cid2, c2 in get_camps(uid).items() if cid2 != d["cid"] for t in (c2.get("tags") or "").split()
-              if t.lower() not in mine]
-    res = await asyncio.to_thread(ytupload.set_campaign_tags, [v for v, _ in vids], d["tags"], others, "game", prog)
-    done = set(res["done"]) | set(res["skipped"])
-    with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:   # в отчёт кампании (кнопка 📄)
-        for v, t in vids:   # и чтобы /campfix больше их не предлагал
-            if v in done:
-                f.write(json.dumps({"ts": time.time(), "plat": "yt", "title": t, "ok": True,
-                                    "url": f"https://youtube.com/shorts/{v}", "camp": d["cid"],
-                                    "fixed": True}, ensure_ascii=False) + "\n")
-    text = f"🏷 {html.escape(d['name'])}: исправил {len(res['done'])}, уже были в порядке {len(res['skipped'])}."
-    if res["failed"]:
-        text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in res["failed"].items())
-    text += "\nСписок ссылок для оплаты — /campaigns → 📄."
-    await _safe_edit(msg, text[:4000])
+    CAMPFIX.pop(uid, None)
+    sel = [x for x in d.get("items", []) if x["on"]]
+    await c.answer()
+    if c.data.endswith("no") or not sel:
+        return await c.message.edit_text("Закрыто." if c.data.endswith("no") else "Ничего не отмечено.")
+    await _campfix_apply(c, uid, d, sel)
 
 
 # ---------- 💵 заработок по кампаниям ----------

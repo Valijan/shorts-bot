@@ -376,17 +376,22 @@ def _strip_tags(text: str, tags: list[str]) -> str:
     return text
 
 
-def retag(title: str, desc: str, add: str, remove: list[str]) -> tuple[str, str]:
+def retag(title: str, desc: str, add: str, remove: list[str], nick: str = "", line: str = "") -> tuple[str, str]:
     """Название и описание с тегами одной кампании: свои — в конце (в названии перед #shorts),
-    чужие — убраны. Не влезает в 100 символов — режем текст, а не теги."""
+    чужие — убраны. Не влезает в 100 символов — режем текст, а не теги.
+    nick — ник стримера в название (если кампания требует), line — обязательная строка в начало описания."""
     words = add.split()
     core = re.sub(r"\s*#shorts\b", "", _strip_tags(title, remove + words), flags=re.I).strip()
+    if nick and nick.lower() not in title.lower():
+        words = [f"| {nick}"] + words
     tail = " ".join(words + ["#shorts"])
     room = 100 - len(tail) - 1
     if len(core) > room:
         core = core[:max(10, room - 1)].rstrip(" |,.") + "…"
     new_t = f"{core} {tail}".strip()[:100]
-    body = re.sub(r"\n{3,}", "\n\n", _strip_tags(desc, remove + words)).strip()
+    body = re.sub(r"\n{3,}", "\n\n", _strip_tags(desc, remove + add.split())).strip()
+    if line and line.lower() not in body.lower():
+        body = f"{line}\n\n{body}".strip()
     return new_t, (body + "\n\n" + add).strip()[:4900]
 
 
@@ -419,7 +424,7 @@ def _delete_video(page, vid: str) -> bool:
 
 
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
-                      progress=None) -> dict:
+                      progress=None, nick: str = "", line: str = "") -> dict:
     """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
     теги ДРУГИХ стримеров — убрать (чужие теги на видео = нарушение условий обоих).
     {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}}"""
@@ -442,7 +447,7 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
                     page.wait_for_timeout(2000)
                     cur_d = (dbox.inner_text(timeout=5000) or "").strip()
                     cur_t = (tbox.inner_text(timeout=5000) or "").strip()
-                    new_t, new_d = retag(cur_t, cur_d, add, remove)
+                    new_t, new_d = retag(cur_t, cur_d, add, remove, nick, line)
                     if new_t == cur_t and new_d == cur_d:
                         out["skipped"].append(vid)
                         continue
@@ -463,6 +468,8 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
                         raise RuntimeError("после сохранения тегов нет в названии или описании")
                     if any(re.search(r"(?i)" + re.escape(t) + r"(?![\w])", got) for t in remove):
                         raise RuntimeError("после сохранения остались чужие теги")
+                    if (nick and nick.lower() not in got) or (line and line.lower() not in got):
+                        raise RuntimeError("после сохранения нет ника или обязательной строки")
                     out["done"].append(vid)
                 except Exception as e:
                     out["failed"][vid] = str(e)[:150]

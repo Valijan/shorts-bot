@@ -2,8 +2,8 @@
 
 Для каждого опубликованного ролика кампании (журнал публикаций) бот берёт с YouTube просмотры,
 длину, название и описание и проверяет условия заказчика:
-  • теги кампании в названии и в описании («под видео»);
-  • длина не меньше минимальной;
+  • теги кампании в названии и в описании («под видео»), ник в названии и строка в описании, если их требуют;
+  • нет тегов других стримеров; длина в рамках условий; YouTube в списке площадок; не повтор;
   • ник стримера на видео (ставит сам бот при монтаже; у роликов, исправленных через /campfix, — «проверь сам»);
   • окно учёта: просмотры засчитываются N дней с выпуска — после окна берём последний замер в окне.
 Выплата — по ставкам кампании (наибольший порог, не выше набранных просмотров).
@@ -75,15 +75,20 @@ def owners() -> dict:
         lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError:
         return own
+    first: dict[str, float] = {}   # когда ролик вышел: самая ранняя запись о нём (а не время правки /campfix)
     for ln in lines:
         try:
             x = json.loads(ln)
         except ValueError:
             continue
         m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
-        if m and "camp" in x and x.get("ok"):
-            own[m.group(1)] = {"camp": x["camp"], "ts": own.get(m.group(1), {}).get("ts", x["ts"]),
-                               "fixed": bool(x.get("fixed")), "title": x.get("title", "")}
+        if not (m and x.get("ok")):
+            continue
+        vid, ts = m.group(1), x.get("pub") or x.get("ts") or time.time()
+        first[vid] = min(first.get(vid, ts), ts)
+        if "camp" in x:
+            own[vid] = {"camp": x["camp"], "ts": first[vid],
+                        "fixed": bool(x.get("fixed")), "title": x.get("title", "")}
     return own
 
 
@@ -135,6 +140,59 @@ def detect_camp(i: dict, camps: dict, own: dict | None) -> str:
     return best or (own or {}).get("camp", "")
 
 
+def camp_req(c: dict) -> dict:
+    """Требования кампании к ролику: разобранные из объявления (req) + теги и длина из карточки."""
+    req = dict(c.get("req") or {})
+    req["min_len"] = int(c.get("min_len") or req.get("min_len") or 0)
+    req["tags"] = (c.get("tags") or "").split()
+    return req
+
+
+def check(i: dict, cid: str, camps: dict, own: dict | None = None, dup: bool = False) -> dict:
+    """Все условия заказчика для одного ролика (i — данные с YouTube: title, desc, dur, ts).
+    fix — исправит правка названия/описания в Studio (/campfix), manual — правкой текста не исправить,
+    hand — проверить глазами (бот этого не видит), closed — окно учёта уже закрыто."""
+    c = camps[cid]
+    req = camp_req(c)
+    fix, manual, hand = [], [], []
+    tags = req["tags"]
+    miss_t = [t for t in tags if not _has(t, i["title"])]
+    miss_d = [t for t in tags if not _has(t, i["desc"])]
+    if miss_t:
+        fix.append("нет в названии: " + " ".join(miss_t))
+    if miss_d:
+        fix.append("нет в описании: " + " ".join(miss_d))
+    nick = (req.get("nick") or (c.get("label") or "").split(":")[-1]).strip()
+    if req.get("nick_in_title") and nick and nick.lower() not in i["title"].lower():
+        fix.append(f"нет ника {nick} в названии")
+    line = (req.get("desc_line") or "").strip()
+    if line and line.lower() not in i["desc"].lower():
+        fix.append("нет обязательной строки в описании")
+    mine = {x.lower() for x in tags} | {"#shorts"}
+    foreign = [c2["name"] for cid2, c2 in camps.items() if cid2 != cid and
+               any(_has(t, i["title"] + " " + i["desc"]) for t in (c2.get("tags") or "").split()
+                   if t.lower() not in mine)]
+    if foreign:
+        fix.append("чужие теги: " + ", ".join(foreign))
+    dur = i.get("dur") or 0
+    if req["min_len"] and dur and dur < req["min_len"]:
+        manual.append(f"короче {req['min_len']} с ({dur:.0f} с)")
+    if req.get("max_len") and dur and dur > req["max_len"]:
+        manual.append(f"длиннее {req['max_len']} с ({dur:.0f} с)")
+    plats = req.get("platforms") or []
+    if plats and "youtube" not in plats:
+        manual.append("за YouTube не платит (только " + ", ".join(plats) + ")")
+    if dup:
+        manual.append("повтор: такой же клип уже есть на канале")
+    if req.get("watermark", True) and ((own or {}).get("fixed") or not own):
+        hand.append("ник на видео")
+    if req.get("no_swear"):
+        hand.append("без мата")
+    pub = i.get("ts") or (own or {}).get("ts") or time.time()
+    return {"fix": fix, "manual": manual, "hand": hand,
+            "closed": (time.time() - pub) / 86400 > window_days(c), "age": (time.time() - pub) / 86400}
+
+
 def report(camps: dict, progress=None) -> tuple[str, int]:
     """Все Shorts игрового канала: просмотры каждого, чей ролик, выполнены ли условия, сколько он принёс.
     Возвращает (текст HTML, итого ₽)."""
@@ -174,7 +232,6 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             continue
         c = camps[cid]
         rates = parse_rates(c.get("rates") or c.get("raw") or "")
-        need_len = int(c.get("min_len") or (c.get("req") or {}).get("min_len") or 0)
         win = window_days(c)
         pub = i["ts"] or own.get(vid, {}).get("ts", time.time())
         age = (time.time() - pub) / 86400
@@ -182,21 +239,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         if age > win:   # окно закрыто — платят по просмотрам на N-й день (последний замер внутри окна)
             inside = [vv for t, vv in snap.get(vid, []) if t <= pub + win * 86400]
             views = max(inside) if inside else None
-        fails = []
-        tags = (c.get("tags") or "").split()
-        miss_t = [t for t in tags if not _has(t, i["title"])]
-        miss_d = [t for t in tags if not _has(t, i["desc"])]
-        if miss_t:
-            fails.append("нет в названии: " + " ".join(miss_t))
-        if miss_d:
-            fails.append("нет в описании: " + " ".join(miss_d))
-        foreign = [c2["name"] for cid2, c2 in camps.items() if cid2 != cid and
-                   any(_has(t, i["title"] + " " + i["desc"]) for t in (c2.get("tags") or "").split()
-                       if t.lower() not in {x.lower() for x in tags})]
-        if foreign:
-            fails.append("чужие теги: " + ", ".join(foreign))
-        if need_len and i["dur"] and i["dur"] < need_len:
-            fails.append(f"короче {need_len} с ({i['dur']:.0f} с)")
+        chk = check(i, cid, camps, own.get(vid), dup=seen_t[key] > 1 and "дубль" in link)
+        fails = chk["fix"] + chk["manual"]
         if views is None:
             money, vtxt = 0, f"{_n(i['views'])} просм., окно {win} дн закрыто — замеров в нём нет"
         else:
@@ -207,8 +251,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
         if fails:
             line += "\n    ⚠️ " + html.escape("; ".join(fails))
-        if own.get(vid, {}).get("fixed") or vid not in own:
-            line += "\n    ✋ ник на видео проверь сам"
+        if chk["hand"]:
+            line += "\n    ✋ проверь сам: " + ", ".join(chk["hand"])
         groups[cid].append(line)
     try:
         SNAP.write_text(json.dumps(snap), encoding="utf-8")
