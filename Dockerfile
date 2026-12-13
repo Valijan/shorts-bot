@@ -10,5 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && pip uninstall -y opencv-python opencv-contrib-python opencv-python-headless \
     && pip install --no-cache-dir "opencv-python-headless>=4.9,<5"
 COPY app ./app
+COPY models ./models
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
 CMD ["python", "-m", "app.bot"]

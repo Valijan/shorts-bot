@@ -21,6 +21,7 @@ exit /b 1
 echo Python 3.12 OK
 py -V:3.12 -c "import urllib.request;urllib.request.urlretrieve('https://raw.githubusercontent.com/Valijan/shorts-bot/main/windows/setup.py', r'%TEMP%\shorts_setup.py')"
 py -V:3.12 "%TEMP%\shorts_setup.py"
+del "%TEMP%\shorts_setup.py" >nul 2>&1
 pause
 exit /b 0
 :check

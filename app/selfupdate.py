@@ -36,7 +36,7 @@ def update() -> bool:
         print("обновление с GitHub на паузе (data/hold_update) — работаю на локальном коде")
         return False
     if (ROOT / ".git").exists() and shutil.which("git"):
-        r = subprocess.run(["git", "-C", str(ROOT), "pull", "-q"], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", str(ROOT), "pull", "-q"], capture_output=True, text=True, timeout=300)
         print("git pull:", r.returncode, r.stderr.strip()[:200])
         return r.returncode == 0
     try:
@@ -59,7 +59,10 @@ def update() -> bool:
                 dst.write_bytes(z.read(name))
     if (ROOT / "requirements.txt").read_bytes() != old_req:
         print("requirements.txt изменился — доустанавливаю библиотеки")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")])
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")],
+                           timeout=1800)
+        if r.returncode != 0:
+            print("⚠️ pip не доустановил библиотеки (код", r.returncode, ") — бот может не запуститься, см. лог выше")
     print("обновлено с GitHub")
     return True
 
@@ -68,13 +71,14 @@ def repair_cv2():
     """opencv-python и opencv-python-headless пишут в одну папку cv2; если версии разные
     (5.x от scenedetect), cv2 оказывается сломан — поиск лица и раскладка стрима не работают."""
     ok = subprocess.run([sys.executable, "-c", "import cv2; cv2.CascadeClassifier; cv2.FaceDetectorYN"],
-                        capture_output=True).returncode == 0
+                        capture_output=True, timeout=120).returncode == 0
     if ok:
         return
     print("cv2 сломан — переустанавливаю OpenCV 4.x")
     pip = [sys.executable, "-m", "pip"]
-    subprocess.run(pip + ["uninstall", "-y", "-q", "opencv-python", "opencv-python-headless"])
-    subprocess.run(pip + ["install", "-q", "--no-cache-dir", "opencv-python-headless>=4.9,<5", "opencv-python>=4.9,<5"])
+    subprocess.run(pip + ["uninstall", "-y", "-q", "opencv-python", "opencv-python-headless"], timeout=600)
+    subprocess.run(pip + ["install", "-q", "--no-cache-dir", "opencv-python-headless>=4.9,<5", "opencv-python>=4.9,<5"],
+                   timeout=1800)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
 
 from . import ai, chatmood, digest, fx, live, night, pipeline, safety, ytupload, outro
 from . import config as cfg
+from . import store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
@@ -154,10 +155,7 @@ PRESETS = {   # оформление игр/фильмов — общее с а�
 
 
 def load_all() -> dict:
-    try:
-        return json.loads(SETTINGS_FILE.read_text())
-    except Exception:
-        return {}
+    return store.read_json(SETTINGS_FILE, {}) or {}
 
 
 def get_global() -> dict:
@@ -174,7 +172,7 @@ def set_setting(uid, key: str, value):
     data.setdefault(owner, {})[key] = value
     if key in ("review", "kino_review"):   # озвучка ИИ — один переключатель, где бы его ни нажали
         data[owner]["review"] = data[owner]["kino_review"] = value
-    SETTINGS_FILE.write_text(json.dumps(data))
+    store.write_json(SETTINGS_FILE, data)
 
 
 def _label(key, val):
@@ -260,14 +258,14 @@ def get_camps(uid) -> dict:
     if camps is None:  # первый запуск — сразу кладём Oneshot
         camps = {"oneshot": ONESHOT}
         data[f"camps:{uid}"] = camps
-        SETTINGS_FILE.write_text(json.dumps(data))
+        store.write_json(SETTINGS_FILE, data)
     return camps
 
 
 def save_camps(uid, camps: dict):
     data = load_all()
     data[f"camps:{uid}"] = camps
-    SETTINGS_FILE.write_text(json.dumps(data))
+    store.write_json(SETTINGS_FILE, data)
 
 
 def parse_campaign(text: str) -> dict:
@@ -428,7 +426,7 @@ def _lock_access():
 def _save_owners(ids):
     data = load_all()
     data.setdefault("_global", {})["owner_ids"] = sorted(ids)
-    SETTINGS_FILE.write_text(json.dumps(data))
+    store.write_json(SETTINGS_FILE, data)
 
 
 class AccessMiddleware(BaseMiddleware):
@@ -1364,11 +1362,12 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
     last = {"t": 0.0}
 
     def progress(m):
+        STATE["stage_t"] = time.time()   # иначе сторож (heartbeat) примет самопроверку за зависшую задачу
         if time.time() - last["t"] > 4:
             last["t"] = time.time()
             asyncio.run_coroutine_threadsafe(_safe_edit(status, m), loop)
 
-    STATE["busy"] = True
+    STATE.update(busy=True, stage_t=time.time())
     try:
         steps, files, d = await asyncio.to_thread(selftest.run, get_settings(uid), progress)
     finally:
@@ -1647,9 +1646,9 @@ async def _live_clip(bot: Bot, uid: int, chat: int, sess, path: Path, info: dict
     src = workdir / "source.mp4"
     shutil.move(str(path), src)
     if info.get("at") is not None:   # момент из уже прошедшей части эфира
-        head = f"⏪ <b>{ch}</b>: момент на {fmt_hms(info['at'])} эфира"
+        head = f"⏪ <b>{html.escape(ch)}</b>: момент на {fmt_hms(info['at'])} эфира"
     else:
-        head = f"🔴 <b>{ch}</b>: всплеск в чате"
+        head = f"🔴 <b>{html.escape(ch)}</b>: всплеск в чате"
     mood = chatmood.describe(info.get("mood"))
     status = await bot.send_message(chat, f"{head} — {info['users']} чел. за 10 с "
                                           f"(обычно ~{info['norm']:.0f})."
@@ -1781,7 +1780,7 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
     src = workdir / "source.mp4"
     shutil.move(str(path), src)
     mood = chatmood.describe(info.get("mood"))
-    status = await bot.send_message(chat, f"🌙 <b>{login}</b>: момент на {fmt_hms(info['at'])} эфира — "
+    status = await bot.send_message(chat, f"🌙 <b>{html.escape(login)}</b>: момент на {fmt_hms(info['at'])} эфира — "
                                           f"{info['users']} чел. за 10 с (обычно ~{info['norm']:.0f})."
                                           + (f"\n{html.escape(mood)}" if mood else "") + "\nВ очереди на монтаж…")
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
@@ -1803,8 +1802,33 @@ def clip_safety(r: dict, A: dict) -> dict:
     return safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
 
 
+PUB_KEYS = cfg.DATA_DIR / "yt-published-keys.json"   # {ключ клипа: {"url", "ts"}} — что уже выложено
+
+
+def clip_key(r: dict, A: dict, st: dict | None) -> str:
+    """Один и тот же клип одного видео (после перезапуска или повторной отправки) — один ключ.
+    Эфиры не ключуем: там у каждого куска свой файл и отсчёт с нуля."""
+    if st and st.get("_src_name"):
+        return ""
+    src = A.get("src_url") or (st or {}).get("_src_file") or ""
+    if not src:
+        return ""
+    return f"{src}|{r.get('content', 'auto')}|{round(float(r['start']))}|{round(float(r['end']))}"
+
+
+def note_published(key: str, url: str):
+    if not key:
+        return
+    def add(d):
+        d = {k: v for k, v in (d or {}).items() if time.time() - v.get("ts", 0) < 30 * 86400}
+        d[key] = {"url": url or "", "ts": time.time()}
+        return d
+    store.update_json(PUB_KEYS, add, {}, ensure_ascii=False)
+
+
 def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
-    """Кладёт клип в «исходящие» для YouTube: название, описание, проверка 18+."""
+    """Кладёт клип в «исходящие» для YouTube: название, описание, проверка 18+.
+    Тот же клип того же видео второй раз в исходящие не кладём (иначе после перезапуска — дубль)."""
     g = get_global()
     mode = g.get("yt_mode", "off")
     if mode == "off" or not ytupload.available():
@@ -1813,6 +1837,16 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         mode = "button"   # автопилот: каждый клип сначала тебе на проверку, даже если в /youtube стоит «сразу»
     OUTBOX.mkdir(parents=True, exist_ok=True)
     ytupload.cleanup_old(OUTBOX)
+    key = clip_key(r, A, st)
+    if key:
+        done = (store.read_json(PUB_KEYS, {}) or {}).get(key)
+        if done:   # этот клип уже выложен — второй раз не грузим (стримеры за повторы не платят)
+            r["yt_dup"] = done.get("url") or "уже на канале"
+            return None
+        for mf in OUTBOX.glob("*.json"):
+            old = store.read_json(mf, {}) or {}
+            if old.get("key") == key and (OUTBOX / f"{mf.stem}.mp4").exists():
+                return {"id": mf.stem, "mode": mode, **clip_safety(r, A)}
     cid = uuid.uuid4().hex[:10]
     shutil.copy(r["path"], OUTBOX / f"{cid}.mp4")
     if r.get("cover") and Path(r["cover"]).exists():   # обложка уйдёт на YouTube вместе с клипом
@@ -1840,7 +1874,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     if eff.get("camp_id") and content in pipeline.GAMES:
         title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
-            "content": content, "chan": chan}
+            "content": content, "chan": chan, "key": key}
     if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок
         meta["camp"] = eff["camp_id"]
         plats = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}
@@ -2020,7 +2054,7 @@ async def on_ytup(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ytno:"))
 async def on_ytno(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    for ext in ("mp4", "json"):
+    for ext in ("mp4", "json", "jpg"):
         (OUTBOX / f"{cid}.{ext}").unlink(missing_ok=True)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
@@ -2795,6 +2829,9 @@ async def worker(bot: Bot):
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")
             elif yt and yt["mode"] == "auto":
                 await ui.pub_enqueue(bot, yt["id"], chat)
+            if r.get("yt_dup"):
+                await bot.send_message(chat, "♻️ Этот клип уже выложен на YouTube — второй раз не загружаю: "
+                                             + html.escape(r["yt_dup"]), disable_web_page_preview=True)
 
         def on_clip_factory(st, A):
             def on_clip(r):
@@ -2847,8 +2884,10 @@ async def worker(bot: Bot):
                     await _do_top(s, sid, progress, send_clip, set_status)
                     continue
                 sent = [tuple(x) for x in job.get("sent", [])]
-                want = int(st.get("clips", 5)) - len(sent)
-                if sent and want <= 0:
+                total = int(st.get("clips", 5))
+                # 0 = «все клипы» (так же работает «По порядку»): после перезапуска режем остальное, а не бросаем
+                want = 0 if total == 0 else total - len(sent)
+                if sent and total and want <= 0:
                     await set_status("✅ Все клипы этого видео уже были готовы до перезапуска.", force=True)
                     continue
                 clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent)
@@ -2884,7 +2923,7 @@ async def worker(bot: Bot):
                     c["mood"] = md
                 await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                         on_clip_factory(st, A), cancelled)
-                await set_status(f"✅ Клип из эфира <b>{job['channel']}</b> готов.", force=True)
+                await set_status(f"✅ Клип из эфира <b>{html.escape(job['channel'])}</b> готов.", force=True)
             elif job["type"] == "digest":
                 await _do_digest(bot, job, progress, set_status)
             else:

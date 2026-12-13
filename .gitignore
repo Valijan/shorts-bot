@@ -3,3 +3,13 @@ data/
 __pycache__/
 # модель SFace (38 МБ) бот качает сам при первом запуске (outro._recognizer)
 models/face_sface.onnx
+# никогда не в публичный репозиторий: логи, окружение, куки, копии настроек
+*.log
+venv/
+ffmpeg/
+fonts/
+*cookies*
+.env.*
+!.env.example
+*.tmp
+*.bak
