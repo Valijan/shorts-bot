@@ -83,7 +83,7 @@ SETTINGS_FILE = cfg.DATA_DIR / "settings.json"
 DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "confirm": "off",
             "subs": "orig", "mode": "auto", "sub_color": "yellow", "sub_size": "m",
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
-            "pubtext": "on", "mark": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
+            "pubtext": "on", "mark": "", "mark_kino": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
             "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on", "subfix": "on",
             "quality": "auto"}
@@ -602,14 +602,25 @@ async def my_id(m: Message):
 async def watermark(m: Message):
     arg = (m.text or "").split(maxsplit=1)[1:] or [""]
     val = arg[0].strip()[:40]
+    key, what = "mark", "Ник на игровых клипах"
+    if val.lower().split(maxsplit=1)[:1] in (["kino"], ["кино"]):   # /watermark kino @канал — знак только для фильмов
+        key, what = "mark_kino", "Знак на клипах фильмов"
+        val = val.split(maxsplit=1)[1].strip() if len(val.split(maxsplit=1)) > 1 else ""
+        if not val:
+            cur = get_settings(m.from_user.id).get("mark_kino") or "нет"
+            return await m.answer(f"{what}: {html.escape(cur)}\nПример: <code>/watermark kino @мойканал</code>\n"
+                                  "Убрать: <code>/watermark kino off</code>")
     if val.lower() in ("off", "нет", "выкл", "-"):
         val = ""
     if not val and len((m.text or "").split()) == 1:
-        cur = get_settings(m.from_user.id)["mark"] or "нет"
-        return await m.answer(f"Сейчас: {html.escape(cur)}\nПример: <code>/watermark @mychannel</code>\n"
-                              "Убрать: <code>/watermark off</code>")
-    set_setting(m.from_user.id, "mark", val)
-    await m.answer(f"✅ Ник на видео: {html.escape(val) or 'убран'}")
+        s = get_settings(m.from_user.id)
+        return await m.answer(f"Ник на игровых клипах: {html.escape(s['mark'] or 'нет')}\n"
+                              f"Знак на фильмах: {html.escape(s.get('mark_kino') or 'нет')}\n"
+                              "Пример: <code>/watermark @mychannel</code> · <code>/watermark kino @мойканал</code>\n"
+                              "Убрать: <code>/watermark off</code> · <code>/watermark kino off</code>\n"
+                              "Ник стримера на фильмы не ставится никогда.")
+    set_setting(m.from_user.id, key, val)
+    await m.answer(f"✅ {what}: {html.escape(val) or 'убран'}")
 
 
 @router.message(Command("campaigns"))

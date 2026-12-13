@@ -735,8 +735,10 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         lay = None if movie else _game_layout(raw, c, info, st)
         style = style_of(st, lay)
         if movie:
+            # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
             style.update(movie=True, res_h=MOVIE_H, movie_hook=c.get("hook", ""),
-                         part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "")
+                         part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
+                         mark=st.get("mark_kino", ""), camp="")
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
                        style=style, labels=c.get("labels"))
