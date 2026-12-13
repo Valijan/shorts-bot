@@ -923,6 +923,54 @@ def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
         return "auto"
 
 
+def offtopic(items: list[dict], progress=None) -> tuple[dict, bool]:
+    """Ролики игрового канала, которые не подходят ему по теме: {id: что это}, смотрел ли ИИ.
+    Сначала название (фильм/сериал — сразу мимо, MLBB/PUBG — подходит), остальное — ИИ по обложкам
+    пачками по 8. Без ИИ — только по названию. Сомнительное ИИ не помечает: удаление не вернуть."""
+    import base64
+    import urllib.request
+
+    out, unsure = {}, []
+    for it in items:
+        g = title_guess(it.get("title", ""))
+        if g == "movie":
+            out[it["id"]] = "фильм или сериал"
+        elif not g:
+            unsure.append(it)
+    if not cfg.LLM_ON or not unsure:
+        return out, cfg.LLM_ON
+
+    def thumb(vid):
+        try:
+            with urllib.request.urlopen(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", timeout=20) as r:
+                return r.read()
+        except Exception:
+            return b""
+    for n in range(0, len(unsure), 8):
+        part = unsure[n:n + 8]
+        progress and progress(f"🧹 ИИ смотрит обложки: {min(n + 8, len(unsure))}/{len(unsure)}…")
+        blocks = []
+        for i, it in enumerate(part):
+            blocks.append({"type": "text", "text": f"Ролик {i}: «{it.get('title', '')[:100]}»"})
+            img = thumb(it["id"])
+            if img:
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                           "data": base64.b64encode(img).decode()}})
+        blocks.append({"type": "text", "text": """Это Shorts с YouTube-канала игровых нарезок: клипы из игр
+(Mobile Legends, PUBG Mobile, GTA и любые другие видеоигры, стримы игр с веб-камерой стримера).
+Какие ролики НЕ по теме канала: фильм или сериал с актёрами, мультфильм, влог, еда, музыка, животные,
+реальная жизнь без игры. Игра, кат-сцена игры, стример за игрой — по теме. Не уверен — считай по теме.
+Ответь ТОЛЬКО JSON: {"off": {"номер ролика": "что это, 2-4 слова"}} — только ролики не по теме, остальные не пиши."""})
+        try:
+            d = (_json(llm(blocks, 400)) or {}).get("off") or {}
+            for k, why in d.items():
+                if str(k).isdigit() and int(k) < len(part):
+                    out[part[int(k)]["id"]] = str(why)[:40] or "не по теме"
+        except Exception as e:
+            log.warning("offtopic: %s", e)
+    return out, True
+
+
 def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
     """ИИ смотрит кадры в самые яркие секунды и находит баннеры килов на экране."""
     import base64

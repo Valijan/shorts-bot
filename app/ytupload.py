@@ -478,6 +478,35 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
     return out
 
 
+def delete_videos(video_ids: list[str], chan: str = "game", progress=None) -> dict:
+    """Удалить ролики канала навсегда через Studio. {'done': [...], 'failed': {id: причина}}.
+    Вызывать только после явного подтверждения владельца: вернуть нельзя."""
+    from playwright.sync_api import sync_playwright
+    out = {"done": [], "failed": {}}
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            for n, vid in enumerate(video_ids, 1):
+                progress and progress(f"🗑 Studio: удаляю {n}/{len(video_ids)}…")
+                try:
+                    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+                    if "accounts.google.com" in page.url:
+                        raise RuntimeError("не выполнен вход")
+                    if _delete_video(page, vid):
+                        out["done"].append(vid)
+                    else:
+                        out["failed"][vid] = "Studio не дала удалить (кнопки не нашлись или ролик остался)"
+                except Exception as e:
+                    out["failed"][vid] = str(e)[:150]
+        finally:
+            ctx.close()
+    with (cfg.DATA_DIR / "deleted.jsonl").open("a", encoding="utf-8") as f:
+        for vid in out["done"]:
+            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": "campfix: не по теме"}) + "\n")
+    return out
+
+
 def verify_msg(chan: str) -> str:
     return (f"Google просит подтвердить личность для канала «{_chan(chan)['name']}». Загрузки на этот канал "
             "поставлены на паузу, чтобы не злить YouTube. Нажми «🔑 Войти» для этого канала: на ПК откроется окно "

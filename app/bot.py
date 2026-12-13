@@ -869,12 +869,15 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
 async def campfix_cmd(m: Message):
     """Шаг 1 — чей это стрим: у каждого стримера свои теги."""
     camps = get_camps(m.from_user.id)
+    rows0 = [[InlineKeyboardButton(text="🧹 Ролики не по теме канала", callback_data="campfix:off")]]
     if not camps:
-        return await m.answer("Кампаний нет — добавь в /campaigns.")
+        return await m.answer("Кампаний нет — добавь в /campaigns. Проверить канал на ролики не по теме можно и так.",
+                              reply_markup=InlineKeyboardMarkup(inline_keyboard=rows0))
     rows = [[InlineKeyboardButton(text=f"💰 {c['name']}: {c.get('tags', '')}", callback_data=f"campfix:c:{cid}")]
             for cid, c in camps.items()]
+    rows.append([InlineKeyboardButton(text="🧹 Ролики не по теме канала", callback_data="campfix:off")])
     await m.answer("🏷 Чьи ролики проверить? Выбери стримера — проверю все его Shorts по всем его условиям "
-                   "и предложу исправить то, из-за чего не заплатят.",
+                   "и предложу исправить то, из-за чего не заплатят. 🧹 — найти ролики не по теме канала.",
                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -1073,6 +1076,108 @@ async def _campfix_apply(c: CallbackQuery, uid: int, d: dict, sel: list[dict]):
     await _safe_edit(msg, text[:4000])
 
 
+def _offtopic_view(uid: int):
+    d = CAMPFIX[uid]
+    items = d["items"]
+    pages = max(1, -(-len(items) // CAMPFIX_PAGE))
+    page = d["page"] = min(max(0, d["page"]), pages - 1)
+    rows = []
+    for i in range(page * CAMPFIX_PAGE, min(len(items), (page + 1) * CAMPFIX_PAGE)):
+        it = items[i]
+        vw = _views_txt(it["views"])
+        rows.append([InlineKeyboardButton(
+            text=("✅ " if it["on"] else "⬜ ") + ("💰" if it["own"] else "") + (f"{vw}👁 " if vw else "")
+            + (re.sub(r"\s*#\S+", "", it["title"]).strip() or it["title"])[:28] + f" · {it['why'][:20]}",
+            callback_data=f"campfix:ot:{i}")])
+    if pages > 1:
+        rows.append([InlineKeyboardButton(text="◀️", callback_data=f"campfix:op:{page - 1}"),
+                     InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data=f"campfix:op:{page}"),
+                     InlineKeyboardButton(text="▶️", callback_data=f"campfix:op:{page + 1}")])
+    n = sum(1 for x in items if x["on"])
+    rows.append([InlineKeyboardButton(text="☑️ Отметить все" if n < len(items) else "⬜ Снять все",
+                                      callback_data="campfix:oa"),
+                 InlineKeyboardButton(text=f"🗑 Удалить ({n})", callback_data="campfix:od")])
+    rows.append([InlineKeyboardButton(text="✖️ Закрыть", callback_data="campfix:no")])
+    text = (f"🧹 <b>{html.escape(ytupload.CHANNELS['game']['name'])}</b>: не по теме канала — {len(items)} "
+            f"из {d['total']} Shorts.\nОтметь, что убрать. 👁 — просмотры, 💰 — ролик привязан к кампании "
+            "(за него могут платить).")
+    if not d["ai"]:
+        text += "\n❗ ИИ не подключён — нашёл только по названию (фильмы и сериалы)."
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _offtopic_start(c: CallbackQuery, uid: int):
+    from . import earn
+    await _safe_edit(c.message, "🧹 Загружаю список Shorts канала…")
+    chan, err = await asyncio.to_thread(_channel_shorts_list)
+    if not chan:
+        return await _safe_edit(c.message, "Список Shorts канала не открылся" + (f": {html.escape(err)}" if err else "."))
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(c.message, t), loop)
+    off, used_ai = await asyncio.to_thread(ai.offtopic, chan, prog)
+    own = earn.owners()
+    items = [{**x, "why": off[x["id"]], "on": False, "own": own.get(x["id"], {}).get("camp", "")}
+             for x in chan if x["id"] in off]
+    if not items:
+        CAMPFIX.pop(uid, None)
+        return await _safe_edit(c.message, f"🧹 Все {len(chan)} Shorts канала по теме — убирать нечего."
+                                + ("" if used_ai else "\n❗ ИИ не подключён — проверил только названия."))
+    CAMPFIX[uid] = {"mode": "off", "items": items, "page": 0, "total": len(chan), "ai": used_ai,
+                    "mid": c.message.message_id}
+    text, kb = _offtopic_view(uid)
+    await c.message.edit_text(text, reply_markup=kb)
+
+
+async def _offtopic_cb(c: CallbackQuery, uid: int, d: dict):
+    act = c.data.split(":")[1]
+    items = d["items"]
+    if act == "ot":
+        i = int(c.data.split(":")[2])
+        if 0 <= i < len(items):
+            items[i]["on"] = not items[i]["on"]
+    elif act == "op":
+        d["page"] = int(c.data.split(":")[2])
+    elif act == "oa":
+        on = not all(x["on"] for x in items)
+        for x in items:
+            x["on"] = on
+    elif act == "od":
+        sel = [x for x in items if x["on"]]
+        if not sel:
+            return await c.answer("Ничего не отмечено", show_alert=True)
+        await c.answer()
+        paid = sum(1 for x in sel if x["own"])
+        text = (f"🗑 Удалить навсегда {len(sel)} ролик(ов) с канала «{html.escape(ytupload.CHANNELS['game']['name'])}»?\n"
+                "Просмотры и комментарии пропадут, вернуть нельзя.\n"
+                + "\n".join(f"• {html.escape(x['title'][:45])} — {html.escape(x['why'])}" for x in sel[:15])
+                + (f"\n…и ещё {len(sel) - 15}" if len(sel) > 15 else "")
+                + (f"\n⚠️ {paid} из них привязаны к кампании — за них перестанут платить." if paid else ""))
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🗑 Да, удалить навсегда", callback_data="campfix:oy"),
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="campfix:ob")]])
+        return await c.message.edit_text(text, reply_markup=kb)
+    elif act == "oy":
+        sel = [x for x in items if x["on"]]
+        CAMPFIX.pop(uid, None)
+        await c.answer()
+        msg = await c.message.edit_text(f"🗑 Открываю Studio, удаляю {len(sel)} ролик(ов)…")
+        loop = asyncio.get_running_loop()
+        prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+        res = await asyncio.to_thread(ytupload.delete_videos, [x["id"] for x in sel], "game", prog)
+        title = {x["id"]: x["title"] for x in sel}
+        text = f"🗑 Удалил с канала: {len(res['done'])} из {len(sel)}."
+        if res["failed"]:
+            text += "\n❌ Не вышло:\n" + "\n".join(f"• {html.escape(title.get(k, k)[:40])}: {html.escape(v)}"
+                                                  for k, v in res["failed"].items())
+        return await _safe_edit(msg, text[:4000])
+    text, kb = _offtopic_view(uid)
+    await c.answer()
+    try:
+        await c.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:   # ничего не изменилось
+        pass
+
+
 @router.callback_query(F.data.startswith("campfix:"))
 async def campfix_cb(c: CallbackQuery):
     uid = c.from_user.id
@@ -1082,10 +1187,15 @@ async def campfix_cb(c: CallbackQuery):
             return await c.answer("Кампания не найдена", show_alert=True)
         await c.answer()
         return await _campfix_check(c, uid, cid)
+    if c.data == "campfix:off":
+        await c.answer()
+        return await _offtopic_start(c, uid)
     d = CAMPFIX.get(uid)
     if not d or d.get("mid") != c.message.message_id:   # бот перезапускался или это старый список
         await c.answer()
         return await _safe_edit(c.message, "Этот список устарел — набери /campfix заново.")
+    if d.get("mode") == "off" and c.data.split(":")[1] in ("ot", "op", "oa", "od", "oy", "ob"):
+        return await _offtopic_cb(c, uid, d)
     if c.data == "campfix:l":
         await c.answer()
         return await _campfix_list(c, uid, d["cid"])
