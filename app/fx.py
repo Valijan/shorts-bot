@@ -1,11 +1,17 @@
 """Эффекты монтажа: удар-зум, тряска, вспышка, звук удара, замедление; фоновая музыка."""
+import logging
+import math
 import random
+import re
+import subprocess
 from pathlib import Path
 
 from . import enc
 from . import config as cfg
 from . import media as _media
 from .media import H, W, run
+
+log = logging.getLogger(__name__)
 
 MUSIC_DIR = (cfg.DATA_DIR / "music").resolve()
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,7 +111,12 @@ def pick_mood_track(mood: str) -> Path | None:
 # Громкость музыки — в LUFS через loudnorm, а не «volume=0.2»: треки сведены по-разному
 # (фонк бывает на 10 дБ громче спокойной музыки), и одинаковый множитель давал то шёпот, то «музыка глушит голос».
 MUSIC_LUFS = -28.0         # под речью/игрой: на ~14 дБ тише обычного клипа (около -14 LUFS)
-MUSIC_LUFS_MOVIE = -31.0   # под диалогом фильма — ещё тише
+MUSIC_LUFS_MOVIE = -31.0   # под диалогом фильма — ещё тише (если громкость речи не измерить)
+# Фильм: громкость музыки считаем от громкости речи самого клипа, а не абсолютной — у фильмов речь бывает
+# и −20, и −35 LUFS, и с «−31 для всех» музыка у тихих фильмов выходила громче разговора.
+MOVIE_BED_BELOW = 10.0     # фон между репликами — на 10 дБ тише речи клипа
+MOVIE_DUCK = 0.5           # во время реплик музыка ещё на 6 дБ ниже (плюс компрессор): ~25 дБ под голосом
+MOVIE_DUCK_RAMP = 0.2      # вход/выход приглушения, с
 MUSIC_LUFS_SOLO = -17.0    # у клипа нет своего звука — музыка и есть звук
 _DUR: dict[str, float] = {}
 
@@ -140,8 +151,37 @@ def _swell_expr(swell, gain: float = SWELL_GAIN, ramp: float = 0.6) -> str:
     return f"1+{gain - 1:.2f}*min(1," + "+".join(parts) + ")"
 
 
+def _ramps(spans, ramp: float) -> str:
+    """0..1 по времени: 1 внутри кусков spans, плавно (за ramp с) по краям. Пусто — ''."""
+    parts = [f"clip((t-{a - ramp:.2f})/{ramp},0,1)*clip(({b + ramp:.2f}-t)/{ramp},0,1)" for a, b in spans if b > a]
+    return "min(1," + "+".join(parts) + ")" if parts else ""
+
+
+def merge_spans(spans, gap: float = 0.5) -> list[tuple[float, float]]:
+    out = []
+    for a, b in sorted(spans):
+        if out and a - out[-1][1] <= gap:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        elif b > a:
+            out.append((a, b))
+    return out
+
+
+def speech_lufs(src: Path) -> float | None:
+    """Громкость речи клипа (ebur128 отбрасывает тишину и паузы). None — не измерить."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-vn", "-af", "ebur128", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    m = re.findall(r"I:\s*(-?[\d.]+) LUFS", r.stderr)
+    try:
+        v = float(m[-1]) if m else None
+    except ValueError:
+        return None
+    return v if v is not None and v > -60 else None
+
+
 def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[float, float]] = (),
-                start: float = 0.0, swell: list[tuple[float, float]] = ()) -> str:
+                start: float = 0.0, swell: list[tuple[float, float]] = (),
+                speech: list[tuple[float, float]] = ()) -> str:
     """Граф ffmpeg: [0:a] — звук клипа, [1:a] — трек → [a].
 
     - тишину в начале трека срезаем (иначе музыка «вступала» на середине клипа);
@@ -149,7 +189,9 @@ def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[floa
     - start — секунда клипа, с которой музыка входит (после тизера), quiet — куски, где она почти молчит
       (килы, тизер), чтобы не забивала самое важное;
     - под голосом/звуком игры музыка уходит вниз сильнее и не «качает» между словами;
-    - swell — кульминация фильма: там музыка громче (после приглушения под голосом, чтобы не съелась им).
+    - swell — кульминация фильма: там музыка громче, но только между репликами;
+    - speech — куски с репликами (по словам субтитров): там музыка уходит ещё на MOVIE_DUCK вниз,
+      плавно — не полагаемся только на компрессор, который у тихой киноречи почти не срабатывал.
     """
     dips = [(max(0.0, a), b) for a, b in quiet if b > a]
     if start > 0:
@@ -163,6 +205,12 @@ def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[floa
          f"volume='{vol}':eval=frame,"
          f"afade=t=in:st={start:.2f}:d={fin:.2f},afade=t=out:st={max(start, dur - 1.5):.2f}:d=1.5")
     up = _swell_expr(swell)
+    if speech and has_audio:
+        P = _ramps(merge_spans(speech), MOVIE_DUCK_RAMP)
+        S = _ramps(swell, 0.6)
+        # громкость = (подъём кульминации, но не под репликой) × (приглушение под репликой)
+        boost = f"(1+{SWELL_GAIN - 1:.2f}*{S}*(1-{P}))" if S else "1"
+        up = f"{boost}*(1-{1 - MOVIE_DUCK:.2f}*{P})"
     if not has_audio:
         return m + (f",volume='{up}':eval=frame[a]" if up else "[a]")
     return (m + "[m];"
@@ -174,13 +222,13 @@ def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[floa
 
 def mix_music(src: Path, out: Path, track: Path, has_audio=True, lufs=MUSIC_LUFS,
               quiet: list[tuple[float, float]] = (), start: float = 0.0,
-              swell: list[tuple[float, float]] = ()) -> bool:
+              swell: list[tuple[float, float]] = (), speech: list[tuple[float, float]] = ()) -> bool:
     from .media import probe
     dur = probe(src)["duration"]
     if dur - start < 3:
         return False
     cwd = src.parent
-    (cwd / "mus.txt").write_text(music_graph(dur, has_audio, lufs, quiet, start, swell))
+    (cwd / "mus.txt").write_text(music_graph(dur, has_audio, lufs, quiet, start, swell, speech))
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
          "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.3f}",
          "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
@@ -188,13 +236,19 @@ def mix_music(src: Path, out: Path, track: Path, has_audio=True, lufs=MUSIC_LUFS
 
 
 def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, track: Path | None = None,
-                   swell: list[tuple[float, float]] = ()) -> bool:
+                   swell: list[tuple[float, float]] = (), speech: list[tuple[float, float]] = ()) -> bool:
     """Тихая музыка под сцену фильма: приглушается под речью, плавно входит и уходит. Нет треков — False."""
     track = track or pick_mood_track(mood)
     if not track:
         return False
-    return mix_music(src, out, track, has_audio, MUSIC_LUFS_MOVIE if has_audio else MUSIC_LUFS_SOLO,
-                     swell=swell)
+    lufs = MUSIC_LUFS_MOVIE if has_audio else MUSIC_LUFS_SOLO
+    if has_audio:   # фон — на MOVIE_BED_BELOW тише речи этого клипа
+        sp = speech_lufs(src)
+        if sp is not None:
+            lufs = max(-45.0, min(-24.0, sp - MOVIE_BED_BELOW))
+        log.info("кино-музыка: речь %s LUFS → фон %.1f LUFS, под репликами ещё %.0f дБ", sp, lufs,
+                 20 * math.log10(MOVIE_DUCK))
+    return mix_music(src, out, track, has_audio, lufs, swell=swell, speech=speech)
 
 
 def any_music() -> list[Path]:

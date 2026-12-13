@@ -743,6 +743,11 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         if A.get("asr_draft") and sub_lang != "none" and seg_in and not story:
             progress(f"📝 Точные субтитры {i}/{len(clips)}…")
             seg_in = _refine_subs(src, c, seg_src, st.get("content", "auto"))
+        # где в клипе звучат реплики (время клипа; и при выключенных субтитрах): под ними музыка к фильму
+        # уходит вниз. Тайминг — до правок ИИ и перевода, они время слов не улучшают
+        c["_speech"] = [(max(0.0, x["s"] - c["start"]), x["e"] - c["start"])
+                        for sg in seg_in for x in (sg.get("words") or [sg])
+                        if x["e"] > c["start"] and x["s"] < c["end"]]
         word_level = True
         if sub_lang == "none":
             seg_in = []
@@ -1237,7 +1242,7 @@ def _finish(out, d, c, st, info, progress, i, total):
             dst = d / "music.mp4"
             c["_track"] = outro.ref_track(c.get("music", ""))   # один трек на ролик, как у референса
             if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"],
-                                 swell=c.get("_swell") or ()):
+                                 swell=c.get("_swell") or (), speech=c.get("_speech") or ()):
                 out = dst
         except Exception as e:
             log.warning("movie music failed: %s", e)
