@@ -18,8 +18,10 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (30, 68)}   # как у MoviqHub: ролик 2–3 мин вместе с эдитом
-# игры 15–30 с — норма для Shorts; фильмы — сцена ~53 с + эдит ~6 с = до минуты (до 68 с, если иначе теряется смысл)
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (30, 51)}
+# игры 15–30 с — норма для Shorts; фильмы — сцена до 51 с + эдит до 7.8 с (3 плана по 2.6 с) = до 59 с.
+# YouTube блокирует Shorts длиннее минуты, если на них есть любая заявка Content ID — у фильмов она почти всегда.
+MOVIE_MAX = 51
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
@@ -224,6 +226,8 @@ def lengths_for(st):
     cap = int(st.get("camp_max") or 0)   # условие кампании «не длиннее N секунд»
     if cap and lmax > cap:
         lmax, lmin = cap, min(lmin, max(5, cap - 10))
+    if st.get("content") == "movie" and lmax > MOVIE_MAX:   # весь ролик с эдитом — короче минуты
+        lmax, lmin = MOVIE_MAX, min(lmin, MOVIE_MAX - 10)
     return lmin, lmax
 GAMES = ("mlbb", "pubg")
 DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
