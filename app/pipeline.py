@@ -1004,8 +1004,28 @@ def _frame_movie(raw, d, local_cuts, dur, info, out_w=MOVIE_W, out_h=MOVIE_H):
     return out
 
 
+STORY_XF = 0.12      # склейка сцен: звук двух сцен перетекает 0.12 с (центр — ровно на стыке картинки)
+STORY_LEVEL_MAX = 6.0   # выравнивание громкости сцен: не больше ±6 дБ
+
+
+def _piece_lufs(p: Path) -> float | None:
+    """Громкость куска (LUFS, по речи — ebur128 отбрасывает тишину). None — не измерить/тишина."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(p), "-vn", "-af", "ebur128", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    m = re.findall(r"I:\s*(-?[\d.]+) LUFS", r.stderr)
+    try:
+        v = float(m[-1]) if m else None
+    except ValueError:
+        return None
+    return v if v is not None and v > -60 else None
+
+
 def _story_raw(src, d, beats, raw, crop, has_audio):
-    """Куски фильма (в порядке показа) → один файл. На стыках звук 20 мс затухает/входит — без щелчков."""
+    """Куски фильма (в порядке показа) → один файл.
+    Картинка склеивается встык. Звук — с перекрытием STORY_XF: у каждого куска берём чуть звука
+    до и после него из фильма, и соседние куски плавно перетекают, без щелчка и без провала тишины;
+    длина звука при этом совпадает с картинкой. Громкость реплик разных сцен выравниваем (±6 дБ),
+    чтобы одна сцена не была тише другой."""
     parts = []
     for k, (a, b, _) in enumerate(beats):
         p = d / f"beat_{k}.mp4"
@@ -1014,20 +1034,48 @@ def _story_raw(src, d, beats, raw, crop, has_audio):
     if len(parts) == 1:
         parts[0].replace(raw)
         return
+    n, h = len(parts), STORY_XF / 2
     ins, chain = [], ""
-    for k, p in enumerate(parts):
+    for p in parts:
         ins += ["-i", p.name]
-        if has_audio:
-            ln = media.probe(p)["duration"]
-            chain += (f"[{k}:a]aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:d=0.02,"
-                      f"afade=t=out:st={max(0.0, ln - 0.02):.3f}:d=0.02[a{k}];")
-    pairs = "".join(f"[{k}:v][a{k}]" if has_audio else f"[{k}:v]" for k in range(len(parts)))
-    g = chain + f"{pairs}concat=n={len(parts)}:v=1:a={1 if has_audio else 0}" + ("[v][a]" if has_audio else "[v]")
+    if has_audio:
+        auds = []
+        for k, (a, b, _) in enumerate(beats):
+            ln = media.probe(parts[k])["duration"]   # картинка куска — по кадрам
+            pre = h if k > 0 and a >= h else 0.0
+            post = h if k < n - 1 else 0.0
+            w = d / f"beat_{k}.wav"
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a - pre:.3f}", "-i", str(src), "-t",
+                       f"{ln + pre + post:.3f}", "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", str(w)])
+            auds.append((w, pre, post))
+        levels = [_piece_lufs(w) for w, _, _ in auds]
+        known = sorted(v for v in levels if v is not None)
+        target = known[len(known) // 2] if known else None
+        for k, (w, pre, post) in enumerate(auds):
+            ins += ["-i", w.name]
+            gain = 0.0
+            if target is not None and levels[k] is not None:
+                gain = max(-STORY_LEVEL_MAX, min(STORY_LEVEL_MAX, target - levels[k]))
+            chain += f"[{n + k}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={gain:.2f}dB[a{k}];"
+        log.info("история: громкость кусков %s LUFS → к %s", [round(v, 1) if v else None for v in levels], target)
+        cur = "a0"
+        for k in range(1, n):
+            nxt = f"x{k}" if k < n - 1 else "a"
+            d_x = min(STORY_XF, auds[k - 1][2] + auds[k][1])
+            if d_x > 0:
+                chain += f"[{cur}][a{k}]acrossfade=d={d_x:.3f}:c1=tri:c2=tri[{nxt}];"
+            else:   # кусок с самого начала фильма — без запаса, просто встык
+                chain += f"[{cur}][a{k}]concat=n=2:v=0:a=1[{nxt}];"
+            cur = nxt
+    vids = "".join(f"[{k}:v]" for k in range(n))
+    g = chain + f"{vids}concat=n={n}:v=1:a=0[v]"
     (d / "story.txt").write_text(g)
     maps = ["-map", "[v]"] + (["-map", "[a]"] if has_audio else [])
     media.run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex_script", "story.txt", *maps,
                "-r", str(media.FPS), *enc.MID, *(enc.MID_A if has_audio else []), raw.name], cwd=d)
     for p in parts:
+        p.unlink(missing_ok=True)
+    for p in d.glob("beat_*.wav"):
         p.unlink(missing_ok=True)
 
 
