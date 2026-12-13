@@ -955,8 +955,17 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
     own = earn.owners()
     vids, err = await asyncio.to_thread(_game_shorts)
     tags = (camp.get("tags") or "").split()
-    cand = [v for v in vids if own.get(v["id"], {}).get("camp") == cid or
-            any(earn._has(t, v["title"]) for t in tags)]
+    req = earn.camp_req(camp)
+    nick = (req.get("nick") or (camp.get("label") or "").split(":")[-1]).strip().lstrip("@")
+    nick_re = re.compile(r"(?i)(?<![\w])#?" + re.escape(nick) + r"(?![\w])") if len(nick) >= 3 else None
+
+    def by_text(text: str) -> bool:   # теги стримера или его ник в тексте
+        return any(earn._has(t, text) for t in tags) or bool(nick_re and nick_re.search(text))
+    # сразу его: привязка в журнале, теги или ник в названии. Остальные ролики без привязки к другим
+    # стримерам открываем и ищем теги/ник в описании (раньше такие ролики не находились вовсе)
+    quick = [v for v in vids if own.get(v["id"], {}).get("camp") == cid or by_text(v["title"])]
+    qid = {v["id"] for v in quick}
+    rest = [v for v in vids if v["id"] not in qid and not own.get(v["id"], {}).get("camp")]
     rows_nav = [[InlineKeyboardButton(text="🏷 Привязать другие ролики", callback_data="campfix:l"),
                  InlineKeyboardButton(text="✖️ Закрыть", callback_data="campfix:no")]]
     CAMPFIX[uid] = {"cid": cid, "name": camp["name"], "tags": camp.get("tags", ""), "mid": c.message.message_id,
@@ -964,18 +973,40 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
     head = f"🔍 <b>{html.escape(camp['name'])}</b>\n{html.escape(_camp_rules_line(camp))}\n"
     if err:
         head += f"❗ Список канала не открылся ({html.escape(err)}) — проверяю только журнал бота.\n"
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(c.message, t), loop)
+    todo = quick + rest
+
+    def fetch_all() -> dict:
+        from concurrent.futures import ThreadPoolExecutor
+        res, done = {}, [0]
+
+        def one(v):
+            try:
+                res[v["id"]] = earn._info(v["id"])
+            except Exception as e:
+                res[v["id"]] = None
+                log.info("campfix check %s: %s", v["id"], str(e)[:100])
+            done[0] += 1
+            if done[0] % 5 == 0 or done[0] == len(todo):
+                prog(f"🔍 {html.escape(camp['name'])}: открываю ролики канала {done[0]}/{len(todo)}…")
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(one, todo))
+        return res
+    infos = await asyncio.to_thread(fetch_all) if todo else {}
+    cand = quick + [v for v in rest if infos.get(v["id"]) and
+                    (earn.detect_camp(infos[v["id"]], camps, None) == cid or
+                     by_text(infos[v["id"]]["title"] + "\n" + infos[v["id"]]["desc"]))]
     if not cand:
-        return await c.message.edit_text(head + "\nРоликов этого стримера не нашёл. Привяжи их вручную 👇",
-                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
+        return await c.message.edit_text(
+            head + f"\nПросмотрел {len(vids)} Shorts канала: ни в журнале бота, ни в названиях и описаниях нет "
+            f"тегов или ника {html.escape(nick or camp['name'])}. Если его клипы всё же есть — привяжи их вручную 👇",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
-    for n, v in enumerate(cand, 1):
-        if n == 1 or n % 3 == 0:
-            await _safe_edit(c.message, f"🔍 {html.escape(camp['name'])}: проверяю ролик {n}/{len(cand)}…")
-        try:
-            i = await asyncio.to_thread(earn._info, v["id"])
-        except Exception as e:
+    for v in cand:
+        i = infos.get(v["id"])
+        if not i:
             gone += 1
-            log.info("campfix check %s: %s", v["id"], str(e)[:100])
             continue
         chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
         hand.update(chk["hand"])
@@ -988,7 +1019,6 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
         if not chk["fix"] and not chk["manual"]:
             ok += 1
     d = CAMPFIX[uid]
-    req = earn.camp_req(camp)
     d.update(fix=fix, old=old, nick=(req.get("nick") or (camp.get("label") or "").split(":")[-1]).strip()
              if req.get("nick_in_title") else "", line=(req.get("desc_line") or "").strip())
     lines = [head.rstrip(), f"✅ Всё выполнено: {ok} из {len(cand)}"]
