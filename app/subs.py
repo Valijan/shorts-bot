@@ -213,7 +213,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     for a, b, text in labels or []:
         lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Title,,0,0,0,,{_esc(text)}")
     camp = st.get("camp")
-    mark = camp or st.get("mark") or cfg.WATERMARK
+    mark = camp or st.get("mark") or ("" if st.get("_guest") else cfg.WATERMARK)   # гостю — без ника владельца
     if mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой
         nick = _esc(mark.lstrip("@").upper())
         start = 0.0 if camp else hook_end  # надпись кампании видна всё видео

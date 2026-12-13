@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, fx, live, night, pipeline, safety, ytupload, outro
+from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, ytupload, outro
 from . import config as cfg
 from . import store
 
@@ -408,15 +408,71 @@ CAMPS_HELP = ("💰 <b>Кампании</b> — условия блогеров,
 
 # ---------- Доступ и активность ----------
 
+GUESTS: set[int] = set()   # гости «только нарезка» (CUT_ONLY_USERS), чьи ID уже известны
+
+
+def is_guest(uid) -> bool:
+    """Гость, но не владелец: если человек есть в обоих списках, он владелец."""
+    return bool(uid) and uid in GUESTS and uid not in cfg.ALLOWED_USERS
+
+
+def _guest_bound() -> dict:
+    return dict(load_all().get("_global", {}).get("guest_ids") or {})
+
+
+def _init_guests():
+    """Гости из .env: ID сразу, ники — те, что уже закреплены за ID. Убрал из .env — доступа нет."""
+    GUESTS.clear()
+    GUESTS.update(cfg.CUT_ONLY_USERS)
+    GUESTS.update(int(v) for k, v in _guest_bound().items() if k in cfg.CUT_ONLY_NAMES)
+    if GUESTS or cfg.CUT_ONLY_NAMES:
+        log.info("гости «только нарезка»: ID %s, ники %s", sorted(GUESTS), sorted(cfg.CUT_ONLY_NAMES))
+
+
+def _match_name(user, names: set[str], key: str) -> bool:
+    """Ник из списка в .env → закрепляем за ID этого человека (сохраняем в settings)."""
+    name = (user.username or "").lower()
+    if not name or name not in names:
+        return False
+    data = load_all()
+    bound = dict(data.get("_global", {}).get(key) or {})
+    ok = guest.bind_name(bound, name, user.id)
+    if ok and data.get("_global", {}).get(key) != bound:
+        data.setdefault("_global", {})[key] = bound
+        store.write_json(SETTINGS_FILE, data)
+    if not ok:
+        log.warning("ник @%s уже закреплён за другим ID — %s не пускаю", name, user.id)
+    return ok
+
+
+async def _guest_menu(bot: Bot, uid: int):
+    """Гостю в меню «/» — только его команды, а не весь список владельца."""
+    try:
+        from aiogram.types import BotCommand, BotCommandScopeChat
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in guest.COMMANDS],
+                                  scope=BotCommandScopeChat(chat_id=uid))
+    except Exception as e:
+        log.warning("меню гостя %s: %s", uid, e)
+
+
+def guest_jobs(uid: int) -> int:
+    run = STATE.get("job")
+    return sum(1 for j in list(queue._queue) if j.get("uid") == uid) + (1 if run and run.get("uid") == uid else 0)
+
+
 def _lock_access():
     """ALLOWED_USERS пуст — бот не должен быть открыт всем (он грузит и удаляет ролики на канале).
     Закрепляем за владельцем: сохранённый owner_id, иначе те, кто уже пользовался ботом (их настройки
     в settings), иначе — первый, кто напишет. Список — в cfg.ALLOWED_USERS, как будто вписан в .env."""
-    if cfg.ALLOWED_USERS:
+    for name, uid in (load_all().get("_global", {}).get("owner_names") or {}).items():
+        if name in cfg.ALLOWED_NAMES:   # владелец, вписанный ником, уже писал боту — знаем его ID
+            cfg.ALLOWED_USERS.add(int(uid))
+    if cfg.ALLOWED_USERS or cfg.ALLOWED_NAMES:
         return
     data = load_all()
     saved = data.get("_global", {}).get("owner_ids") or []
     known = {int(k.split(":")[-1]) for k in data if re.fullmatch(r"(camps:)?\d+", k)}
+    known -= GUESTS   # гость не становится владельцем, даже если когда-то писал боту
     ids = {int(x) for x in saved} or known
     if ids:
         cfg.ALLOWED_USERS.update(ids)
@@ -435,19 +491,71 @@ class AccessMiddleware(BaseMiddleware):
         user = data.get("event_from_user")
         if user and user.is_bot:
             return   # служебные сообщения от самого бота (например «закрепил табло») — молча пропускаем
-        if user and not cfg.ALLOWED_USERS:   # бот ещё ни за кем не закреплён — первый написавший владелец
+        if user and user.id not in cfg.ALLOWED_USERS and _match_name(user, cfg.ALLOWED_NAMES, "owner_names"):
+            cfg.ALLOWED_USERS.add(user.id)   # владелец вписан в .env ником
+            _save_owners(cfg.ALLOWED_USERS)
+        if user and user.id not in cfg.ALLOWED_USERS and user.id not in GUESTS \
+                and _match_name(user, cfg.CUT_ONLY_NAMES, "guest_ids"):
+            GUESTS.add(user.id)
+            log.warning("гость «только нарезка» @%s закреплён за ID %s", user.username, user.id)
+            if data.get("bot"):
+                await _guest_menu(data["bot"], user.id)
+        if user and is_guest(user.id):
+            if not await _guest_gate(event):
+                return
+            STATE["last"], STATE["warned"] = time.time(), False
+            return await handler(event, data)
+        if user and not cfg.ALLOWED_USERS and not cfg.ALLOWED_NAMES:   # бот ещё ни за кем не закреплён — первый написавший владелец
             cfg.ALLOWED_USERS.add(user.id)
             _save_owners(cfg.ALLOWED_USERS)
             log.warning("бот закреплён за первым пользователем %s", user.id)
             if isinstance(event, Message):
                 await event.answer(f"🔒 Бот закреплён за тобой (ID <code>{user.id}</code>) — другим он не ответит. "
                                    "Добавить кого-то: впиши его ID в ALLOWED_USERS в файле .env на ПК.")
-        if cfg.ALLOWED_USERS and user and user.id not in cfg.ALLOWED_USERS:
+        if (cfg.ALLOWED_USERS or cfg.ALLOWED_NAMES) and user and user.id not in cfg.ALLOWED_USERS:
             if isinstance(event, Message):
                 await event.answer(f"⛔ Нет доступа. Ваш ID: <code>{user.id}</code>")
             return
         STATE["last"], STATE["warned"] = time.time(), False
         return await handler(event, data)
+
+
+async def _guest_gate(event) -> bool:
+    """Гость: пускаем только к нарезке своих видео. False — событие дальше не идёт."""
+    uid = event.from_user.id
+    if isinstance(event, CallbackQuery):
+        if not guest.callback_allowed(event.data or ""):
+            await event.answer("🔒 Тебе доступна только нарезка своих видео.", show_alert=True)
+            return False
+        sid = guest.session_id(event.data or "")
+        s = SESSIONS.get(sid) if sid else None
+        if s and s.get("uid") != uid:   # кнопки чужого видео
+            await event.answer("🔒 Это не твоё видео.", show_alert=True)
+            return False
+        if (event.data or "").startswith("lowq:"):
+            job = PENDING_LOWQ.get((event.data or "").split(":", 2)[-1]) or {}
+            if job.get("uid") not in (None, uid):
+                await event.answer("🔒 Это не твоя ссылка.", show_alert=True)
+                return False
+        return True
+    if not isinstance(event, Message):
+        return False
+    m = event
+    text = m.text or m.caption or ""
+    doc_video = bool(m.document and (m.document.mime_type or "").startswith("video"))
+    verdict = guest.message_verdict(text, bool(m.video or m.video_note or doc_video),
+                                    bool(m.text and URL_RE.search(m.text)), bool(KEY_RE.search(text)))
+    if verdict == "help":
+        await m.answer(guest.HELP)
+        return False
+    if verdict == "deny":
+        await m.answer(guest.DENIED)
+        return False
+    if verdict == "video" and guest_jobs(uid) >= guest.MAX_JOBS:
+        await m.answer(f"⏳ У тебя уже {guest.MAX_JOBS} видео в работе — пришли следующее, когда они нарежутся. "
+                       "Отменить: /cancel")
+        return False
+    return True
 
 
 # ---------- Команды ----------
@@ -672,8 +780,8 @@ async def cancel(m: Message):
     running = STATE["job"] and STATE["job"].get("uid") == uid
     if running:
         STATE["cancel"] = True
-    lives = [x for x in (stop_live(k) for k in list(LIVE)) if x]
-    nr = stop_night()
+    lives = [] if is_guest(uid) else [x for x in (stop_live(k) for k in list(LIVE)) if x]   # эфиры — владельца
+    nr = None if is_guest(uid) else stop_night()
     if nr:
         lives.append(nr)
     parts = (["Останавливаю текущий монтаж."] if running else []) + \
@@ -2377,6 +2485,11 @@ async def on_link(m: Message, bot: Bot):
         return await on_many_links(m, urls)
     url = urls[0]
     src = live.parse_source(url)
+    if is_guest(m.from_user.id) and src and (src["platform"] == "twitch" or "/live/" in url
+                                             or (src["platform"] == "youtube" and
+                                                 (await asyncio.to_thread(live.yt_resolve, url))[1]
+                                                 in ("live", "upcoming"))):
+        return await m.answer("🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл.")
     if src and (src["platform"] == "twitch" or "/live/" in url):
         # ссылка на канал Twitch или на эфир YouTube — это стрим, а не готовое видео
         await m.answer("🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится).")
@@ -2386,7 +2499,8 @@ async def on_link(m: Message, bot: Bot):
         if status in ("live", "upcoming"):
             await m.answer("🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится).")
             return await start_live(m, bot, src)
-    job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": parse_overrides(m.text)}
+    job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": parse_overrides(m.text),
+           "uid": m.from_user.id}
     best = await asyncio.to_thread(best_quality, url)
     if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
         key = uuid.uuid4().hex[:10]
@@ -2743,6 +2857,12 @@ def pub_text(r: dict, st: dict, segments, lang) -> dict:
     return PUBTEXT[key]
 
 
+def guest_settings(st: dict) -> dict:
+    """Гость режет со своими (стандартными) настройками: без кампаний, ника и музыки владельца."""
+    return {**st, "_camps": {}, "camp_id": "", "camp_label": "", "camp_tags": "", "camp_min": 0, "camp_req": {},
+            "mark": "", "music": "off", "review": "off", "kino_review": "off", "_guest": True}
+
+
 def caption_for(r: dict, st: dict, segments, lang) -> str:
     kind = TYPE_ICON.get(r.get("type", ""), "") if r.get("content") in pipeline.GAMES else ""
     r = {**r, "title": (r.get("title") or "").replace("*", "")}
@@ -2765,10 +2885,24 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     return (head + body)[:1024]
 
 
+def take_owner_first(job: dict) -> dict:
+    """Видео гостя ждёт, пока в очереди есть задачи владельца: ПК один, владелец — первым.
+    Гостевое видео остаётся первым среди ждущих; счётчики очереди не меняются (одно взяли — одно вернули)."""
+    if not is_guest(job.get("uid")):
+        return job
+    dq = queue._queue
+    own = next((j for j in dq if not is_guest(j.get("uid"))), None)
+    if own is None:
+        return job
+    dq.remove(own)
+    dq.appendleft(job)
+    return own
+
+
 async def worker(bot: Bot):
     loop = asyncio.get_running_loop()
     while True:
-        job = await queue.get()
+        job = take_owner_first(await queue.get())
         STATE.update(busy=True, cancel=False, job=job, stage_t=time.time())
         jobs_sync()
         chat, sid_msg = job["chat_id"], job["status_id"]
@@ -2803,7 +2937,8 @@ async def worker(bot: Bot):
                 return
             st = pipeline._with_detected(st, A)   # кампания только на клипах своего стримера
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
-            yt = await asyncio.to_thread(yt_prepare, r, A, st)
+            guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
+            yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
             kb = None
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
@@ -2823,8 +2958,9 @@ async def worker(bot: Bot):
             if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
                 job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
                 jobs_sync()
-            adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
-            await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
+            if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
+                adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
+                await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
             if yt and yt["block"]:
                 await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")
@@ -2865,8 +3001,10 @@ async def worker(bot: Bot):
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
                 st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"],
-                      "_camps": get_camps(job["uid"]),   # кампания — по стримеру видео
+                      "_camps": {} if is_guest(job["uid"]) else get_camps(job["uid"]),   # кампания — по стримеру видео
                       "_src_file": job.get("file_name", "")}   # имя файла — подсказка «это MLBB/PUBG»
+                if is_guest(job["uid"]):
+                    st = guest_settings(st)
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
@@ -2971,6 +3109,9 @@ async def restore_jobs(bot: Bot):
     by_chat: dict[int, list[str]] = {}
     keep = []
     for j in jobs:
+        uid = j.get("uid")
+        if uid and cfg.ALLOWED_USERS and uid not in cfg.ALLOWED_USERS and uid not in GUESTS:
+            continue   # доступ убрали из .env — его видео больше не режем
         if j.pop("running", False):   # на нём бот и оборвался
             done = len(j.get("sent", []))   # был прогресс (новые клипы) — это не «зависшее» видео, счёт заново
             j["resumed"] = 1 if done > j.get("last_sent", -1) else j.get("resumed", 0) + 1
@@ -3144,6 +3285,7 @@ async def main():
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         asyncio.create_task(heartbeat(beat, bot))
     dp = Dispatcher()
+    _init_guests()
     _lock_access()
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
@@ -3177,6 +3319,8 @@ async def main():
                 await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=u))
             except Exception:
                 pass
+        for u in GUESTS:   # гостям — только их команды
+            await _guest_menu(bot, u)
         log.info("Меню команд обновлено: %d команд", len(cmds))
     except Exception as e:
         log.warning("set_my_commands failed: %s", e)

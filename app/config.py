@@ -40,9 +40,12 @@ WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "int8")
 ASR_SUBPROCESS = os.getenv("ASR_SUBPROCESS", "1" if os.name == "nt" else "0") == "1"
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
-ALLOWED_USERS = {
-    int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x.strip()
-}
+from .guest import parse_people  # noqa: E402
+
+# Владельцы: ID или @ник через запятую (ник закрепится за ID при первом сообщении)
+ALLOWED_USERS, ALLOWED_NAMES = parse_people(os.getenv("ALLOWED_USERS", ""))
+# Гости «только нарезка»: режут свои видео, но ничего не выкладывают и не видят настроек владельца
+CUT_ONLY_USERS, CUT_ONLY_NAMES = parse_people(os.getenv("CUT_ONLY_USERS", ""))
 
 SUB_FONT = os.getenv("SUB_FONT", "DejaVu Sans")
 WATERMARK = os.getenv("WATERMARK", "")  # например @mychannel
