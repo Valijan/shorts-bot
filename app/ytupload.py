@@ -236,6 +236,84 @@ def limit_until(chan: str = "game") -> float:
     return t
 
 
+# Сколько осталось загрузок, YouTube не сообщает ни в API, ни в Studio. Поэтому считаем сами:
+# каждую успешную загрузку пишем в журнал, а когда канал упирается в лимит — запоминаем, сколько
+# загрузок было за последние 24 ч. Это и есть «потолок» канала (он у каждого канала свой и может меняться).
+UPLOG = cfg.DATA_DIR / "yt-uploads.json"     # {"game": [unix, ...], "kino": [...]} — успешные загрузки за 48 ч
+CAPS = cfg.DATA_DIR / "yt-limit-caps.json"   # {"game": {"cap": 15, "ts": unix}} — сколько было, когда упёрлись
+DAY = 24 * 3600
+
+
+def _jload(f: Path) -> dict:
+    try:
+        return json.loads(f.read_text())
+    except Exception:
+        return {}
+
+
+def _uploads(chan: str) -> list[float]:
+    return sorted(t for t in _jload(UPLOG).get(chan, []) if t > time.time() - DAY)
+
+
+def _note_upload(chan: str):
+    d = _jload(UPLOG)
+    d[chan] = [t for t in d.get(chan, []) if t > time.time() - 2 * DAY] + [time.time()]
+    UPLOG.write_text(json.dumps(d))
+
+
+def _note_limit(chan: str):
+    d = _jload(CAPS)
+    d[chan] = {"cap": len(_uploads(chan)), "ts": time.time()}
+    CAPS.write_text(json.dumps(d))
+
+
+def limit_status(chan: str) -> dict:
+    """Состояние лимита канала:
+    blocked — до какого времени бот не грузит (YouTube пишет «через 24 часа»), 0 — можно грузить;
+    used — загрузок через бота за последние 24 ч; cap — сколько было, когда канал последний раз упёрся
+    (None — ещё не упирался); left — примерно сколько ещё можно сейчас; next_free — когда освободится
+    следующая загрузка, если окно у YouTube «скользящее» (самая старая загрузка выпадет из суток)."""
+    ups, info = _uploads(chan), _jload(CAPS).get(chan) or {}
+    cap = info.get("cap") or None
+    st = {"blocked": limit_until(chan), "used": len(ups), "cap": cap, "left": None, "next_free": 0.0}
+    if cap:
+        st["left"] = max(cap - len(ups), 0)
+        if len(ups) >= cap:
+            st["next_free"] = ups[len(ups) - cap] + DAY
+    elif st["blocked"] and ups:
+        st["next_free"] = ups[0] + DAY
+    return st
+
+
+def _when(t: float) -> str:
+    left = int(max(t - time.time(), 0) / 60)
+    return time.strftime("%d.%m %H:%M", time.localtime(t)) + f" (через {left // 60} ч {left % 60} мин)"
+
+
+def limits_text() -> str:
+    """Строки для Telegram: у какого канала когда снова можно выкладывать."""
+    lines = []
+    for chan, ch in CHANNELS.items():
+        st = limit_status(chan)
+        cap = f" из ~{st['cap']}" if st["cap"] else ""
+        head = f"<b>{ch['name']}</b>: за 24 ч выложено {st['used']}{cap}"
+        if paused(chan):
+            lines.append(f"⏸ {head} — пауза ({paused(chan)[:60]})")
+        elif needs_verify(chan):
+            lines.append(f"🔑 {head} — YouTube ждёт подтверждения личности")
+        elif st["blocked"]:
+            soon = f"; может открыться раньше — {_when(st['next_free'])}" \
+                if st["next_free"] and st["next_free"] < st["blocked"] - 1800 else ""
+            lines.append(f"⛔ {head} — лимит. Бот повторит после {_when(st['blocked'])}{soon}")
+        elif st["left"] == 0 and st["next_free"] > time.time():
+            lines.append(f"⚠️ {head} — скорее всего, на пределе. Следующая загрузка освободится {_when(st['next_free'])}")
+        elif st["left"] is not None:
+            lines.append(f"✅ {head} — можно выкладывать, примерно ещё {st['left']}")
+        else:
+            lines.append(f"✅ {head} — можно выкладывать (потолок канала ещё не известен)")
+    return "\n".join(lines)
+
+
 def limit_msg(chan: str) -> str:
     t = time.strftime("%d.%m %H:%M", time.localtime(limit_until(chan) or time.time() + LIMIT_HOURS * 3600))
     return (f"Канал «{_chan(chan)['name']}» упёрся в суточный лимит загрузок YouTube (у неподтверждённых каналов "
@@ -711,6 +789,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     pass
             _remember(ctx, chan)
             res["ok"] = True
+            _note_upload(chan)
         except Exception as e:
             res["error"] = str(e)[:300]
             try:
@@ -719,6 +798,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 body = ""
             if LIMIT_RE.search(body):
                 _limit_flag(chan).write_text(str(time.time() + LIMIT_HOURS * 3600 + 600))
+                _note_limit(chan)
                 res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
                 try:   # закрываем окно загрузки, чтобы в Studio не копились пустые черновики
                     _click_first(page, ["#close-button", "ytcp-button#close-button"], 3000)
