@@ -7,13 +7,27 @@
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
 
-DIR = Path.home() / "shorts-bot"
+
+def _pick_dir() -> Path:
+    """Всё про бота храним на диске D (D:\\Claude\\shorts-bot); диска D нет — в папке пользователя, как раньше.
+    Свою папку можно задать переменной SHORTS_BOT_DIR."""
+    if os.environ.get("SHORTS_BOT_DIR"):
+        return Path(os.environ["SHORTS_BOT_DIR"])
+    if Path("D:/").exists():
+        return Path("D:/Claude/shorts-bot")
+    return Path.home() / "shorts-bot"
+
+
+DIR = _pick_dir()
+OLD = Path.home() / "shorts-bot"   # где бот жил раньше (диск C)
 REPO_ZIP = "https://codeload.github.com/Valijan/shorts-bot/zip/refs/heads/main"
 FFMPEG_ZIPS = ["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"]
@@ -30,8 +44,49 @@ def get(url, timeout=600):
     return urllib.request.urlopen(url, timeout=timeout).read()
 
 
+def _stop_old_bot(old: Path):
+    """Перед переносом останавливаем бота, запущенного из старой папки (иначе файлы заняты)."""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '" + str(old) + "\\*' -or "
+          "$_.CommandLine -like '*" + str(old) + "\\*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+    except Exception as e:
+        print("не удалось остановить старого бота:", e)
+    time.sleep(3)
+
+
+def _migrate():
+    """Бот уже стоит на диске C — переносим всю папку (настройки, данные, вход в YouTube, git) на D."""
+    if DIR == OLD or not OLD.exists() or DIR.exists() and any(DIR.iterdir()):
+        return
+    step(f"Переношу бота с {OLD} на {DIR} (может занять несколько минут)…")
+    _stop_old_bot(OLD)
+    DIR.parent.mkdir(parents=True, exist_ok=True)
+    if DIR.exists():
+        DIR.rmdir()
+    try:   # сначала копия (окружение Python не копируем — оно привязано к старому пути, соберём заново)
+        shutil.copytree(OLD, DIR, ignore=lambda d, names: ["venv"] if Path(d) == OLD else [])
+    except Exception as e:
+        shutil.rmtree(DIR, ignore_errors=True)
+        raise RuntimeError(f"перенос на диск D не удался ({e}). Старая папка {OLD} не тронута — "
+                           "закрой бота и запусти установку ещё раз") from None
+    env = DIR / ".env"
+    if env.exists():   # пути в настройках — на новое место
+        t = env.read_text(encoding="utf-8")
+        for a, b in ((OLD.as_posix(), DIR.as_posix()), (str(OLD), str(DIR))):
+            t = t.replace(a, b)
+        env.write_text(t, encoding="utf-8")
+    shutil.rmtree(OLD, ignore_errors=True)   # копия на D готова — старую папку на C убираем
+    if OLD.exists():
+        print(f"Перенесено в {DIR}. Часть старой папки {OLD} занята другой программой — удали её вручную, "
+              "когда закроешь эту программу (например, сессию Claude Code в этой папке).")
+    else:
+        print(f"Перенесено. Папки {OLD} больше нет — всё в {DIR}.")
+
+
 def main():
-    DIR.mkdir(exist_ok=True)
+    _migrate()
+    DIR.mkdir(parents=True, exist_ok=True)
     step("Скачиваю бота с GitHub…")
     with zipfile.ZipFile(io.BytesIO(get(REPO_ZIP))) as z:
         top = z.namelist()[0].split("/")[0]

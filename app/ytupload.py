@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
+from . import store
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +95,9 @@ def _context(p, headless: bool, chan: str = "game"):
     уже занят (код 21), поэтому окно входа, проверка и загрузка одного канала ждут друг друга."""
     lock = _PROFILE_LOCKS.setdefault(_chan(chan)["profile"], threading.Lock())
     got = lock.acquire(timeout=900 if headless else 120)
+    if not got:   # Chrome всё равно не откроет занятый профиль (код 21) — говорим понятно
+        raise RuntimeError(f"браузер канала «{_chan(chan)['name']}» занят другой загрузкой или окном входа — "
+                           "повторю позже")
     try:
         ctx = _open_context(p, headless, chan)
     except Exception:
@@ -245,10 +249,7 @@ DAY = 24 * 3600
 
 
 def _jload(f: Path) -> dict:
-    try:
-        return json.loads(f.read_text())
-    except Exception:
-        return {}
+    return store.read_json(f, {}) or {}
 
 
 def _uploads(chan: str) -> list[float]:
@@ -256,15 +257,16 @@ def _uploads(chan: str) -> list[float]:
 
 
 def _note_upload(chan: str):
-    d = _jload(UPLOG)
-    d[chan] = [t for t in d.get(chan, []) if t > time.time() - 2 * DAY] + [time.time()]
-    UPLOG.write_text(json.dumps(d))
+    def add(d):   # игровой и кино-канал грузятся параллельно — пишем под общей блокировкой
+        d = d or {}
+        d[chan] = [t for t in d.get(chan, []) if t > time.time() - 2 * DAY] + [time.time()]
+        return d
+    store.update_json(UPLOG, add, {})
 
 
 def _note_limit(chan: str):
-    d = _jload(CAPS)
-    d[chan] = {"cap": len(_uploads(chan)), "ts": time.time()}
-    CAPS.write_text(json.dumps(d))
+    cap = len(_uploads(chan))
+    store.update_json(CAPS, lambda d: {**(d or {}), chan: {"cap": cap, "ts": time.time()}}, {})
 
 
 def limit_status(chan: str) -> dict:
@@ -536,8 +538,11 @@ def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
             while time.time() - t0 < timeout and ctx.pages:
                 vis = _verify_visible(page) or "accounts.google.com" in page.url
                 seen = seen or vis
-                # окно проверки было и пропало (или не появилось за минуту) — проверка пройдена
-                if (seen and not vis and "upload" in page.url) or (not seen and time.time() - t0 > 60):
+                # окно проверки было и пропало — пройдена; не появилось за 2 минуты, а страница загрузки
+                # открыта (вход есть, файл выбрать можно) — Google проверку больше не просит
+                if (seen and not vis and "upload" in page.url) or \
+                        (not seen and time.time() - t0 > 120 and _logged_in(page)
+                         and page.locator("input[type=file]").count() > 0):
                     _verify_flag(chan).unlink(missing_ok=True)
                     time.sleep(3)
                     ctx.close()
@@ -802,20 +807,46 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             if not _click_first(page, [f"tp-yt-paper-radio-button[name='{visibility}']", f"[name='{visibility}']"],
                                 10000):
                 raise RuntimeError("не нашёл выбор видимости")
-            # ждём, пока файл догрузится (иначе при закрытии браузера загрузка оборвётся)
-            t0 = time.time()
-            while time.time() - t0 < 1200:
+            # ждём, пока файл догрузится (иначе при закрытии браузера загрузка оборвётся). Готово — когда
+            # строка хода загрузки есть и в ней больше нет процентов. Строки нет совсем минуту —
+            # Studio поменяла окно: не выдаём «выложено» вслепую, а останавливаемся с ошибкой.
+            t0, missing = time.time(), 0
+            while True:
                 txt = ""
                 try:
-                    txt = page.locator("ytcp-video-upload-progress").first.inner_text(timeout=3000)
+                    txt = page.locator("ytcp-video-upload-progress").first.inner_text(timeout=3000).strip()
                 except Exception:
                     pass
-                if not re.search(r"\d+\s?%", txt):
+                if txt and not re.search(r"\d+\s?%", txt):
                     break
+                missing = 0 if txt else missing + 1
+                if missing >= 15:
+                    raise RuntimeError("не видно, догрузилось ли видео (Studio не показывает ход загрузки)")
+                if time.time() - t0 > 1800:
+                    raise RuntimeError("видео не догрузилось за 30 минут")
                 page.wait_for_timeout(3000)
             if not _click_first(page, ["#done-button"], 20000):
                 raise RuntimeError("не нажимается «Сохранить/Опубликовать»")
-            page.wait_for_timeout(5000)
+            res["published"] = True   # дальше видео уже на канале: при любом сбое черновик НЕ удаляем
+            # подтверждение от Studio: окно «Видео опубликовано/сохранено» или закрытое окно загрузки
+            done_rx = re.compile(r"Видео опубликован|Видео сохранен|Video published|Video saved|"
+                                 r"запланирован|scheduled|ещё обрабатывается|still processing", re.I)
+            confirmed = False
+            for _ in range(15):
+                page.wait_for_timeout(2000)
+                try:
+                    if page.locator("ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog").first.is_visible():
+                        confirmed = True
+                    elif done_rx.search(page.locator("body").inner_text(timeout=3000)):
+                        confirmed = True
+                    elif not page.locator("ytcp-uploads-dialog #done-button").first.is_visible():
+                        confirmed = True   # окно загрузки закрылось само — Studio приняла
+                except Exception:
+                    pass
+                if confirmed:
+                    break
+            if not confirmed:
+                raise RuntimeError("Studio не подтвердила публикацию — проверь видео в Studio вручную")
             if not res["url"]:
                 try:
                     h = page.locator("a[href*='youtu.be/'], a[href*='/shorts/']").first.get_attribute(
@@ -823,9 +854,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     res["url"] = h if "/channel/" not in h else ""
                 except Exception:
                     pass
-            _remember(ctx, chan)
+            if not res["url"] and res.get("draft_id"):
+                res["url"] = f"https://youtube.com/shorts/{res['draft_id']}"
             res["ok"] = True
-            _note_upload(chan)
         except Exception as e:
             res["error"] = str(e)[:300]
             try:
@@ -852,8 +883,12 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             except Exception:
                 pass
             log.warning("youtube upload failed: %s", e)
-            # загрузка оборвалась, а видео уже на канале (черновик) — удаляем, иначе повтор даст дубль
-            if res.get("draft_id") and not res.get("verify"):
+            # загрузка оборвалась, а видео уже на канале (черновик) — удаляем, иначе повтор даст дубль.
+            # Если «Опубликовать» уже нажат — это не черновик: ничего не удаляем, только сообщаем.
+            if res.get("published") and res.get("draft_id"):
+                res["error"] += (f" Видео могло выйти: https://youtube.com/shorts/{res['draft_id']} — "
+                                 "проверь в Studio, прежде чем выкладывать снова.")
+            elif res.get("draft_id") and not res.get("verify"):
                 try:
                     res["draft_deleted"] = _delete_video(page, res["draft_id"])
                 except Exception as e2:
@@ -863,14 +898,22 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                                      "удали его, чтобы не было дубля.")
         finally:
             ctx.close()
+    if res["ok"]:   # учёт — после загрузки и вне try: его сбой не должен превращать успех в «ошибку»
+        try:
+            _remember_browser = _CTX_BROWSER.pop(id(ctx), None)
+            if _remember_browser:
+                _browser_file(chan).write_text(_remember_browser)
+            _note_upload(chan)
+        except Exception as e:
+            log.warning("журнал загрузок: %s", e)
     return res
 
 
 def available() -> bool:
     try:
-        import playwright  # noqa: F401
-        return True
-    except ImportError:
+        import importlib.util
+        return importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
         return False
 
 

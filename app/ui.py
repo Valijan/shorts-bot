@@ -25,6 +25,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton as B
                            Message, ReplyKeyboardMarkup)
 
 from . import config as cfg
+from . import store
 from . import digest, live, social, ytupload
 
 log = logging.getLogger(__name__)
@@ -58,14 +59,11 @@ def now_local() -> datetime:
 # ---------- очередь публикаций и расписание ----------
 
 def _q() -> list:
-    try:
-        return json.loads(PUBQ.read_text())
-    except Exception:
-        return []
+    return store.read_json(PUBQ, []) or []
 
 
 def _q_save(q: list):
-    PUBQ.write_text(json.dumps(q))
+    store.write_json(PUBQ, q)
 
 
 def next_slot() -> str:
@@ -86,8 +84,16 @@ def _meta(cid: str) -> dict:
         return {}
 
 
+PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас
+
+
 async def pub_enqueue(bot: Bot, cid: str, chat: int):
-    """Одобренный клип: сразу в публикацию или в очередь по расписанию."""
+    """Одобренный клип: сразу в публикацию или в очередь по расписанию. Второе нажатие «Выложить»
+    на тот же клип второй раз в очередь его не ставит."""
+    waiting = {c for c, _ in list(B.YTQ._queue)} | {c for c, _ in _q()} | {PUBLISHING["cid"]}
+    if cid in waiting:
+        await bot.send_message(chat, "Этот клип уже в очереди на публикацию.")
+        return
     mf = B.OUTBOX / f"{cid}.json"
     try:   # пометка «одобрен» — после перезапуска бот сам доопубликует его
         meta = json.loads(mf.read_text())
@@ -121,10 +127,7 @@ def q_counts() -> str:
 
 
 def _retry_load() -> list:
-    try:
-        return json.loads(RETRYQ.read_text())
-    except Exception:
-        return []
+    return store.read_json(RETRYQ, []) or []
 
 
 CLAIMS = cfg.DATA_DIR / "yt-claims.json"
@@ -223,7 +226,7 @@ async def scheduler(bot: Bot):
             due = [x for x in rq if x[2] <= time.time()]
             if due:
                 rq.remove(due[0])
-                RETRYQ.write_text(json.dumps(rq))
+                store.write_json(RETRYQ, rq)
                 await B.YTQ.put((due[0][0], due[0][1]))
         except Exception:
             log.exception("retry queue")
@@ -260,6 +263,14 @@ def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""
 
 
 async def publish(bot: Bot, cid: str, chat: int):
+    PUBLISHING["cid"] = cid
+    try:
+        await _publish(bot, cid, chat)
+    finally:
+        PUBLISHING["cid"] = None
+
+
+async def _publish(bot: Bot, cid: str, chat: int):
     f, mf = B.OUTBOX / f"{cid}.mp4", B.OUTBOX / f"{cid}.json"
     if not f.exists():
         await bot.send_message(chat, "Клип уже удалён (старше 7 дней).")
@@ -300,6 +311,11 @@ async def publish(bot: Bot, cid: str, chat: int):
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
+        if p == "yt" and res.get("ok"):
+            try:   # запоминаем: этот клип этого видео уже на канале — повторно не выкладываем
+                B.note_published(meta.get("key", ""), res.get("url", ""))
+            except Exception as e:
+                log.warning("журнал выложенных клипов: %s", e)
         if res["ok"]:
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             if res.get("dup"):
@@ -318,7 +334,7 @@ async def publish(bot: Bot, cid: str, chat: int):
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         rq = [x for x in _retry_load() if x[0] != cid] + [[cid, chat, limited + 60]]
-        RETRYQ.write_text(json.dumps(rq))
+        store.write_json(RETRYQ, rq)
         await msg.edit_text("\n".join(lines) + f"\n\n🗓 Отложенных клипов: {len(rq)}.")
         return
     if failed:
@@ -881,6 +897,8 @@ async def quick_button(m: Message):
 async def awaited_text(m: Message):
     kind, t = AWAIT.pop(m.from_user.id), m.text.strip()
     uid = m.from_user.id
+    if B.KEY_RE.search(t):   # прислали ключ ИИ, а не ник/канал — ставим ключ и убираем его из чата
+        return await B.aikey_pasted(m)
     if kind == "auto_add":
         login = live.parse_channel(t) if hasattr(live, "parse_channel") else t
         login = (login or t).lstrip("@").split("/")[-1].lower()
@@ -944,7 +962,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             B.YTQ.task_done()
             ids.add(cid)
         _q_save([])
-        RETRYQ.write_text("[]")
+        store.write_json(RETRYQ, [])
         for cid in ids:   # снять «одобрен», чтобы после перезапуска не доопубликовалось само
             mf = B.OUTBOX / f"{cid}.json"
             try:

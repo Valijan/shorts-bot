@@ -87,17 +87,29 @@ def _tiktok(page, path: Path, caption: str):
     btn = page.locator("button[data-e2e='post_video_button'], button:has-text('Опубликовать'), "
                        "button:has-text('Post')").first
     t0 = time.time()
-    while time.time() - t0 < 900:
+    while True:
         try:
             if btn.is_enabled(timeout=3000) and btn.get_attribute("aria-disabled") != "true":
                 break
         except Exception:
             pass
+        if time.time() - t0 > 900:   # раньше жали всё равно и рапортовали успех — теперь честная ошибка
+            raise RuntimeError("TikTok не дал опубликовать: видео не догрузилось за 15 минут")
         page.wait_for_timeout(3000)
     btn.click()
     page.wait_for_timeout(3000)
     _click_first(page, ["button:has-text('Опубликовать сейчас')", "button:has-text('Post now')"], 3000)
-    page.wait_for_timeout(8000)
+    # успех — только когда TikTok сам это подтвердил (сообщение или переход к списку роликов)
+    ok_rx = "text=/опубликован|Видео загружено|Your video (has been|was) (posted|uploaded)|Video (posted|uploaded)|Manage your posts|Управл/i"
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        try:
+            if page.locator(ok_rx).first.is_visible(timeout=3000) or "/content" in page.url or "/manage" in page.url:
+                return
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+    raise RuntimeError("TikTok не подтвердил публикацию за 2 минуты — проверь профиль вручную, прежде чем повторять")
 
 
 IG_POPUP_BTNS = ["button:has-text('Не сейчас')", "button:has-text('Not Now')", "button:has-text('Not now')",
