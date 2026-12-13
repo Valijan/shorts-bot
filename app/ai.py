@@ -360,8 +360,10 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                       "«Учитель раскусил подставу — такого ответа не ждал никто 👇», «Они связались не с тем парнем 😬»;\n"
                       "  action — одно конкретное действие из кульминации сцены, просто и прямо: "
                       "«Он отомстил 😱», «Мальчик из самолёта изменил жизнь начальницы 🥲», «Сбежал из ловушки 🤯»;\n"
-                      "  detail — незаметная деталь/секрет, ТОЛЬКО если фильм известный и персонаж узнаваемый: "
-                      "«Скрытый трюк Тони Старка, который никто не заметил 🤯».\n"
+                      "  detail — деталь, которая правда есть в этой сцене, ТОЛЬКО если фильм известный и персонаж "
+                      "узнаваемый: «Как Тони Старк собрал костюм в пещере 🤯».\n"
+                      "Заголовок обещает только то, что зритель увидит в этой сцене: без «никто не заметил», "
+                      "«ты не поверишь», «шок», капса и выдуманных фактов. "
                       "Не раскрывай концовку, без названия фильма и хэштегов, без «Часть». Тип всегда best. "
                       "В поле hero — кто этот выделившийся персонаж, 1–3 слова без имени актёра, "
                       "напр. «Гений аферы», «Новичок», «Наёмник», «Детектив». "
@@ -369,8 +371,11 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                       "напр. «ОН ЗНАЛ ВСЁ», «НЕ ТОТ ЧЕЛОВЕК».")
     else:
         title_rule = (f"Для каждого дай заголовок-крючок для плашки в начале ролика ({lang_name} язык,\n"
-                      "до 40 символов, лучше вопрос или интрига, без хэштегов; самое сильное слово выдели "
-                      "звёздочками, напр. «iPhone *худшая* платформа?»)\nи тип: kill, tip, funny или best.")
+                      "до 40 символов, без хэштегов и эмодзи): что конкретно происходит — кто и что сделал, "
+                      "напр. «Фанни *вынесла* всю команду», «Камбэк с одной вышкой». Только то, что видно "
+                      "и слышно в фрагменте: не выдумывай героев, счёт и рекорды, без «шок», «ты не поверишь», "
+                      "капса и ложной интриги. Самое сильное слово выдели звёздочками.)\n"
+                      "и тип: kill, tip, funny или best.")
     hero_field = ', "pattern":"cliff", "hero":"...", "cover":"..."' if content == "movie" else ""
     soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит ~6 с — весь ролик укладываем в минуту
     length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
@@ -695,26 +700,84 @@ def split_sequential(duration, segments, cuts, lmin, lmax) -> list[dict]:
 # ---------- Текст для публикации ----------
 
 _BASE_TAGS = {
-    "mlbb": "#mlbb #mobilelegends #mobilelegendsbangbang #mlbbshorts #shorts",
-    "pubg": "#pubgmobile #pubg #pubgm #pubgshorts #shorts",
-    "movie": "#фильм #кино #моменты #shorts",
-    "auto": "#shorts #viral",
+    "mlbb": "#mlbb #mobilelegends #shorts",
+    "pubg": "#pubgmobile #pubg #shorts",
+    "movie": "#фильм #кино #shorts",
+    "auto": "#shorts",
 }
 _TYPE_WORD = {"kill": "килл-момент", "tip": "полезный совет", "funny": "смешной момент"}
+MAX_TAGS = 6   # YouTube показывает первые 3 над названием, а при 15+ хэштегах игнорирует все
+# хэштеги, которые ничего не говорят о ролике (TikTok-мусор и «просьбы о рекомендациях»)
+_JUNK_TAGS = {"#viral", "#fyp", "#foryou", "#foryoupage", "#рек", "#рекомендации", "#врек", "#втоп",
+              "#тренды", "#trending", "#топ", "#хочуврек", "#xyzbca", "#like", "#follow", "#subscribe"}
+# герой в названии → тег героя: такие ищут чаще общих
+_HERO_TAGS = {"фанни": "fanny", "fanny": "fanny", "лин": "ling", "ling": "ling", "госу": "gusion",
+              "gusion": "gusion", "ланселот": "lancelot", "lancelot": "lancelot", "хаябуса": "hayabusa",
+              "hayabusa": "hayabusa", "чоу": "chou", "chou": "chou", "лейла": "layla", "layla": "layla",
+              "мия": "miya", "miya": "miya", "алукард": "alucard", "alucard": "alucard", "кагура": "kagura",
+              "kagura": "kagura", "бенедетта": "benedetta", "benedetta": "benedetta", "джулиан": "julian",
+              "julian": "julian"}
+# приёмы кликбейта: модерация конкурсов (Moonton п.7) и YouTube снимают за них ролики
+_BAIT = re.compile(r"(?<!\w)(шок\w*|ты не поверишь|вы не поверите|никто не (ожидал|заметил|знал)|"
+                   r"смотри(те)? до конца|100\s*%|срочно|you won'?t believe|watch (till|to) the end)"
+                   r"(?!\w)[!.:]*", re.I)
+_EMO = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+
+
+def clean_title(title: str, limit: int = 70) -> str:
+    """Название без кликбейта: без «шок/смотри до конца», капса, !!!, хэштегов и лишних эмодзи."""
+    t = re.sub(r"#\S+", "", (title or "").replace("*", ""))
+    t = _BAIT.sub("", t)
+    emo = _EMO.findall(t)
+    t = _EMO.sub("", t)
+    t = re.sub(r"([!?])[!?]+", r"\1", t)
+    t = re.sub(r"[,\s]+(который|которая|которое|которые|которого|которую|что|как|и)\W*$", "", t.strip(), flags=re.I)
+    # слова капсом длиннее 3 букв (кроме аббревиатур вроде MLBB, PUBG) — обычным регистром
+    t = re.sub(r"\b([А-ЯЁA-Z]{4,})\b",
+               lambda m: m[1] if m[1] in {"MLBB", "PUBG", "SAVAGE", "MANIAC", "AWM"}
+               else m[1].capitalize() if m.start() == 0 else m[1].lower(), t.strip())
+    t = re.sub(r"\s+([!?.,…])", r"\1", re.sub(r"\s{2,}", " ", t)).strip(" |-—:,")
+    if t and t[0].islower():
+        t = t[0].upper() + t[1:]
+    if len(t) > limit:
+        t = t[:limit].rsplit(" ", 1)[0].rstrip(" |-—:,") + "…"
+    return (t + (" " + emo[0] if emo else "")).strip()
+
+
+# теги чужой игры в клипе — ошибка ИИ: зритель MLBB не ищет #pubg
+_OTHER_GAME = {"mlbb": re.compile(r"pubg|пубг|пабг|battleground", re.I),
+               "pubg": re.compile(r"mlbb|млбб|mobilelegend|bangbang", re.I)}
+
+
+def clean_tags(raw: str, base: str = "", title: str = "", limit: int = MAX_TAGS, content: str = "") -> str:
+    """Хэштеги: с #, без дублей и мусора, сначала ниша и герой, #shorts всегда последним."""
+    other = _OTHER_GAME.get(content)
+    out, seen = [], set()
+    hero = [f"#{v}" for k, v in _HERO_TAGS.items() if re.search(rf"(?<!\w){k}", title or "", re.I)]
+    for tok in (base.split() + hero[:1] + re.split(r"[\s,]+", raw or "")):
+        tag = re.sub(r"[^\w#]", "", tok.strip())
+        if not tag.strip("#"):
+            continue
+        tag = "#" + tag.lstrip("#").lower()
+        if tag in seen or tag in _JUNK_TAGS or tag == "#shorts" or len(tag) > 30 or (other and other.search(tag)):
+            continue
+        seen.add(tag)
+        out.append(tag)
+    return " ".join(out[:limit - 1] + ["#shorts"])
 
 
 def publish_text(clip: dict, segments, content: str, lang: str = "ru", must_tags: str = "") -> dict:
     """Название, описание и хэштеги для YouTube Shorts / TikTok / Reels."""
     res = _publish_text(clip, segments, content, lang)
-    if must_tags:  # обязательные теги кампании — всегда первыми
+    if must_tags:  # обязательные теги кампании — всегда первыми и не срезаются лимитом
         rest = [t for t in res["tags"].split() if t.lower() not in must_tags.lower().split()]
         res["tags"] = " ".join(must_tags.split() + rest)
     return res
 
 
 def _movie_publish(clip: dict, segments, lang: str) -> dict:
-    """Формат топовых кино-каналов: «Интрига 🤯 | Название | Фильм #фильм #кино #эдит»."""
-    hook = (clip.get("title") or "Он не ожидал такого 🤯").replace("*", "").strip()
+    """Формат кино-каналов: «Интрига 🤯 | Название фильма #кино #фильм» (+ #shorts добавит бот)."""
+    hook = clean_title(clip.get("title") or "Он не ожидал такого ответа 😬", 60)
     film, kind = "", "Фильм"
     src = (clip.get("film") or "").strip()
     if cfg.LLM_ON and (src or segments):
@@ -722,7 +785,8 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
         prompt = f"""Определи фильм или сериал. Название исходного видео/файла: «{src or 'неизвестно'}».
 Реплики из сцены: {said or '(нет)'}
 Ответь ТОЛЬКО JSON: {{"film":"официальное название в русском прокате (коротко, без года, если не нужен)
-или пусто, если не уверен","kind":"Фильм" или "Сериал","desc":"1 предложение о сцене без спойлера развязки"}}"""
+или пусто, если не уверен","kind":"Фильм" или "Сериал","desc":"1 предложение о том, что происходит в сцене,
+без спойлера развязки и без выдуманных деталей"}}"""
         try:
             data = _json(_claude(prompt, 300)) or {}
             film = str(data.get("film") or "").strip()[:40]
@@ -733,23 +797,25 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
             desc = ""
     else:
         desc = ""
-    # как у роликов-выбросов: «Крючок 😬 | Название фильма #movies #moment» — название вместо слова «Фильм»
-    tags = "#фильм #кино #movies #moment"
-    title = " | ".join(x for x in (hook, film or kind) if x) + " " + tags
-    return {"title": title[:100], "desc": (desc + "\n\n" if desc else "") + tags + " #shorts",
-            "tags": tags + " #shorts" + (f" #{re.sub(r'[^\w]', '', film.lower())}" if film else "")}
+    film_tag = re.sub(r"[^\w]", "", film.lower())
+    tags = clean_tags(f"#movies {('#' + film_tag) if film_tag else ''} #моменты",
+                      "#сериал #кино" if kind == "Сериал" else _BASE_TAGS["movie"])
+    # в названии — интрига и фильм; два тега ниши, остальное в описании (название режется после ~40 знаков)
+    title = " | ".join(x for x in (hook, film or kind) if x)
+    title = f"{title} {' '.join(tags.split()[:2])}"[:100]
+    return {"title": title, "desc": (desc + "\n\n" if desc else "") + tags, "tags": tags}
 
 
 def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
     if content == "movie":
         return _movie_publish(clip, segments, lang)
-    tags = _BASE_TAGS.get(content, _BASE_TAGS["auto"])
-    fallback_title = clip.get("title") or {"mlbb": "Этот момент в MLBB 🔥", "pubg": "Жёсткий момент в PUBG Mobile",
-                                           "movie": "Лучший момент фильма"}.get(content, "Смотри до конца 👀")
-    base = {"title": fallback_title[:90],
+    base_tags = _BASE_TAGS.get(content, _BASE_TAGS["auto"])
+    fallback_title = clip.get("title") or {"mlbb": "Момент из катки в MLBB", "pubg": "Момент из катки в PUBG Mobile",
+                                           "movie": "Лучший момент фильма"}.get(content, "Момент со стрима")
+    base = {"title": clean_title(fallback_title),
             "desc": f"{_TYPE_WORD.get(clip.get('type'), 'лучший момент').capitalize()}. "
                     f"Подписывайся, чтобы не пропустить новые! 🔔",
-            "tags": tags}
+            "tags": clean_tags("", base_tags, fallback_title, content=content)}
     if not cfg.LLM_ON:
         return base
     said = " ".join(s["t"] for s in segments
@@ -767,17 +833,21 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
 (YouTube Shorts, TikTok, Reels). Тематика: {game or content}. Тип момента: {clip.get('type', '')}.
 Рабочий заголовок: {clip.get('title', '')}. Что звучит в ролике: {said or '(почти без речи)'}
 Язык: {LANG_NAMES.get(lang, 'русский')}.{rule}
-Ответь ТОЛЬКО JSON: {{"title":"до 70 символов, цепляет, 1 эмодзи","desc":"1–2 предложения + призыв подписаться",
-"tags":"8–12 хэштегов через пробел, популярные и нишевые, обязательно #shorts"}}"""
+Правила названия: до 60 символов, главное (герой, действие) — в первых 40 символах, 1 эмодзи в конце.
+Название честно описывает то, что в ролике: без «шок», «ты не поверишь», «смотри до конца», капса,
+«!!!» и обещаний, которых в видео нет — за кликбейт ролики снимают с конкурсов и рекомендаций.
+Ответь ТОЛЬКО JSON: {{"title":"...","desc":"1–2 предложения о моменте + призыв подписаться",
+"tags":"3–5 хэштегов через пробел по делу: игра, герой или тип момента; без #viral #fyp #рек"}}"""
     try:
         data = _json(_claude(prompt, 600)) or {}
-        return {"title": str(data.get("title") or base["title"])[:100],
+        title = clean_title(str(data.get("title") or ""), 60) or base["title"]
+        return {"title": title,
                 "desc": str(data.get("desc") or base["desc"])[:500],
-                "tags": str(data.get("tags") or tags)[:300]}
+                "tags": clean_tags(str(data.get("tags") or ""), base_tags, f"{title} {clip.get('title', '')}",
+                                   content=content)}
     except Exception as e:
         log.warning("publish_text failed: %s", e)
         return base
-
 
 
 GAME_TITLE = {"mlbb": re.compile(r"mlbb|mobile ?legends|млбб|мобайл ?легенд|bang ?bang", re.I),

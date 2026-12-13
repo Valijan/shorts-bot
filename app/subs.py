@@ -92,7 +92,7 @@ KEYWORDS = re.compile(
     r"kill\w*|хэдшот\w*|хедшот\w*|headshot|клатч|clutch|вайп|ace|эйс|топ|победа|victory|лорд|"
     r"черепах\w*|фанни|fanny|лин|ling|госу|gusion|ланс\w*|lancelot|хаябуса|hayabusa|чоу|chou|"
     r"лейла|layla|мия|miya|алукард|alucard|кагура|kagura|бенедетта|benedetta|джулиан|julian|"
-    r"чикен|chicken|awm|м416|m416|авм|ультa|ульт\w*)$", re.I)
+    r"чикен|chicken|awm|м416|m416|авм|ульт\w*)$", re.I)
 SWEAR = re.compile(
     r"(х[уy][йяеёию]|п[иеё]зд|[её]б[аеуиыо]|бля|сук[аи]|муда|пидор|залуп|шлюх|f+u+c+k|shit|bitch)", re.I)
 
@@ -104,14 +104,37 @@ def censor_word(w: str) -> str:
     return w
 
 
+# Whisper на тишине и музыке «слышит» титры из обучающих видео — на экране их быть не должно.
+HALLUCINATION = re.compile(
+    r"субтитр\w*\s+(сделал|создавал|делал|подготовил)|редактор субтитров|корректор|"
+    r"продолжение следует|спасибо за просмотр|подписывайтесь на (наш )?канал|ставьте лайк|"
+    r"dimatorzok|amara\.org|thanks? for watching|subscribe to|"
+    r"^\W*(музыка|music|аплодисменты|смех)\W*$", re.I)
+
+
+def drop_hallucinations(segments):
+    return [s for s in segments if not HALLUCINATION.search(s.get("t") or
+            " ".join(w["w"] for w in s.get("words", [])))]
+
+
+# Короткие служебные слова не оставляем в конце строки — они читаются со следующим словом:
+# «ПОШЁЛ В» / «ЛЕС» → «ПОШЁЛ» / «В ЛЕС».
+GLUE = {"в", "во", "на", "и", "а", "но", "с", "со", "к", "ко", "у", "о", "об", "от", "до", "по", "за",
+        "из", "не", "ни", "же", "что", "как", "для", "без", "под", "над", "при", "the", "a", "an", "to",
+        "of", "in", "on", "and", "va", "bu", "u"}
+
+
 def _chunks_from_words(words, max_words=3, max_chars=16):
     chunks, cur = [], []
     for w in words:
         gap = cur and w["s"] - cur[-1]["e"] > 0.6
         long = cur and (len(cur) >= max_words or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars)
         if gap or long:
+            carry = []
+            if long and not gap and len(cur) > 1 and cur[-1]["w"].lower().strip(".,!?…") in GLUE:
+                carry = [cur.pop()]   # предлог/союз переносим в следующую строку
             chunks.append(cur)
-            cur = []
+            cur = carry
         cur.append(w)
         if w["w"][-1:] in ".!?,…":
             chunks.append(cur)
@@ -119,6 +142,12 @@ def _chunks_from_words(words, max_words=3, max_chars=16):
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def _clean_word(w: str) -> str:
+    """Слово на экране: без эмодзи, хвостовых запятых и точек; ?! и многоточие оставляем."""
+    w = no_emoji(w)
+    return w if w.endswith("...") else w.rstrip(",.;:")
 
 
 def _words_from_segments(segments):
@@ -146,6 +175,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     hl = r"{\c" + COLORS.get(st.get("color", "yellow"), COLORS["yellow"]) + "}"
     """segments — сегменты с абсолютным временем; start/end — границы клипа."""
     dur = end - start
+    segments = drop_hallucinations(segments)
     if word_level:
         words = [w for s in segments for w in s.get("words", [])]
     else:
@@ -154,6 +184,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         {"s": max(0.0, w["s"] - start), "e": min(dur, w["e"] - start), "w": w["w"].strip()}
         for w in words if w["e"] > start and w["s"] < end and w["w"].strip()
     ]
+    words = [w for w in words if _clean_word(w["w"])]
     if mute:  # во время озвучки показываем её текст вместо оригинальных реплик
         words = [w for w in words if not any(a < (w["s"] + w["e"]) / 2 < b for a, b in mute)]
     if overlay:
@@ -225,7 +256,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     for ci, ch in enumerate(chunks):
         nxt = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else dur
         ch_end = min(nxt, ch[-1]["e"] + 0.35)
-        texts = [_esc(w["w"].upper() if upper else w["w"]) for w in ch]
+        texts = [_esc(_clean_word(w["w"]).upper() if upper else _clean_word(w["w"])) for w in ch]
         # ключевые слова — цветом всегда (в режиме «по слову» и вне подсветки)
         texts = [f"{kw_col}{t}{RESET}" if KEYWORDS.match(ch[i]["w"].strip(".,!?…")) else t
                  for i, t in enumerate(texts)]
@@ -303,7 +334,7 @@ def _movie_lines(words, dur, h: int = 1080) -> list[str]:
         fill, glow = MOVIE_GLOWS[ci % len(MOVIE_GLOWS)]
         nxt = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else dur
         ch_end = min(nxt, ch[-1]["e"] + 0.3)
-        texts = [_esc(w["w"].upper().strip(",.")) for w in ch]
+        texts = [_esc(_clean_word(w["w"]).upper()) for w in ch]
         for wi, w in enumerate(ch):
             w_end = ch[wi + 1]["s"] if wi + 1 < len(ch) else ch_end
             if w_end <= w["s"]:
