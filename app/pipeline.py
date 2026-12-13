@@ -28,6 +28,22 @@ AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
 MOVIE_W, MOVIE_H = 1080, 1080
 MOVIE_FORCE = {"jumpcut": "off", "fx": "off", "music": "off", "teaser": "off", "loop": "off",
                "pbar": "off", "title": "off", "review": "off", "mode": "movie"}
+# «Кадр: весь экран» — фильм на весь вертикальный экран, крупно по лицам (как у кино-рефов владельца)
+MOVIE_FULL_W, MOVIE_FULL_H = 1080, 1920
+
+
+def movie_size(st: dict) -> tuple[int, int]:
+    """Размер кадра нарезки фильма: квадрат 1:1 (по умолчанию) или весь экран 9:16."""
+    return (MOVIE_FULL_W, MOVIE_FULL_H) if st.get("kino_frame") == "full" else (MOVIE_W, MOVIE_H)
+
+
+def clip_len(c: dict) -> float:
+    """Длина ролика: у сюжетного — сумма кусков, у обычного — конец минус начало."""
+    if c.get("beats"):
+        return sum(b[1] - b[0] for b in c["beats"])
+    return c["end"] - c["start"]
+
+
 # промежуточный кодек кино: почти без потерь; лимит Telegram 50 МБ соблюдает финальный проход (enc.finalize)
 MOVIE_ENC = enc.MID
 # цвет как у референса: контрастнее, холоднее (бирюзовые тени), чуть резче
@@ -153,7 +169,7 @@ def movie_parts(clips, A, st, split: bool = True):
         if c.get("labels") or c.get("part"):
             out.append(c)
             continue
-        ps = split_scene(c, A["segments"], A["cuts"]) if split else [dict(c)]
+        ps = split_scene(c, A["segments"], A["cuts"]) if split and not c.get("beats") else [dict(c)]
         scenes.append(ps)
         out += ps
     if not scenes:
@@ -196,7 +212,7 @@ def cap_film(clips, st):
         return clips
     out, total, closed, kept = [], 0.0, set(), {}
     for c in clips:
-        d = c["end"] - c["start"]
+        d = clip_len(c)
         ser = c.get("series") if c.get("parts", 1) > 1 else None
         if ser and ser in closed:
             continue
@@ -455,7 +471,8 @@ def analyze(src: Path, st: dict, progress) -> dict:
 # ---------- 2. Выбор моментов ----------
 
 def _overlaps(c, used):
-    return any(not (c["end"] <= a or c["start"] >= b) for a, b in used)
+    spans = [(b[0], b[1]) for b in c["beats"] if b[2] != "hook"] if c.get("beats") else [(c["start"], c["end"])]
+    return any(not (e <= a or s >= b) for s, e in spans for a, b in used)
 
 
 AD_WORDS = re.compile(
@@ -598,7 +615,10 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
         else:
             clips = ai.pick_heuristic(dur, A["loud"], cuts, segments, want, lmin, lmax)
     if not game and not lengths:
-        clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
+        if content == "movie":   # сюжетные ролики из нескольких кусков фильма
+            clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax)
+        else:
+            clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
     clips = [c for c in clips if not _overlaps(c, used)][:n]
     clips.sort(key=lambda c: c["start"])
     return _attach(clips, A)
@@ -692,9 +712,22 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         d = workdir / f"clip_{int(c['start'])}_{int(c['end'])}"
         d.mkdir(exist_ok=True)
         raw = d / "raw.mp4"
-        media.extract(src, c["start"], c["end"], raw, crop=lb)
         seg_src, c = segments, dict(c)
-        keep = _keep_intervals(c, segments, st, info)
+        story = bool(movie and c.get("beats"))
+        if story:   # сюжетный ролик: куски из разных мест фильма склеиваем в один
+            progress(f"🧩 Собираю историю из {len(c['beats'])} кусков фильма {i}/{len(clips)}…")
+            if A.get("asr_draft") and sub_lang != "none":
+                progress(f"📝 Точные субтитры {i}/{len(clips)}…")
+                try:
+                    seg_src = transcribe_windows(src, [(max(0.0, a - 0.5), b + 0.5) for a, b, _ in c["beats"]],
+                                                 lambda p: None, st.get("content", "auto"))["segments"] or segments
+                except Exception as e:
+                    log.warning("точные субтитры истории не вышли (%s) — беру черновые", e)
+            _story_raw(src, d, c["beats"], raw, lb, info["audio"])
+            seg_src, c = _remap_story(c, seg_src, cuts)
+        else:
+            media.extract(src, c["start"], c["end"], raw, crop=lb)
+        keep = None if story else _keep_intervals(c, segments, st, info)
         keep = media.snap_keep(keep) if keep else keep
         if keep:
             progress(f"✂️ Убираю паузы {i}/{len(clips)}…")
@@ -707,7 +740,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 log.warning("jumpcut failed: %s", e)
 
         seg_in = [s for s in seg_src if s["e"] > c["start"] and s["s"] < c["end"]]
-        if A.get("asr_draft") and sub_lang != "none" and seg_in:
+        if A.get("asr_draft") and sub_lang != "none" and seg_in and not story:
             progress(f"📝 Точные субтитры {i}/{len(clips)}…")
             seg_in = _refine_subs(src, c, seg_src, st.get("content", "auto"))
         word_level = True
@@ -736,7 +769,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         style = style_of(st, lay)
         if movie:
             # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
-            style.update(movie=True, res_h=MOVIE_H, movie_hook=c.get("hook", ""),
+            style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
                          part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
                          mark=st.get("mark_kino", ""), camp="")
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
@@ -745,7 +778,11 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         local_cuts = c.get("cuts") or ([] if "orig_start" in c else
                                        [x - c["start"] for x in cuts if c["start"] < x < c["end"]])
         if movie:
-            out = _frame_movie(raw, d, local_cuts, c["end"] - c["start"], info)
+            if not story and c.get("climax"):   # кульминация цельного фрагмента — во времени клипа
+                a0, b0 = c["climax"]
+                if c["start"] <= a0 < c["end"]:
+                    c["_swell"] = [(a0 - c["start"], min(b0, c["end"]) - c["start"])]
+            out = _frame_movie(raw, d, local_cuts, c["end"] - c["start"], info, *movie_size(st))
         else:
             out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay)
         if inserts:
@@ -813,7 +850,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
-             "film": st.get("film") or A.get("src_title", ""), "cover": cov, "pattern": c.get("pattern", "")}
+             "film": st.get("film") or A.get("src_title", ""), "cover": cov, "pattern": c.get("pattern", ""),
+             "dur": round(pi["duration"], 2),
+             "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"]}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
             final.unlink(missing_ok=True)
@@ -950,18 +989,90 @@ def _frame(raw, d, local_cuts, dur, info, st, lay=None):
     return out
 
 
-def _frame_movie(raw, d, local_cuts, dur, info):
-    """Кадр кино (1:1): в каждом плане камера держит лицо (плавно, без дёрганий), без размытого фона."""
+def _frame_movie(raw, d, local_cuts, dur, info, out_w=MOVIE_W, out_h=MOVIE_H):
+    """Кадр кино (1:1 или весь экран 9:16): в каждом плане камера держит лицо (плавно, без дёрганий),
+    без размытого фона."""
     out = d / "framed.mp4"
     try:
-        shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=MOVIE_W / MOVIE_H)
+        shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=out_w / out_h)
     except Exception as e:
         log.warning("movie reframe plan failed: %s", e)
-        cw = int(info["h"] * MOVIE_W / MOVIE_H) // 2 * 2
+        cw = int(info["h"] * out_w / out_h) // 2 * 2
         shots = [{"s": 0.0, "e": dur, "kind": "track", "keys": [(0.0, max(0, (info["w"] - cw) // 2))]}]
-    reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=MOVIE_W / MOVIE_H,
-                   out_w=MOVIE_W, out_h=MOVIE_H, enc=MOVIE_ENC, post=MOVIE_POST)
+    reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"], aspect=out_w / out_h,
+                   out_w=out_w, out_h=out_h, enc=MOVIE_ENC, post=MOVIE_POST)
     return out
+
+
+def _story_raw(src, d, beats, raw, crop, has_audio):
+    """Куски фильма (в порядке показа) → один файл. На стыках звук 20 мс затухает/входит — без щелчков."""
+    parts = []
+    for k, (a, b, _) in enumerate(beats):
+        p = d / f"beat_{k}.mp4"
+        media.extract(src, a, b, p, crop=crop)
+        parts.append(p)
+    if len(parts) == 1:
+        parts[0].replace(raw)
+        return
+    ins, chain = [], ""
+    for k, p in enumerate(parts):
+        ins += ["-i", p.name]
+        if has_audio:
+            ln = media.probe(p)["duration"]
+            chain += (f"[{k}:a]aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:d=0.02,"
+                      f"afade=t=out:st={max(0.0, ln - 0.02):.3f}:d=0.02[a{k}];")
+    pairs = "".join(f"[{k}:v][a{k}]" if has_audio else f"[{k}:v]" for k in range(len(parts)))
+    g = chain + f"{pairs}concat=n={len(parts)}:v=1:a={1 if has_audio else 0}" + ("[v][a]" if has_audio else "[v]")
+    (d / "story.txt").write_text(g)
+    maps = ["-map", "[v]"] + (["-map", "[a]"] if has_audio else [])
+    media.run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex_script", "story.txt", *maps,
+               "-r", str(media.FPS), *enc.MID, *(enc.MID_A if has_audio else []), raw.name], cwd=d)
+    for p in parts:
+        p.unlink(missing_ok=True)
+
+
+def _remap_story(c, segments, cuts):
+    """Время сюжетного ролика: куски идут подряд с 0. Слова, склейки фильма внутри кусков, стыки кусков
+    и кульминация (для подъёма музыки) переводятся на шкалу ролика."""
+    fps = media.FPS
+    out_t, spans = 0.0, []
+    for a, b, role in c["beats"]:
+        ln = round((b - a) * fps) / fps   # extract режет по кадрам — время ролика тоже по кадрам
+        spans.append((out_t, out_t + ln, a, b, role))
+        out_t += ln
+    L = out_t
+    segs = []
+    for o0, o1, a, b, _ in spans:
+        for sg in segments:
+            if sg["e"] <= a or sg["s"] >= b:
+                continue
+            ws = [{**w, "s": o0 + max(0.0, w["s"] - a), "e": o0 + min(b, w["e"]) - a}
+                  for w in sg.get("words") or [] if w["e"] > a and w["s"] < b]
+            ws = [w for w in ws if w["e"] > w["s"]]
+            if sg.get("words") and not ws:
+                continue
+            text = " ".join(w["w"].strip() for w in ws) if ws else sg.get("t", "")
+            segs.append({**sg, "s": o0 + max(0.0, sg["s"] - a), "e": o0 + min(b, sg["e"]) - a,
+                         "t": text, "words": ws})
+    segs.sort(key=lambda x: x["s"])
+    local = [o0 for o0, *_ in spans[1:]]
+    for o0, o1, a, b, _ in spans:
+        local += [o0 + x - a for x in cuts if a + 0.3 < x < b - 0.3]
+    swell = []
+    if c.get("climax"):
+        ca, cb = c["climax"]
+        for o0, o1, a, b, role in spans:
+            if role != "hook" and a <= ca < b:
+                swell.append((o0 + ca - a, o0 + min(cb, b) - a))
+                break
+    if not swell:
+        swell = [(o0, o1) for o0, o1, a, b, role in spans if role == "climax"][:1]
+    mb = ai.main_beat(c["beats"])
+    c2 = {**c, "orig_start": c["start"], "orig_end": c["end"], "start": 0.0, "end": L,
+          "cuts": sorted(set(round(x, 3) for x in local)), "_swell": swell,
+          "scene_a": mb[0], "scene_b": mb[1]}
+    log.info("история: %d кусков, %.1f с, кульминация %s", len(spans), L, swell)
+    return segs, c2
 
 
 def _loud_filter(out) -> str:
@@ -1033,15 +1144,23 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
     try:
         progress(f"🎬 Эдит про героя {i}/{total}…")
         track, first, piece = outro.plan_music(c.get("music", ""), c.get("_track"))   # склейки в долю бита
-        picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece, A["info"], A)
+        style = outro.pick_style(st.get("edit_style", "whip"))
+        picks = []
+        if style == "whip":   # как в рефе «Ярость»: 5 быстрых планов в долю, смаз между ними, долгий финал
+            picks = outro.whip_sequence(src, a, b, A.get("cuts") or [], d, outro.track_beat(track, first),
+                                        A["info"], A)
+            if not picks:
+                style = "teal"
+        if not picks:
+            picks = outro.find_hero_shots(src, a, b, A.get("cuts") or [], d, piece, A["info"], A)
         if not picks:
             log.info("hero outro: крупных планов лица не нашёл — без эдита")
             return out
-        style = outro.pick_style(st.get("edit_style", "random"))
         log.info("hero outro: стиль %s, планы %s", style, [round(p[0], 1) for p in picks])
         area = outro.picture_area(A["info"], A.get("letterbox"))
         keep = outro.subtitle_keep(src, A["info"], area, A)
-        edit = outro.build(src, A["info"], picks, MOVIE_W, MOVIE_H, d, MOVIE_ENC, piece, style, area, keep)
+        mw, mh = movie_size(st)
+        edit = outro.build(src, A["info"], picks, mw, mh, d, MOVIE_ENC, piece, style, area, keep)
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)
@@ -1069,7 +1188,8 @@ def _finish(out, d, c, st, info, progress, i, total):
         try:
             dst = d / "music.mp4"
             c["_track"] = outro.ref_track(c.get("music", ""))   # один трек на ролик, как у референса
-            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"]):
+            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"],
+                                 swell=c.get("_swell") or ()):
                 out = dst
         except Exception as e:
             log.warning("movie music failed: %s", e)

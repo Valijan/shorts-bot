@@ -369,21 +369,31 @@ def _cluster(dets, thr=0.5):
 
 
 def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path, piece: float = 2.0,
-                    info: dict | None = None, cache: dict | None = None) -> list[tuple]:
+                    info: dict | None = None, cache: dict | None = None, n: int = N_SHOTS, rank: int = 0,
+                    avoid: list[float] = ()) -> list[tuple]:
     """3 плана героя сцены. Герой = кто больше всех занимает экран в этой сцене. Сами планы ищем
     по всему фильму (его лучшие крупные моменты), а не только внутри нарезанного куска.
-    Возвращает [(старт, x, y центра лица 0..1)] по времени."""
+    Возвращает [(старт, x, y центра лица 0..1)] по времени.
+    rank=1 — второй по заметности персонаж сцены (напарник/противник героя); avoid — моменты, которые
+    уже взяты (рядом с ними не берём)."""
     import numpy as np
     info = info or media.probe(src)
     cache = cache if cache is not None else {}
-    scene = _scene_faces(src, a, b, info)
+    key = ("scene_faces", round(a, 2), round(b, 2))
+    if key not in cache:
+        cache[key] = _scene_faces(src, a, b, info)
+    scene = cache[key]
     if not scene:
         return []
     if not _recognizer() or any(d["feat"] is None for d in scene):
+        if rank:
+            return []   # без распознавания лиц не отличить напарника от героя
         hero, cand = None, scene   # без распознавания — просто самые крупные лица сцены
     else:
-        clusters = _cluster(scene)
-        hero = max(clusters, key=lambda c: sum(x["w"] ** 2 for x in c[1]))
+        clusters = sorted(_cluster(scene), key=lambda c: -sum(x["w"] ** 2 for x in c[1]))
+        if rank >= len(clusters):
+            return []
+        hero = clusters[rank]
         cand = list(hero[1])
         try:
             for d in film_faces(src, info, cache):
@@ -393,8 +403,9 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
             log.warning("film faces failed: %s", e)
         log.info("hero: %d человек в сцене; у героя %d появлений в сцене и %d во всём фильме",
                  len(clusters), len(hero[1]), len(cand) - len(hero[1]))
-    best = max(hero[1] if hero else scene, key=lambda d: d["w"])   # кадр для обложки — из самой сцены
-    cache.setdefault("cover", {})[(round(a, 2), round(b, 2))] = (best["t"], best["x"], best.get("y", 0.4))
+    if rank == 0:
+        best = max(hero[1] if hero else scene, key=lambda d: d["w"])   # кадр для обложки — из самой сцены
+        cache.setdefault("cover", {})[(round(a, 2), round(b, 2))] = (best["t"], best["x"], best.get("y", 0.4))
     shot_of = lambda t: sum(1 for c in cuts if c <= t)
     dur = info.get("duration") or b
 
@@ -423,7 +434,7 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
     # крупнее лицо — лучше; моменты из других мест фильма чуть в приоритете (разнообразие)
     for d in sorted(cand, key=lambda d: -(d["w"] * (1.15 if not (a <= d["t"] <= b) else 1.0))):
         sh = shot_of(d["t"])
-        if sh in used or any(abs(d["t"] - p[0]) < 6 for p in picked):
+        if sh in used or any(abs(d["t"] - p[0]) < 6 for p in picked) or any(abs(d["t"] - t) < 6 for t in avoid):
             continue
         if any(abs(d["t"] - c) < 0.3 for c in cuts):   # кадр на склейке — неясно, чей он
             continue
@@ -436,7 +447,7 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
                 continue
         picked.append((s0, d["x"], d.get("y", 0.4)))
         used.add(sh)
-        if len(picked) >= N_SHOTS:
+        if len(picked) >= n:
             break
     return sorted(picked)
 
@@ -510,7 +521,64 @@ STYLES = {
             "vignette=angle=PI/4,noise=alls=12:allf=t",
     # цвет + белая вспышка и «удар» зумом на каждой склейке
     "flash": "eq=contrast=1.18:saturation=1.15:gamma=1.04,unsharp=5:5:0.7:5:5:0,vignette=angle=PI/5",
+    # реф «Ярость»: цвет фильма (чуть контрастнее, холодные тени), быстрые планы со смазом, вход вспышкой
+    "whip": "eq=contrast=1.12:saturation=1.08:gamma=1.03,colorbalance=rs=-0.04:bs=0.06:bm=0.03:rh=0.03,"
+            "unsharp=5:5:0.6:5:5:0,vignette=angle=PI/6",
 }
+
+# эдит «whip»: короткий план ~0.6–0.9 с (целое число долей), финальный — от 1.6 с
+WHIP_SHORT = (0.55, 0.95)
+WHIP_HOLD = 1.6
+WHIP_BLUR = 0.1     # сколько секунд на краях плана картинка смазана по горизонтали
+
+
+def track_beat(track: Path | None, start: float = 0.0) -> float:
+    """Длина доли трека эдита (с). Не вышло — 92 BPM, как у референса."""
+    if not track:
+        return 60 / 92
+    try:
+        return beat_info(track, start)[1] or 60 / 92
+    except Exception:
+        return 60 / 92
+
+
+def whip_lengths(beat: float, n: int) -> list[float]:
+    """Длины планов эдита в целых долях: n−1 коротких и долгий последний."""
+    k = 1
+    while beat * k < WHIP_SHORT[0]:
+        k += 1
+    short = beat * k if beat * k <= WHIP_SHORT[1] or k == 1 else beat * (k - 1)
+    kh = 1
+    while beat * kh < WHIP_HOLD:
+        kh += 1
+    return [short] * (n - 1) + [beat * kh]
+
+
+def whip_sequence(src: Path, a: float, b: float, cuts: list[float], work: Path, beat: float,
+                  info: dict | None = None, cache: dict | None = None) -> list[tuple]:
+    """Порядок планов как в рефе «Ярость»: герой, его напарник/противник, снова герой…, в конце долгий
+    план героя из другого места фильма. Возвращает [(старт, x, y, длина)]; пусто — лиц мало."""
+    cache = cache if cache is not None else {}
+    lens = whip_lengths(beat, 5)
+    hold = lens[-1]
+    hero = find_hero_shots(src, a, b, cuts, work, hold, info, cache, n=4)
+    if len(hero) < 2:
+        return []
+    partner = find_hero_shots(src, a, b, cuts, work, hold, info, cache, n=1, rank=1,
+                              avoid=[p[0] for p in hero])
+    # финал — план героя дальше всех от сцены (обычно другой эпизод фильма), остальные — по времени
+    final = max(hero, key=lambda p: min(abs(p[0] - a), abs(p[0] - b)) if not (a <= p[0] <= b) else -1)
+    rest = sorted(p for p in hero if p is not final)
+    seq = rest[:1] + partner[:1] + rest[1:]
+    seq = seq[:4] + [final]
+    lens = whip_lengths(beat, len(seq))
+    out = []
+    for p, ln in zip(seq, lens):
+        s0 = p[0] + max(0.0, (hold - ln) / 2)   # короткий план — из середины найденного окна
+        out.append((s0, p[1], p[2], ln))
+    log.info("whip edit: %d планов (%s), доля %.2f с, всего %.1f с", len(out),
+             "с напарником" if partner else "только герой", beat, sum(lens))
+    return out
 
 
 def pick_style(setting: str) -> str:
@@ -530,22 +598,35 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
     cw = min(aw, int(ch * out_w / out_h)) // 2 * 2
     if cw < int(ch * out_w / out_h) // 2 * 2:                 # картинка уже кадра — режем по высоте
         ch = int(cw * out_h / out_w) // 2 * 2
+    cum = 0.0
     for k, pk in enumerate(picks):
         s0, xr = pk[0], pk[1]
         yr = pk[2] if len(pk) > 2 else 0.4
+        ln = pk[3] if len(pk) > 3 else piece
         cx = int(min(max(xr * info["w"] - cw / 2, ax), ax + aw - cw))
         cy = int(min(max(yr * info["h"] - ch * 0.42, ay), ay + int(ah * keep) - ch))
-        frames = int(round(piece * fps))
+        # кадры считаем от начала эдита — склейки не «уплывают» от долей трека из-за округления
+        frames = int(round((cum + ln) * fps)) - int(round(cum * fps))
+        cum += ln
+        piece_k = frames / fps
         last = k == len(picks) - 1
         fx_in = ""
         if style == "flash":   # вспышка 0.12 с и «удар» зумом в начале плана
             fx_in = (f",zoompan=z='if(lt(on,7),1.14-0.02*on,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
                      f"s={out_w}x{out_h}:fps={fps},fade=t=in:st=0:d=0.12:color=white")
-        fade = f",fade=t=out:st={piece - 0.6:.2f}:d=0.6" if last else ""
+        elif style == "whip":   # смаз по горизонтали на стыках, первый план — из белой вспышки
+            edges = [] if k == 0 else [f"lt(t,{WHIP_BLUR})"]
+            if not last:
+                edges.append(f"gt(t,{piece_k - WHIP_BLUR:.3f})")
+            if edges:
+                fx_in = f",gblur=sigma=36:sigmaV=0.01:steps=2:enable='{'+'.join(edges)}'"
+            if k == 0:
+                fx_in += ",fade=t=in:st=0:d=0.18:color=white"
+        fade = f",fade=t=out:st={piece_k - 0.6:.2f}:d=0.6" if last else ""
         vf = (f"crop={cw}:{ch}:{cx}:{max(ay, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
               f"{STYLES[style]},setsar=1,format=yuv420p{fade}")
         p = work / f"hero_{k}.mp4"
-        media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece:.3f}", "-i", str(src),
+        media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece_k + 0.1:.3f}", "-i", str(src),
                    "-an", "-vf", vf, "-frames:v", str(frames), *enc, str(p)])
         parts.append(p)
     lst = work / "hero_list.txt"

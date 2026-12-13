@@ -376,10 +376,26 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                       "и слышно в фрагменте: не выдумывай героев, счёт и рекорды, без «шок», «ты не поверишь», "
                       "капса и ложной интриги. Самое сильное слово выдели звёздочками.)\n"
                       "и тип: kill, tip, funny или best.")
-    hero_field = ', "pattern":"cliff", "hero":"...", "cover":"..."' if content == "movie" else ""
+    hero_field = (', "pattern":"cliff", "hero":"...", "cover":"...", '
+                  '"beats":[{"start":12.3,"end":20.1,"role":"setup"}], "climax":[40.2,44.0]') if content == "movie" else ""
     soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит ~6 с — весь ролик укладываем в минуту
     length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
                    "секунд сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
+    story_rule = ""
+    if content == "movie":
+        story_rule = (
+            "\nСЮЖЕТНАЯ РАСКАДРОВКА (как у топовых кино-Shorts): ролик можно собрать из 1–6 кусков РАЗНЫХ мест "
+            "фильма, если вместе они рассказывают ОДНУ линию — те же персонажи, тот же конфликт: завязка → "
+            "обострение → кульминация → развязка или обрыв на интриге. Можно чередовать две параллельные сцены "
+            "(герой действует ↔ за ним наблюдают или обсуждают). Лишние реплики между кусками выкидывай. "
+            "Первым куском можно поставить крючок 2–4 с — самую сильную реплику или момент из более позднего "
+            "куска (потом он повторится на своём месте). Каждый кусок — от начала реплики до её конца, "
+            "не короче 2 с; куски одного ролика не пересекаются (кроме крючка). "
+            f"СУММА длин всех кусков ролика — {length_rule}. "
+            "В поле beats — куски в порядке показа, role: hook, setup, conflict, climax или end; если ролик — "
+            "одна цельная сцена, дай один кусок. В поле climax — [начало, конец] в секундах фильма самого "
+            "сильного момента ролика (внутри одного из кусков, 2–8 с): там поднимется музыка. "
+            "start/end ролика — начало первого и конец последнего куска.\n")
     prompt = f"""Ты — опытный монтажёр YouTube Shorts. Ниже расшифровка видео с таймкодами в секундах.
 
 {goal}
@@ -388,7 +404,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
 - кульминация, эмоция, юмор, конфликт, неожиданный поворот или ценная мысль;
 - не обрывать на середине фразы: начало = начало реплики, конец = конец реплики;
 - фрагменты не пересекаются; сортируй от самого сильного к слабому.
-
+{story_rule}
 {title_rule}
 
 Ответь ТОЛЬКО JSON без пояснений:
@@ -396,7 +412,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
 
 РАСШИФРОВКА:
 {transcript}{sig}"""
-    data = _json(_claude(prompt)) or {}
+    data = _json(_claude(prompt, 6000 if content == "movie" else 4000)) or {}
     clips = []
     for c in data.get("clips", []):
         try:
@@ -405,10 +421,111 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                           "type": str(c.get("type", "best")), "hero": str(c.get("hero", ""))[:30],
                           # обложка тоже без кликбейта (Moonton п.7); от «ШОК!!! 😱» ничего не осталось — возьмём заголовок
                           "cover": re.sub(r"^\W+$", "", clean_title(str(c.get("cover", "")), 40)),
-                          "pattern": str(c.get("pattern", ""))[:10]})
+                          "pattern": str(c.get("pattern", ""))[:10],
+                          **_story_fields(c)})
         except (KeyError, ValueError, TypeError):
             continue
     return clips
+
+
+BEAT_ROLES = ("hook", "setup", "conflict", "climax", "end")
+
+
+def _story_fields(c: dict) -> dict:
+    """Куски сюжетного ролика из ответа ИИ: {"beats": [(начало, конец, роль)], "climax": (а, б)}.
+    Один кусок — обычный цельный фрагмент, beats не нужны."""
+    out = {}
+    beats = []
+    for b in c.get("beats") or []:
+        try:
+            s, e = float(b["start"]), float(b["end"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        role = str(b.get("role", "")).strip().lower()
+        if e - s >= 1.0:
+            beats.append((s, e, role if role in BEAT_ROLES else "setup"))
+    if len(beats) >= 2:
+        out["beats"] = beats
+    cl = c.get("climax")
+    if isinstance(cl, (list, tuple)) and len(cl) == 2:
+        try:
+            a, b = float(cl[0]), float(cl[1])
+            if 0.5 <= b - a <= 12:
+                out["climax"] = (a, b)
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
+def main_beat(beats) -> tuple:
+    """Главный кусок истории: кульминация, иначе самый длинный (не крючок). По нему ищем героя и обложку."""
+    body = [b for b in beats if b[2] != "hook"] or list(beats)
+    cl = [b for b in body if b[2] == "climax"]
+    return max(cl or body, key=lambda b: b[1] - b[0])
+
+
+def snap_story(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
+    """Сюжетные ролики: каждую границу куска двигаем к началу/концу реплики, слишком короткие куски
+    выкидываем, сумму укладываем в lmax. Цельные фрагменты — как раньше (snap)."""
+    plain = [c for c in clips if not c.get("beats")]
+    story = []
+    starts = sorted({s["s"] for s in segments} | set(cuts))
+    ends = sorted({s["e"] for s in segments} | set(cuts))
+    for c in clips:
+        if not c.get("beats"):
+            continue
+        beats = []
+        for s, e, role in c["beats"]:
+            s, e = max(0.0, s), min(duration, e)
+            near_s = [x for x in starts if abs(x - s) <= 1.5]
+            if near_s:
+                s = min(near_s, key=lambda x: abs(x - s))
+            near_e = [x for x in ends if abs(x - e) <= 2.0 and x - s >= 1.0]
+            if near_e:
+                e = min(near_e, key=lambda x: abs(x - e)) + 0.2
+            s = max(0.0, s - 0.08)
+            e = min(duration, e)
+            if e - s >= (1.5 if role == "hook" else 2.0):
+                beats.append((round(s, 3), round(e, 3), role))
+        # куски истории (кроме крючка) не должны пересекаться — пересёкшийся выкидываем
+        body = []
+        for b in beats:
+            if b[2] != "hook" and any(not (b[1] <= x[0] or b[0] >= x[1]) for x in body if x[2] != "hook"):
+                continue
+            body.append(b)
+        beats = body
+        # крючок только первым и не длиннее 4 с
+        hooks = [b for b in beats if b[2] == "hook"][:1]
+        beats = [(h[0], min(h[1], h[0] + 4.0), "hook") for h in hooks] + [b for b in beats if b[2] != "hook"]
+        total = sum(e - s for s, e, _ in beats)
+        while total > lmax and len(beats) > 2:   # длинно — выкидываем самый длинный «проходной» кусок
+            mid = [b for b in beats[1:-1] if b[2] not in ("climax", "hook")]
+            if not mid:
+                break
+            drop = max(mid, key=lambda b: b[1] - b[0])
+            beats.remove(drop)
+            total -= drop[1] - drop[0]
+        if len(beats) < 2 or len([b for b in beats if b[2] != "hook"]) < 1:
+            mb = main_beat(c["beats"])
+            plain.append({k: v for k, v in c.items() if k != "beats"} | {"start": mb[0], "end": mb[1]})
+            continue
+        if total > lmax:   # всё равно длинно — подрезаем конец последнего куска
+            s, e, r = beats[-1]
+            beats[-1] = (s, max(s + 2.0, e - (total - lmax)), r)
+            total = sum(e - s for s, e, _ in beats)
+        if total < 8:
+            continue
+        mb = main_beat(beats)
+        story.append({**c, "beats": beats, "start": mb[0], "end": mb[1], "story_len": round(total, 2)})
+    out = snap(plain, segments, cuts, duration, lmin, lmax) if plain else []
+    # пересечения между роликами: истории не должны повторять куски друг друга и цельных фрагментов
+    final = []
+    for c in sorted(story + out, key=lambda c: -c.get("score", 0)):
+        spans = [(s, e) for s, e, r in c.get("beats") or [(c["start"], c["end"], "")] if r != "hook"]
+        if any(not (e <= a or s >= b) for s, e in spans for f in final for a, b in f["_spans"]):
+            continue
+        final.append({**c, "_spans": spans})
+    return [{k: v for k, v in c.items() if k != "_spans"} for c in final]
 
 
 # крючки для частей 2, 3, 4, если ИИ недоступен
@@ -782,7 +899,8 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
     film, kind = "", "Фильм"
     src = (clip.get("film") or "").strip()
     if cfg.LLM_ON and (src or segments):
-        said = " ".join(s["t"] for s in segments if s["e"] > clip["start"] and s["s"] < clip["end"])[:1200]
+        spans = clip.get("spans") or [(clip["start"], clip["end"])]
+        said = " ".join(s["t"] for a, b, *_ in spans for s in segments if s["e"] > a and s["s"] < b)[:1200]
         prompt = f"""Определи фильм или сериал. Название исходного видео/файла: «{src or 'неизвестно'}».
 Реплики из сцены: {said or '(нет)'}
 Ответь ТОЛЬКО JSON: {{"film":"официальное название в русском прокате (коротко, без года, если не нужен)

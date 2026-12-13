@@ -85,7 +85,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "mark_kino": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "random", "cover": "on", "subfix": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
@@ -3009,7 +3009,7 @@ async def worker(bot: Bot):
                 kb = yt_kb(yt["id"], yt["adult"])
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
-                                 duration=int(r["end"] - r["start"]), supports_streaming=True,
+                                 duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
             if r.get("cover") and Path(r["cover"]).exists():   # обложка — сразу под клипом
                 try:   # Telegram иногда не переваривает картинку — это не повод ронять всю нарезку
@@ -3208,7 +3208,9 @@ async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cance
     st, A = s["st"], s["A"]
     res = await asyncio.to_thread(pipeline.render, s["src"], s["workdir"], st, A, clips, progress,
                                   on_clip_factory(st, A), cancelled)
-    s["used"] += [(c["start"], c["end"]) for c in clips]
+    # у сюжетного ролика из фильма заняты все его куски, а не только главный
+    s["used"] += [(b[0], b[1]) for c in clips for b in (c.get("beats") or [(c["start"], c["end"], "")])
+                  if b[2] != "hook"]
     await set_status(f"✅ Готово! {len(res)} шортс(ов). Что дальше?", force=True, kb=after_kb(sid))
 
 

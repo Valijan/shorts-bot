@@ -129,15 +129,27 @@ def pick_track(files: list[Path], need: float) -> Path | None:
     return random.choice(long_enough or files).resolve()
 
 
+SWELL_GAIN = 2.2   # кульминация фильма: музыка на ~7 дБ громче (у рефов владельца +7–8 дБ)
+
+
+def _swell_expr(swell, gain: float = SWELL_GAIN, ramp: float = 0.6) -> str:
+    """Громкость музыки по времени: 1 везде, gain в кульминации, с плавным входом и выходом за ramp с."""
+    parts = [f"clip((t-{a - ramp:.2f})/{ramp},0,1)*clip(({b + ramp:.2f}-t)/{ramp},0,1)" for a, b in swell if b > a]
+    if not parts:
+        return ""
+    return f"1+{gain - 1:.2f}*min(1," + "+".join(parts) + ")"
+
+
 def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[float, float]] = (),
-                start: float = 0.0) -> str:
+                start: float = 0.0, swell: list[tuple[float, float]] = ()) -> str:
     """Граф ffmpeg: [0:a] — звук клипа, [1:a] — трек → [a].
 
     - тишину в начале трека срезаем (иначе музыка «вступала» на середине клипа);
     - громкость трека выравниваем loudnorm до lufs;
     - start — секунда клипа, с которой музыка входит (после тизера), quiet — куски, где она почти молчит
       (килы, тизер), чтобы не забивала самое важное;
-    - под голосом/звуком игры музыка уходит вниз сильнее и не «качает» между словами.
+    - под голосом/звуком игры музыка уходит вниз сильнее и не «качает» между словами;
+    - swell — кульминация фильма: там музыка громче (после приглушения под голосом, чтобы не съелась им).
     """
     dips = [(max(0.0, a), b) for a, b in quiet if b > a]
     if start > 0:
@@ -150,34 +162,39 @@ def music_graph(dur: float, has_audio: bool, lufs: float, quiet: list[tuple[floa
          f"adelay={int(start * 1000)}|{int(start * 1000)},"
          f"volume='{vol}':eval=frame,"
          f"afade=t=in:st={start:.2f}:d={fin:.2f},afade=t=out:st={max(start, dur - 1.5):.2f}:d=1.5")
+    up = _swell_expr(swell)
     if not has_audio:
-        return m + "[a]"
+        return m + (f",volume='{up}':eval=frame[a]" if up else "[a]")
     return (m + "[m];"
             "[0:a]aformat=sample_fmts=fltp:channel_layouts=stereo:sample_rates=44100,asplit=2[k][o];"
-            "[m][k]sidechaincompress=threshold=0.01:ratio=20:attack=10:release=700[d];"
+            "[m][k]sidechaincompress=threshold=0.01:ratio=20:attack=10:release=700"
+            + (f",volume='{up}':eval=frame" if up else "") + "[d];"
             "[o][d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
 
 
 def mix_music(src: Path, out: Path, track: Path, has_audio=True, lufs=MUSIC_LUFS,
-              quiet: list[tuple[float, float]] = (), start: float = 0.0) -> bool:
+              quiet: list[tuple[float, float]] = (), start: float = 0.0,
+              swell: list[tuple[float, float]] = ()) -> bool:
     from .media import probe
     dur = probe(src)["duration"]
     if dur - start < 3:
         return False
     cwd = src.parent
-    (cwd / "mus.txt").write_text(music_graph(dur, has_audio, lufs, quiet, start))
+    (cwd / "mus.txt").write_text(music_graph(dur, has_audio, lufs, quiet, start, swell))
     run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-stream_loop", "-1", "-i", str(track),
          "-filter_complex_script", "mus.txt", "-map", "0:v", "-map", "[a]", "-t", f"{dur:.3f}",
          "-c:v", "copy", *enc.MID_A, "-movflags", "+faststart", out.name], cwd=cwd)
     return True
 
 
-def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, track: Path | None = None) -> bool:
+def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, track: Path | None = None,
+                   swell: list[tuple[float, float]] = ()) -> bool:
     """Тихая музыка под сцену фильма: приглушается под речью, плавно входит и уходит. Нет треков — False."""
     track = track or pick_mood_track(mood)
     if not track:
         return False
-    return mix_music(src, out, track, has_audio, MUSIC_LUFS_MOVIE if has_audio else MUSIC_LUFS_SOLO)
+    return mix_music(src, out, track, has_audio, MUSIC_LUFS_MOVIE if has_audio else MUSIC_LUFS_SOLO,
+                     swell=swell)
 
 
 def any_music() -> list[Path]:
