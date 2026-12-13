@@ -183,6 +183,26 @@ async def copyright_watch(bot: Bot, chat: int = 0) -> str:
     return text
 
 
+LIMIT_SEEN = cfg.DATA_DIR / "yt-limit-seen.json"   # каналы, о чьём лимите уже сказали
+
+
+async def _limit_watch(bot: Bot):
+    try:
+        seen = set(json.loads(LIMIT_SEEN.read_text()))
+    except Exception:
+        seen = set()
+    now = {c for c in ytupload.CHANNELS if ytupload.limit_until(c)}
+    opened = seen - now
+    if now != seen:
+        LIMIT_SEEN.write_text(json.dumps(sorted(now)))
+    chat = B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+    if opened and chat:
+        names = ", ".join(f"«{ytupload.CHANNELS[c]['name']}»" for c in opened)
+        n = len(_retry_load())
+        await bot.send_message(chat, f"✅ Лимит YouTube снят: {names} снова принимает загрузки."
+                                     + (f" Отложенные клипы ({n}) выкладываю сам." if n else ""))
+
+
 async def scheduler(bot: Bot):
     while True:
         await asyncio.sleep(60)
@@ -194,6 +214,10 @@ async def scheduler(bot: Bot):
                 asyncio.create_task(_quiet_watch(bot))
         except Exception:
             log.exception("copyright daily")
+        try:   # канал вышел из суточного лимита — говорим владельцу один раз
+            await _limit_watch(bot)
+        except Exception:
+            log.exception("limit watch")
         try:   # отложенные из-за лимита — когда время пришло, снова в публикацию (по одному в минуту)
             rq = _retry_load()
             due = [x for x in rq if x[2] <= time.time()]
@@ -776,6 +800,7 @@ def queue_view():
         lines.append("\n📦 Неопубликованных клипов нет.")
     if B.YTQ.qsize():
         lines.append(f"📤 Публикуется прямо сейчас: {B.YTQ.qsize()}")
+    lines.append("\n📺 <b>Лимит загрузок YouTube</b> (/limits)\n" + ytupload.limits_text())
     rows = []
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
@@ -823,6 +848,14 @@ async def start_cmd(m: Message):
 @router.message(Command("queue"))
 async def queue_cmd(m: Message):
     await show(m, queue_view(), edit=False)
+
+
+@router.message(Command("limits"))
+async def limits_cmd(m: Message):
+    await m.answer("📺 <b>Лимит загрузок YouTube</b>\n" + ytupload.limits_text() +
+                   "\n\n<i>YouTube не показывает, сколько загрузок осталось. Бот считает свои загрузки за сутки "
+                   "и запоминает, на скольких канал упёрся в прошлый раз. Загрузки вручную с телефона "
+                   "или из Studio он не видит, они тоже тратят лимит.</i>")
 
 
 @router.message(Command("menu"))
