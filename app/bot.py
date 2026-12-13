@@ -2683,6 +2683,7 @@ async def on_many_links(m: Message, urls: list[str]):
     Эфиры в пачке не запускаем — живой режим занимает бота целиком."""
     lines = (m.text or "").splitlines()
     common = parse_overrides(" ".join(ln for ln in lines if not URL_RE.search(ln)))   # общая подпись
+    tp = testrun.take(m.from_user.id)   # была /test — проба только для первого видео пачки
     added, skipped = [], []
     for url in urls:
         src = live.parse_source(url)
@@ -2691,6 +2692,8 @@ async def on_many_links(m: Message, urls: list[str]):
             continue
         line = next((ln for ln in lines if url in ln), "")
         over = {**common, **parse_overrides(line)}
+        if tp:
+            over, tp = {**tp, **over}, None
         job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over}
         uid = m.from_user.id
         status = await m.answer(f"⏳ В очереди: {html.escape(url[:60])}" + describe_over(over),
@@ -3399,7 +3402,9 @@ async def worker(bot: Bot):
                     res = await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                                   on_clip_factory(st, A), cancelled)
                     await set_status(f"✅ Тест готов: {len(res)} клип(ов) за {testrun._mmss(time.time() - t0)}. "
-                                     "Никуда не выложено, файлы удалены.", force=True)
+                                     "Никуда не выложено, клипы удалены."
+                                     + (" Исходник полежит на ПК — повторная проба без скачивания."
+                                        if cache_keys else ""), force=True)
                     continue   # сессию не держим: «ещё клипы» и выкладка — только в обычной нарезке
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
                      "used": [], "clips": [], "sel": set(), "local_src": local_src}
