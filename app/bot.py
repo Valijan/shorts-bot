@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, ytupload, outro
+from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, outro
 from . import testrun
 from . import config as cfg
 from . import store
@@ -2178,6 +2178,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         meta["pattern"] = r["pattern"]
     if A.get("src_url"):
         meta["src_url"] = A["src_url"]
+    elif A.get("src_tg"):
+        meta["src_tg"], meta["src_name"] = A["src_tg"], A.get("src_name", "")
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
         meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
@@ -2216,12 +2218,30 @@ def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
              InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]]
     try:   # ошибся с типом/моментом — перерезать то же видео без повторной ссылки
-        if json.loads((OUTBOX / f"{cid}.json").read_text()).get("src_url"):
-            rows.append([InlineKeyboardButton(text="🔁 Перерезать: 🎥 как фильм", callback_data=f"recut:{cid}:movie"),
-                         InlineKeyboardButton(text="🎮 как игру", callback_data=f"recut:{cid}:mlbb")])
+        m = json.loads((OUTBOX / f"{cid}.json").read_text())
+        if m.get("src_url") or m.get("src_tg"):
+            rows.append(recut_row(cid))
     except (OSError, ValueError):
         pass
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def recut_row(cid: str) -> list:
+    return [InlineKeyboardButton(text="🔁 Перерезать: 🎥 как фильм", callback_data=f"recut:{cid}:movie"),
+            InlineKeyboardButton(text="🎮 как игру", callback_data=f"recut:{cid}:mlbb")]
+
+
+def recut_only_kb(A: dict, title: str) -> InlineKeyboardMarkup | None:
+    """Кнопка «Перерезать» под клипом, когда кнопок YouTube нет (публикация выключена или «сразу»)."""
+    if A.get("src_url"):
+        info = {"src_url": A["src_url"]}
+    elif A.get("src_tg"):
+        info = {"src_tg": A["src_tg"], "src_name": A.get("src_name", "")}
+    else:
+        return None
+    rid = uuid.uuid4().hex[:10]
+    srccache.save_recut(rid, {**info, "title": title[:60]})
+    return InlineKeyboardMarkup(inline_keyboard=[recut_row(rid)])
 
 
 @router.callback_query(F.data.startswith("recut:"))
@@ -2229,15 +2249,24 @@ async def on_recut(c: CallbackQuery):
     _, cid, kind = c.data.split(":", 2)
     try:
         meta = json.loads((OUTBOX / f"{cid}.json").read_text())
-        url = meta["src_url"]
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError):
+        meta = srccache.load_recut(cid) or {}
+    url, tg = meta.get("src_url"), meta.get("src_tg")
+    if not (url or tg):
         return await c.answer("Ссылка на исходник не сохранилась — пришли её заново.", show_alert=True)
     over = {"content": kind, "content_lock": 1}
-    status = await c.message.answer(f"⏳ Перережу {'как фильм' if kind == 'movie' else 'как игру'}: "
-                                    f"{html.escape(url[:60])}", disable_web_page_preview=True)
-    job = {"type": "new", "src": "url", "url": url, "label": meta.get("title", url)[:40], "over": over,
+    what = url or meta.get("src_name") or "видеофайл"
+    cached = srccache.lookup(src_key(url) if url else srccache.key_for("tg", tg))
+    status = await c.message.answer(f"⏳ Перережу {'как фильм' if kind == 'movie' else 'как игру'}"
+                                    f"{' (видео уже на ПК, качать не буду)' if cached else ''}: "
+                                    f"{html.escape(what[:60])}", disable_web_page_preview=True)
+    job = {"type": "new", "label": meta.get("title", what)[:40], "over": over,
            "chat_id": c.message.chat.id, "uid": c.from_user.id, "status_id": status.message_id,
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
+    if url:
+        job.update(src="url", url=url)
+    else:
+        job.update(src="file", file_id=tg, file_name=meta.get("src_name", ""))
     await queue.put(job)
     jobs_sync()
     await c.answer("В очереди")
@@ -2654,6 +2683,7 @@ async def on_many_links(m: Message, urls: list[str]):
     Эфиры в пачке не запускаем — живой режим занимает бота целиком."""
     lines = (m.text or "").splitlines()
     common = parse_overrides(" ".join(ln for ln in lines if not URL_RE.search(ln)))   # общая подпись
+    tp = testrun.take(m.from_user.id)   # была /test — проба только для первого видео пачки
     added, skipped = [], []
     for url in urls:
         src = live.parse_source(url)
@@ -2662,6 +2692,8 @@ async def on_many_links(m: Message, urls: list[str]):
             continue
         line = next((ln for ln in lines if url in ln), "")
         over = {**common, **parse_overrides(line)}
+        if tp:
+            over, tp = {**tp, **over}, None
         job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over}
         uid = m.from_user.id
         status = await m.answer(f"⏳ В очереди: {html.escape(url[:60])}" + describe_over(over),
@@ -2928,6 +2960,11 @@ async def janitor():
         for sid in [k for k, s in SESSIONS.items() if time.time() - s["ts"] > 3 * 3600]:
             drop_session(sid)
         sweep_jobs()
+        try:   # исходники, которые нужны открытым видео («ещё 3», «топ-5»), не трогаем
+            keep = {str(Path(s["src"]).parent.resolve()) for s in SESSIONS.values() if s.get("src")}
+            await asyncio.to_thread(srccache.cleanup, keep)
+        except Exception as e:
+            log.warning("кэш исходников: %s", e)
 
 
 # ---------- Автостоп RunPod ----------
@@ -3091,10 +3128,34 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
             raise RuntimeError(f"Сайт {host or 'с видео'} слишком долго не отдаёт видео, {YTDL_ATTEMPTS} попытки "
                                "не помогли. Попробуй позже или пришли видео файлом (до 2 ГБ).") from None
         raise
-    files = sorted(outdir.glob("source.*"), key=lambda p: p.stat().st_size, reverse=True)
+    files = sorted((f for f in outdir.glob("source.*") if f.suffix not in (".part", ".ytdl", ".temp")),
+                   key=lambda p: p.stat().st_size, reverse=True)
     if not files:
         raise RuntimeError("Не удалось скачать видео по ссылке")
     return files[0]
+
+
+def src_key(url: str) -> str:
+    """Ключ исходника в кэше: у YouTube — id ролика (youtu.be, watch?v=, &t=… — одно видео), иначе сама ссылка."""
+    url = fix_url(url).strip()
+    m = live._YT_VID.search(url)
+    return srccache.key_for("yt", m.group(1)) if m else srccache.key_for("url", url)
+
+
+async def _fetch_url(job: dict, workdir: Path, progress, set_status, cache_keys: list) -> Path:
+    """Скачать по ссылке — или взять уже скачанное из кэша (перерезка, та же ссылка ещё раз)."""
+    if not srccache.on():
+        return await asyncio.to_thread(ytdl, job["url"], workdir, progress)
+    ck = src_key(job["url"])
+    srccache.IN_USE.add(ck)
+    cache_keys.append(ck)
+    src = srccache.lookup(ck)
+    if src:
+        await set_status("♻️ Это видео уже скачано на ПК — режу без повторной загрузки.", force=True)
+        return src
+    src = await asyncio.to_thread(ytdl, job["url"], srccache.dir_for(ck), progress)
+    srccache.mark_done(ck, src)
+    return src
 
 
 def fmt_hms(t: float) -> str:
@@ -3206,6 +3267,7 @@ async def worker(bot: Bot):
         last = {"t": 0.0, "text": ""}
         session_kept = False
         workdir = local_src = None
+        cache_keys: list[str] = []   # исходники из кэша, которые эта задача держит
 
         async def set_status(text: str, force=False, kb=None):
             if text != STATE.get("stage"):
@@ -3241,6 +3303,8 @@ async def worker(bot: Bot):
             kb = None
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
+            elif not guest_clip and not st.get("_src_name"):   # эфиры не перерезаем: там кусок, а не видео
+                kb = recut_only_kb(A, r.get("title") or r.get("text") or "")
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
                                  duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
@@ -3281,14 +3345,14 @@ async def worker(bot: Bot):
                 ACTIVE_WORKDIRS.add(str(workdir.resolve()))
                 await set_status("⬇️ Скачиваю видео…", force=True)
                 if job["src"] == "url":
-                    src = await asyncio.to_thread(ytdl, job["url"], workdir, progress)
-                    ban = film_banned((workdir / "title.txt").read_text(encoding="utf-8")
-                                      if (workdir / "title.txt").exists() else job["url"])
+                    src = await _fetch_url(job, workdir, progress, set_status, cache_keys)
+                    ban = film_banned((src.parent / "title.txt").read_text(encoding="utf-8")
+                                      if (src.parent / "title.txt").exists() else job["url"])
                     if ban:
                         raise RuntimeError(f"«{ban}» в списке /banfilm — на него была блокировка Content ID, "
                                            "не режу, чтобы не ловить новые заявки и страйк.")
                     try:   # в 📋 Очереди — название видео, а не ссылка
-                        job["label"] = (workdir / "title.txt").read_text(encoding="utf-8").strip()[:60] or job["label"]
+                        job["label"] = (src.parent / "title.txt").read_text(encoding="utf-8").strip()[:60] or job["label"]
                         jobs_sync()
                     except OSError:
                         pass
@@ -3296,6 +3360,17 @@ async def worker(bot: Bot):
                     tg_file = await bot.get_file(job["file_id"])
                     if LOCAL and os.path.isabs(tg_file.file_path) and os.path.exists(tg_file.file_path):
                         src = local_src = Path(tg_file.file_path)  # файл уже на диске сервера
+                    elif srccache.on():
+                        ck = srccache.key_for("tg", job["file_id"])
+                        srccache.IN_USE.add(ck)
+                        cache_keys.append(ck)
+                        src = srccache.lookup(ck)
+                        if src:
+                            await set_status("♻️ Этот файл уже есть на ПК — режу без повторной загрузки.", force=True)
+                        else:
+                            src = srccache.dir_for(ck) / "source.mp4"
+                            await bot.download_file(tg_file.file_path, destination=src)
+                            srccache.mark_done(ck, src)
                     else:
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
@@ -3311,6 +3386,8 @@ async def worker(bot: Bot):
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
+                if job["src"] != "url":   # файл из Telegram тоже можно перерезать
+                    A["src_tg"], A["src_name"] = job.get("file_id", ""), job.get("file_name", "")
                 # «качество» как у YouTube: широкий фильм 1280×536 — это 720p, а не 536p
                 vw, vh = A["info"]["w"], A["info"]["h"]
                 low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
@@ -3325,7 +3402,9 @@ async def worker(bot: Bot):
                     res = await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                                   on_clip_factory(st, A), cancelled)
                     await set_status(f"✅ Тест готов: {len(res)} клип(ов) за {testrun._mmss(time.time() - t0)}. "
-                                     "Никуда не выложено, файлы удалены.", force=True)
+                                     "Никуда не выложено, клипы удалены."
+                                     + (" Исходник полежит на ПК — повторная проба без скачивания."
+                                        if cache_keys else ""), force=True)
                     continue   # сессию не держим: «ещё клипы» и выкладка — только в обычной нарезке
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
                      "used": [], "clips": [], "sel": set(), "local_src": local_src}
@@ -3350,7 +3429,7 @@ async def worker(bot: Bot):
                     raise RuntimeError("Не удалось найти подходящие фрагменты")
                 if st.get("confirm") == "on" and not st.get("ranges"):
                     s["clips"], s["sel"] = clips, set(range(len(clips)))
-                    await _send_previews(bot, chat, src, clips)
+                    await _send_previews(bot, chat, src, clips, workdir)
                     await set_status(f"👀 Нашёл {len(clips)} моментов. Отметь нужные и жми «Монтировать».",
                                      force=True, kb=pick_kb(sid))
                     continue
@@ -3402,6 +3481,8 @@ async def worker(bot: Bot):
             log.exception("job failed")
             await set_status("❌ " + friendly_error(e), force=True)
         finally:
+            for ck in cache_keys:
+                srccache.IN_USE.discard(ck)
             if workdir:
                 ACTIVE_WORKDIRS.discard(str(Path(workdir).resolve()))
             if not session_kept and workdir:
@@ -3470,11 +3551,11 @@ async def _do_top(s, sid, progress, send_clip, set_status):
     await set_status("✅ Топ-5 готов! Что дальше?", force=True, kb=after_kb(sid))
 
 
-async def _send_previews(bot, chat, src, clips):
+async def _send_previews(bot, chat, src, clips, workdir=None):
     def grab():
         out = []
         for i, c in enumerate(clips[:10]):
-            p = src.parent / f"prev_{i}.jpg"
+            p = Path(workdir or src.parent) / f"prev_{i}.jpg"   # не в кэш исходников
             t = c["start"] + min(3.0, (c["end"] - c["start"]) / 2)
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src),
                             "-frames:v", "1", "-vf", "scale=640:-2", str(p)])
