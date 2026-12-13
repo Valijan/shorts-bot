@@ -713,6 +713,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         d.mkdir(exist_ok=True)
         raw = d / "raw.mp4"
         seg_src, c = segments, dict(c)
+        applied = c["_applied"] = {}   # что реально легло в клип — для отчёта 🧪 тест-нарезки
+        test = bool(st.get("_test"))
         story = bool(movie and c.get("beats"))
         if story:   # сюжетный ролик: куски из разных мест фильма склеиваем в один
             progress(f"🧩 Собираю историю из {len(c['beats'])} кусков фильма {i}/{len(clips)}…")
@@ -735,7 +737,10 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 cut = d / "cut.mp4"
                 media.jumpcut(raw, keep, cut)
                 cut.replace(raw)
+                was = c["end"] - c["start"]
                 seg_src, c = _remap(c, segments, keep)
+                c["_applied"] = applied
+                applied["cut_pauses"] = round(was - (c["end"] - c["start"]), 1)
             except Exception as e:
                 log.warning("jumpcut failed: %s", e)
 
@@ -762,6 +767,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 word_level = False
             except Exception as e:
                 log.warning("translate failed: %s", e)
+        applied["subs"] = len(seg_in)
+        applied["subs_lang"] = (lang if sub_lang == "orig" else sub_lang) or ""
         inserts = []
         if st.get("review") == "on" and use_llm:
             progress(f"🎙 Пишу и озвучиваю комментарий {i}/{len(clips)}…")
@@ -807,7 +814,19 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                     log.warning("beep failed: %s", e)
         pre = out
         out = _teaser(out, d, c, st, info)
+        shift = 0.0
+        if out is not pre:
+            applied["teaser"] = True
+            if test:   # тизер сдвигает реплики — для замера громкости речи
+                try:
+                    shift = max(0.0, media.probe(out)["duration"] - media.probe(pre)["duration"])
+                except Exception:
+                    pass
+        before_music = out
         out = _music(out, pre, d, c, st, info)
+        if out is not before_music:
+            applied["music"] = "фоновая из /music"
+        body_end = None
         if st.get("loop", "auto") == "on" or (st.get("loop", "auto") == "auto" and st.get("content") in GAMES):
             try:
                 lp = d / "loop.mp4"
@@ -823,7 +842,17 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             except Exception as e:
                 log.warning("progress bar failed: %s", e)
         if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
+            before_hero = out
             out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips), st)
+            applied["hero"] = 0.0
+            if out is not before_hero:
+                applied["hero"] = 1.0
+                if test:   # где кончается сама сцена и начинается эдит — для замера громкости
+                    try:
+                        body_end = media.probe(before_hero)["duration"]
+                        applied["hero"] = round(media.probe(out)["duration"] - body_end, 1)
+                    except Exception:
+                        pass
         progress(f"💎 Финальное качество {i}/{len(clips)}…")
         pi = media.probe(out)
         rw, rh = pi["w"], pi["h"]
@@ -857,7 +886,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
              "w": rw, "h": rh,
              "film": st.get("film") or A.get("src_title", ""), "cover": cov, "pattern": c.get("pattern", ""),
              "dur": round(pi["duration"], 2),
-             "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"]}
+             "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"],
+             "applied": applied, "body_end": body_end,
+             "speech": [(a + shift, b + shift) for a, b in c.get("_speech") or []]}
         if on_clip:
             on_clip(r)  # отправляем сразу и удаляем, чтобы не копить на диске
             final.unlink(missing_ok=True)
@@ -1234,6 +1265,7 @@ def _finish(out, d, c, st, info, progress, i, total):
             big = c["fx_t"][0] if c.get("fx_big", 0) >= 6 else None
             fx.punch(out, dst, c["fx_t"], slowmo_at=big, has_audio=info["audio"])
             out = dst
+            c.setdefault("_applied", {})["fx"] = True
         except Exception as e:
             log.warning("fx failed: %s", e)
     if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "on") == "on":
@@ -1244,6 +1276,10 @@ def _finish(out, d, c, st, info, progress, i, total):
             if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"],
                                  swell=c.get("_swell") or (), speech=c.get("_speech") or ()):
                 out = dst
+                tr = c.get("_track")
+                c.setdefault("_applied", {})["music"] = "к фильму" + (
+                    f", настроение «{c['music']}»" if c.get("music") else "") + (
+                    f", трек {Path(str(tr)).name}" if tr else "")
         except Exception as e:
             log.warning("movie music failed: %s", e)
     return out

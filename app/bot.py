@@ -26,6 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
 from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, ytupload, outro
+from . import testrun
 from . import config as cfg
 from . import store
 
@@ -597,7 +598,8 @@ HELP = (
     "смотреть её — 📋 Очередь (/queue).\n\nВ подписи можно указать:\n"
     "• <code>mlbb 2</code>, <code>pubg</code>, <code>фильм 5</code> — тип видео и число клипов\n"
     "• <code>1:20-2:05</code> — вырезать именно этот кусок (можно несколько через запятую)\n"
-    "• <code>топ</code> — один шортс «Топ-5 моментов»\n\n"
+    "• <code>топ</code> — один шортс «Топ-5 моментов»\n"
+    "• <code>тест</code> — 🧪 проба: один готовый клип с замерами, никуда не выкладывается (или /test)\n\n"
     "🔴 <code>/live канал</code> — резать эфир Twitch или YouTube прямо во время стрима по всплескам чата\n"
     "🌙 <code>/night ник1 ник2 ник3</code> — на ночь: записи эфиров нескольких стримеров по очереди\n"
     "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
@@ -614,13 +616,77 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("test", "🧪 Тест-нарезка своего файла"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
 @router.message(Command("help"))
 async def help_(m: Message):
     await m.answer(HELP)
+
+
+TEST_HELP = ("🧪 <b>Тест-нарезка</b>\n\nПришли файл или ссылку на видео — смонтирую <b>один</b> клип полностью, "
+             "как обычно (нарезка, субтитры, эффекты, музыка, у фильма эдит про героя), и пришлю сюда с замерами: "
+             "длина, громкость речи и музыки, какие куски взяты.\n"
+             "Никуда не выкладываю, в очередь YouTube, подборку и историю не записываю, кампании не цепляю.\n\n"
+             "Можно и одной подписью: <code>тест</code>, <code>тест mlbb</code>, <code>тест фильм 2</code>, "
+             "<code>тест 1:20-2:05</code>.")
+
+
+def test_kb(cur: str = "") -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(text=("✅ " if k == cur else "") + v, callback_data=f"test:{k}")
+           for k, v in testrun.PRESETS.items()]
+    return InlineKeyboardMarkup(inline_keyboard=[row[:2], row[2:],
+                                                 [InlineKeyboardButton(text="✖️ Отмена", callback_data="test:off")]])
+
+
+@router.message(Command("test"))
+async def test_cmd(m: Message, command: CommandObject):
+    uid = m.from_user.id
+    content = testrun.preset_from_args(command.args or "")
+    rm = m.reply_to_message
+    f = rm and (rm.video or rm.video_note or (rm.document if (rm.document and (rm.document.mime_type or "")
+                                                               .startswith("video")) else None))
+    if f:   # /test ответом на видео — сразу проба этого файла
+        if is_guest(uid) and guest_jobs(uid) >= guest.MAX_JOBS:
+            return await m.answer(f"⏳ У тебя уже {guest.MAX_JOBS} видео в работе. Отменить: /cancel")
+        if f.file_size and f.file_size > DOWNLOAD_LIMIT:
+            return await m.answer(f"Файл больше {DOWNLOAD_LIMIT // 1024 // 1024} МБ — Telegram не даст боту его скачать.")
+        over = {**parse_overrides(f"{rm.caption or ''} {command.args or ''}"),
+                **testrun.preset_over(content or "auto"), "test": 1}
+        return await enqueue(m, {"type": "new", "src": "file", "file_id": f.file_id, "label": "🧪 тест",
+                                 "file_name": (getattr(f, "file_name", None) or "")[:120], "over": over})
+    if content:
+        testrun.arm(uid, content)
+        return await m.answer(f"🧪 Тест · {testrun.PRESETS[content]}. Пришли файл или ссылку — "
+                              "следующее видео пойдёт как проба (ждём 30 мин).")
+    await m.answer(TEST_HELP + "\n\nВыбери тип и пришли видео:", reply_markup=test_kb())
+
+
+@router.callback_query(F.data.startswith("test:"))
+async def on_test(c: CallbackQuery):
+    key = (c.data or "").split(":", 1)[1]
+    uid = c.from_user.id
+    if key == "off":
+        testrun.disarm(uid)
+        await c.answer("Тест отменён")
+        try:
+            await c.message.edit_text("🧪 Тест отменён — видео будут резаться как обычно.")
+        except TelegramBadRequest:
+            pass
+        return
+    if key == "menu":
+        await c.answer()
+        return await c.message.answer(TEST_HELP + "\n\nВыбери тип и пришли видео:", reply_markup=test_kb())
+    if key not in testrun.PRESETS:
+        return await c.answer()
+    testrun.arm(uid, key)
+    await c.answer(f"Тест: {testrun.PRESETS[key]}")
+    try:
+        await c.message.edit_text(f"🧪 Тест · {testrun.PRESETS[key]}. Пришли файл или ссылку — следующее видео "
+                                  "пойдёт как проба (ждём 30 мин).", reply_markup=test_kb(key))
+    except TelegramBadRequest:
+        pass
 
 
 @router.message(Command("id"))
@@ -2494,6 +2560,8 @@ def parse_overrides(text: str) -> dict:
         over["clips"] = int(num.group(1))
     if "content" in over:   # тип назван в сообщении — не переопределять автоопределением
         over["content_lock"] = 1
+    if testrun.wants_test(t):   # «тест» в подписи — 🧪 проба: смонтировать и прислать, никуда не выкладывать
+        over["test"] = 1
     if ("content" in over or "clips" in over) and "pick" not in over:
         over["pick"] = "best"
     return over
@@ -2511,7 +2579,9 @@ def describe_over(over: dict) -> str:
         bits.append(f"клипов: {over['clips']}")
     if over.get("ranges"):
         bits.append("куски: " + ", ".join(f"{fmt(a)}–{fmt(b)}" for a, b in over["ranges"]))
-    return "\n🎯 Для этого видео: " + ", ".join(bits)
+    test = "\n🧪 Тест-нарезка: пришлю готовый клип с замерами, никуда не выкладываю и не запоминаю." \
+        if over.get("test") else ""
+    return ("\n🎯 Для этого видео: " + ", ".join(bits) if bits else "") + test
 
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
@@ -2559,9 +2629,12 @@ async def on_file(m: Message):
         mb = DOWNLOAD_LIMIT // 1024 // 1024
         return await m.answer(f"Файл больше {mb} МБ — Telegram не даст боту его скачать. "
                               "Скачай видео в 480p/720p или обрежь до нужного куска и пришли снова.")
+    over = parse_overrides(m.caption or "")
+    tp = testrun.take(m.from_user.id)   # перед файлом была /test — это проба
+    if tp:
+        over = {**tp, **over}
     await enqueue(m, {"type": "new", "src": "file", "file_id": f.file_id, "label": "видеофайл",
-                      "file_name": (getattr(f, "file_name", None) or "")[:120],
-                      "over": parse_overrides(m.caption or "")})
+                      "file_name": (getattr(f, "file_name", None) or "")[:120], "over": over})
 
 
 async def on_many_links(m: Message, urls: list[str]):
@@ -2605,9 +2678,18 @@ async def on_link(m: Message, bot: Bot):
     src = live.parse_source(url)
     live_msg = "🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл." if guest_user \
         else "🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится)."
+    over = parse_overrides(m.text)
+    tp = testrun.take(uid)   # перед ссылкой была /test — это проба
+    if tp:
+        over = {**tp, **over}
+    if over.get("test"):
+        live_msg = "🧪 Тест-нарезка работает с файлом или готовым видео, а это прямой эфир. " + \
+                   ("Пришли файл или запись." if guest_user else "Пришли файл или запись — или /live для эфира.")
     if src and (src["platform"] == "twitch" or "/live/" in url):
         # ссылка на канал Twitch или на эфир YouTube — это стрим, а не готовое видео
         await m.answer(live_msg)
+        if over.get("test"):
+            return None
         return None if guest_user else await start_live(m, bot, src)
     # проверки ссылки через YouTube идут до полуминуты — сразу отвечаем, чтобы бот не «молчал»
     status = await m.answer("🔎 Смотрю ссылку…")
@@ -2615,9 +2697,8 @@ async def on_link(m: Message, bot: Bot):
         _, yst = await _lookup(live.yt_resolve, url, (None, "timeout"))
         if yst in ("live", "upcoming"):
             await status.edit_text(live_msg)
-            return None if guest_user else await start_live(m, bot, src)
-    job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": parse_overrides(m.text),
-           "uid": uid}
+            return None if guest_user or over.get("test") else await start_live(m, bot, src)
+    job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over, "uid": uid}
     best = await _lookup(best_quality, url, 0)
     if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
         key = uuid.uuid4().hex[:10]
@@ -3077,10 +3158,37 @@ def take_owner_first(job: dict) -> dict:
     return own
 
 
+async def send_test_clip(bot: Bot, chat: int, r: dict, st: dict, A: dict, job: dict):
+    """🧪 Клип пробы: файл, обложка и отчёт с замерами. Ни YouTube, ни подборки, ни истории, ни проверки дублей."""
+    if r["path"].stat().st_size > UPLOAD_LIMIT:
+        mb = UPLOAD_LIMIT // 1024 // 1024
+        await bot.send_message(chat, f"🧪 Клип {r['index']} вышел больше {mb} МБ — Telegram не даст его отправить.")
+        return
+    preset = (job.get("over") or {}).get("content") or r.get("content") or "auto"
+    m = loud = None
+    try:
+        m = await asyncio.to_thread(testrun.measure, r["path"], r.get("speech") or [], r.get("body_end"))
+        loud = await asyncio.to_thread(testrun.lufs, r["path"])
+    except Exception as e:
+        log.warning("замер пробы не вышел: %s", e)
+    title = html.escape((r.get("title") or "").replace("*", "") or f"Клип {r['index']}")
+    await bot.send_video(chat, FSInputFile(r["path"]), caption=f"🧪 <b>Тест</b> · {title}"[:1024],
+                         width=r.get("w", 1080), height=r.get("h", 1920),
+                         duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
+                         request_timeout=600)
+    if r.get("cover") and Path(r["cover"]).exists():
+        try:
+            await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка (тест)")
+        except Exception as e:
+            log.warning("обложка пробы не ушла: %s", e)
+    await bot.send_message(chat, testrun.report_text(r, m, preset, time.time() - (job.get("_t0") or time.time()), loud))
+
+
 async def worker(bot: Bot):
     loop = asyncio.get_running_loop()
     while True:
         job = take_owner_first(await queue.get())
+        job["_t0"] = time.time()
         STATE.update(busy=True, cancel=False, job=job, stage_t=time.time())
         jobs_sync()
         chat, sid_msg = job["chat_id"], job["status_id"]
@@ -3113,6 +3221,8 @@ async def worker(bot: Bot):
             if r["path"].stat().st_size > UPLOAD_LIMIT:
                 await bot.send_message(chat, f"Клип {r['index']} слишком большой для отправки.")
                 return
+            if st.get("_test"):
+                return await send_test_clip(bot, chat, r, st, A, job)
             st = pipeline._with_detected(st, A)   # кампания только на клипах своего стримера
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
@@ -3183,6 +3293,9 @@ async def worker(bot: Bot):
                       "_src_file": job.get("file_name", "")}   # имя файла — подсказка «это MLBB/PUBG»
                 if is_guest(job["uid"]):
                     st = guest_settings(st)
+                test = bool((job.get("over") or {}).get("test"))
+                if test:   # 🧪 проба: монтаж как обычно, но без кампаний, выкладки и истории
+                    st = testrun.sanitize(st, clips_given="clips" in (job.get("over") or {}))
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
@@ -3193,6 +3306,16 @@ async def worker(bot: Bot):
                 if low < 700 and not job.get("lowq_ok"):
                     await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
                                                  "Если есть версия 720p/1080p, лучше пришли её.")
+                if test:
+                    clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
+                    if not clips:
+                        raise RuntimeError("Не удалось найти подходящие фрагменты")
+                    t0 = job.get("_t0") or time.time()
+                    res = await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
+                                                  on_clip_factory(st, A), cancelled)
+                    await set_status(f"✅ Тест готов: {len(res)} клип(ов) за {testrun._mmss(time.time() - t0)}. "
+                                     "Никуда не выложено, файлы удалены.", force=True)
+                    continue   # сессию не держим: «ещё клипы» и выкладка — только в обычной нарезке
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
                      "used": [], "clips": [], "sel": set(), "local_src": local_src}
                 sid = keep_session(s)

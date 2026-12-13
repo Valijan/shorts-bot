@@ -456,6 +456,7 @@ def cut_view(uid: int):
             "• <b>Сначала выбираю я</b> — бот присылает кадры найденных моментов, ты отмечаешь нужные.")
     return text, kb([Btn(text=("✅ " if not pick else "") + "Сразу", callback_data="ui:s:confirm:off"),
                      Btn(text=("✅ " if pick else "") + "Сначала выбираю я", callback_data="ui:s:confirm:on")],
+                    [Btn(text="🧪 Тест-нарезка (без выкладки)", callback_data="test:menu")],
                     [back()])
 
 
