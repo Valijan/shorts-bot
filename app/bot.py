@@ -2830,6 +2830,32 @@ async def autostop(bot: Bot):
 
 # ---------- Обработка ----------
 
+# Медленные сайты (VK и т.п.) иногда «замирают» посреди скачивания: ждём дольше, повторяем с паузой
+# и докачиваем недокачанный .part, а не начинаем заново.
+YTDL_NET = {
+    "socket_timeout": 30,            # было 20 по умолчанию: VK бывает молчит дольше
+    "retries": 10, "fragment_retries": 10, "extractor_retries": 3,
+    "retry_sleep_functions": {"http": lambda n: min(2 ** n, 20), "fragment": lambda n: min(2 ** n, 20),
+                              "extractor": lambda n: 3},
+    "continuedl": True,
+}
+YTDL_ATTEMPTS = 3   # сверх повторов yt-dlp — ещё попытки целиком (каждая продолжает с того же места)
+CHUNKED_HOSTS = ("vk.com", "vkvideo.ru", "vk.ru", "vkuser.net", "ok.ru", "rutube.ru")
+NET_FAIL = ("timed out", "timeout", "connection reset", "connection aborted", "remotedisconnected",
+            "incompleteread", "connection broken", "temporary failure in name resolution",
+            "max retries exceeded", "giving up after")
+
+
+def _net_fail(e: BaseException) -> bool:
+    low = str(e).lower()
+    return any(k in low for k in NET_FAIL)
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlparse
+    return (urlparse(url).hostname or "").lower().removeprefix("www.").removeprefix("m.")
+
+
 def ytdl(url: str, outdir: Path, progress=None) -> Path:
     url = fix_url(url)
     from yt_dlp import YoutubeDL
@@ -2859,7 +2885,12 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
         "format_sort": ["vcodec:h264", "res:1080", "fps", "acodec:m4a"],
         "merge_output_format": "mp4", "noplaylist": True, "quiet": True, "no_warnings": True,
         "progress_hooks": [hook],
+        **YTDL_NET,
     }
+    host = _host(url)
+    if any(host == h or host.endswith("." + h) for h in CHUNKED_HOSTS):
+        # качаем кусками по 10 МБ: если сервер замер, заново запрашивается только этот кусок
+        opts["http_chunk_size"] = 10 << 20
     if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
     try:
@@ -2876,7 +2907,19 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
             if info:   # чей это ролик/стрим — кампания стримера ставится только на его клипы
                 owner = " ".join(str(info.get(k) or "") for k in ("uploader", "channel", "uploader_id", "channel_id"))
                 (outdir / "owner.txt").write_text((owner + " " + url)[:400], encoding="utf-8")
-            y.process_ie_result(info, download=True)
+            for attempt in range(1, YTDL_ATTEMPTS + 1):
+                try:
+                    y.process_ie_result(info, download=True)
+                    break
+                except pipeline.Cancelled:
+                    raise
+                except Exception as e:
+                    if stopped["v"] or not _net_fail(e) or attempt == YTDL_ATTEMPTS:
+                        raise
+                    log.warning("ytdl: сеть оборвалась (%s), попытка %d из %d", e, attempt, YTDL_ATTEMPTS)
+                    if progress:   # заодно сторож видит, что задача жива
+                        progress(f"⬇️ Сайт отвечает медленно — докачиваю, попытка {attempt + 1} из {YTDL_ATTEMPTS}…")
+                    time.sleep(10 * attempt)
     except pipeline.Cancelled:
         raise
     except Exception as e:
@@ -2885,6 +2928,10 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
         if "not a bot" in str(e) or "Sign in" in str(e):
             raise RuntimeError("YouTube не даёт скачать с сервера (просит вход). "
                                "Скачай видео на телефон и пришли сюда файлом — до 2 ГБ.") from None
+        if _net_fail(e):
+            log.warning("ytdl network failure: %s", e)
+            raise RuntimeError(f"Сайт {host or 'с видео'} слишком долго не отдаёт видео, {YTDL_ATTEMPTS} попытки "
+                               "не помогли. Попробуй позже или пришли видео файлом (до 2 ГБ).") from None
         raise
     files = sorted(outdir.glob("source.*"), key=lambda p: p.stat().st_size, reverse=True)
     if not files:
@@ -3281,12 +3328,14 @@ def friendly_error(e: Exception) -> str:
         what = "Не получилось распознать речь"
     elif any(k in low for k in ("http error", "unable to download", "yt-dlp", "streamlink", "403", "404")):
         what = "Не получилось скачать видео — ссылка недоступна или видео закрыто"
+    elif _net_fail(e) and "сайт" not in low:
+        what = "Сайт с видео слишком долго не отвечал — скачивание оборвалось. Попробуй ещё раз позже"
     elif "no space" in low or "errno 28" in low:
         what = "На компьютере закончилось место на диске"
     elif isinstance(e, MemoryError) or "memory" in low:
         what = "Компьютеру не хватило памяти"
     else:
-        first = next((ln for ln in t.splitlines() if ln.strip()), type(e).__name__)
+        first = next((ln for ln in t.splitlines() if ln.strip() and ln.strip() != "ERROR:"), type(e).__name__)
         return f"Ошибка: {html.escape(first[:150])}\nПодробности — /log"
     return f"{what}. Подробности — /log"
 
