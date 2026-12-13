@@ -409,11 +409,40 @@ CAMPS_HELP = ("💰 <b>Кампании</b> — условия блогеров,
 
 # ---------- Доступ и активность ----------
 
+def _lock_access():
+    """ALLOWED_USERS пуст — бот не должен быть открыт всем (он грузит и удаляет ролики на канале).
+    Закрепляем за владельцем: сохранённый owner_id, иначе те, кто уже пользовался ботом (их настройки
+    в settings), иначе — первый, кто напишет. Список — в cfg.ALLOWED_USERS, как будто вписан в .env."""
+    if cfg.ALLOWED_USERS:
+        return
+    data = load_all()
+    saved = data.get("_global", {}).get("owner_ids") or []
+    known = {int(k.split(":")[-1]) for k in data if re.fullmatch(r"(camps:)?\d+", k)}
+    ids = {int(x) for x in saved} or known
+    if ids:
+        cfg.ALLOWED_USERS.update(ids)
+        _save_owners(ids)
+        log.warning("ALLOWED_USERS пуст — бот закреплён за %s (впиши ID в .env, чтобы поменять)", sorted(ids))
+
+
+def _save_owners(ids):
+    data = load_all()
+    data.setdefault("_global", {})["owner_ids"] = sorted(ids)
+    SETTINGS_FILE.write_text(json.dumps(data))
+
+
 class AccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
         if user and user.is_bot:
             return   # служебные сообщения от самого бота (например «закрепил табло») — молча пропускаем
+        if user and not cfg.ALLOWED_USERS:   # бот ещё ни за кем не закреплён — первый написавший владелец
+            cfg.ALLOWED_USERS.add(user.id)
+            _save_owners(cfg.ALLOWED_USERS)
+            log.warning("бот закреплён за первым пользователем %s", user.id)
+            if isinstance(event, Message):
+                await event.answer(f"🔒 Бот закреплён за тобой (ID <code>{user.id}</code>) — другим он не ответит. "
+                                   "Добавить кого-то: впиши его ID в ALLOWED_USERS в файле .env на ПК.")
         if cfg.ALLOWED_USERS and user and user.id not in cfg.ALLOWED_USERS:
             if isinstance(event, Message):
                 await event.answer(f"⛔ Нет доступа. Ваш ID: <code>{user.id}</code>")
@@ -3075,6 +3104,7 @@ async def main():
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         asyncio.create_task(heartbeat(beat, bot))
     dp = Dispatcher()
+    _lock_access()
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
     dp.include_router(ui.router)   # новое меню — первым, чтобы /start и ввод текста попадали к нему

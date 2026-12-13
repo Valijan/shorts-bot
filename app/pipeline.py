@@ -530,6 +530,15 @@ def _with_detected(st: dict, A: dict) -> dict:
             st = {**st, **off} if not c else {**st, "camp_id": hit, "camp_label": c.get("label", ""),
                                               "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),
                                               "camp_req": c.get("req") or {}}
+    if camps and st.get("content") in GAMES and st.get("camp_label") and not st.get("camp_id"):
+        # ник на видео есть (старая /campaign или ручная надпись), а кампании нет — клип выходил с ником
+        # стримера, но без его тегов. Ищем кампанию с этим ником, чтобы теги и учёт тоже были.
+        lab = (st.get("camp_label") or "").split(":")[-1].strip().lower()
+        hit = next((cid for cid, c in camps.items() if lab and _nick_in(_camp_nick(c), lab)), "")
+        if hit:
+            c = camps[hit]
+            st = {**st, "camp_id": hit, "camp_tags": st.get("camp_tags") or c.get("tags", ""),
+                  "camp_min": int(c.get("min_len") or 0), "camp_req": c.get("req") or {}}
     if st.get("camp_id") or st.get("camp_label"):
         req = st.get("camp_req") or {}
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
