@@ -994,13 +994,26 @@ async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
             list(ex.map(one, todo))
         return res
     infos = await asyncio.to_thread(fetch_all) if todo else {}
-    cand = quick + [v for v in rest if infos.get(v["id"]) and
-                    (earn.detect_camp(infos[v["id"]], camps, None) == cid or
-                     by_text(infos[v["id"]]["title"] + "\n" + infos[v["id"]]["desc"]))]
+    found = [v for v in rest if infos.get(v["id"]) and
+             (earn.detect_camp(infos[v["id"]], camps, None) == cid or
+              by_text(infos[v["id"]]["title"] + "\n" + infos[v["id"]]["desc"]))]
+    # ни тегов, ни ника в тексте — ник может быть только на самом видео («TWITCH: ник»): читаем обложку
+    blind = [v for v in rest if infos.get(v["id"]) and v not in found and not earn.detect_camp(infos[v["id"]], camps, None)]
+    seen = {}
+    if blind and nick:
+        nicks = [(earn.camp_req(c2).get("nick") or (c2.get("label") or "").split(":")[-1]).strip().lstrip("@")
+                 for c2 in camps.values()]
+        seen = await asyncio.to_thread(ai.nicks_on_videos, [v["id"] for v in blind], nicks, prog)
+    by_pic = [v for v in blind if seen.get(v["id"], "").lower() == nick.lower()]
+    cand = quick + found + by_pic
+    if by_pic:
+        head += f"🖼 По нику на видео нашёл ещё {len(by_pic)} — в тексте у них ни тегов, ни ника.\n"
     if not cand:
         return await c.message.edit_text(
-            head + f"\nПросмотрел {len(vids)} Shorts канала: ни в журнале бота, ни в названиях и описаниях нет "
-            f"тегов или ника {html.escape(nick or camp['name'])}. Если его клипы всё же есть — привяжи их вручную 👇",
+            head + f"\nПросмотрел {len(vids)} Shorts канала: ни в журнале бота, ни в названиях, описаниях"
+            + (" и на обложках" if cfg.LLM_ON else "") + f" нет тегов или ника {html.escape(nick or camp['name'])}."
+            + ("" if cfg.LLM_ON else " Ник на самом видео без ИИ не прочитать.")
+            + " Если его клипы всё же есть — привяжи их вручную 👇",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_nav))
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
     for v in cand:

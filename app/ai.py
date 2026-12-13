@@ -971,6 +971,67 @@ def offtopic(items: list[dict], progress=None) -> tuple[dict, bool]:
     return out, True
 
 
+def nicks_on_videos(ids: list[str], nicks: list[str], progress=None) -> dict:
+    """Чей ник написан на ролике (бот при монтаже пишет «TWITCH: ник» поверх видео): ИИ читает обложки
+    Shorts пачками по 6. {id: ник из nicks или ""}. Ответы кэшируются в data/thumb_nicks.json."""
+    import base64
+    import urllib.request
+
+    cache_f = cfg.DATA_DIR / "thumb_nicks.json"
+    try:
+        cache = json.loads(cache_f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    low = {n.lower(): n for n in nicks if n}
+    out = {v: cache[v] for v in ids if v in cache and (not cache[v] or cache[v].lower() in low)}
+    todo = [v for v in ids if v not in out]
+    if not cfg.LLM_ON or not todo or not low:
+        return out
+
+    def thumb(vid):
+        for name in ("oar2.jpg", "hq720.jpg", "hqdefault.jpg"):   # oar2 — вертикальная обложка Shorts
+            try:
+                with urllib.request.urlopen(f"https://i.ytimg.com/vi/{vid}/{name}", timeout=20) as r:
+                    data = r.read()
+                if len(data) > 3000:
+                    return data
+            except Exception:
+                continue
+        return b""
+    for n in range(0, len(todo), 6):
+        part = todo[n:n + 6]
+        progress and progress(f"🔍 ИИ читает ник на обложках: {min(n + 6, len(todo))}/{len(todo)}…")
+        blocks, shown = [], []
+        for vid in part:
+            img = thumb(vid)
+            if img:
+                blocks += [{"type": "text", "text": f"Ролик {len(shown)}"},
+                           {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": base64.b64encode(img).decode()}}]
+                shown.append(vid)
+        if not shown:
+            continue
+        blocks.append({"type": "text", "text": (
+            "На кадрах может быть надпись с каналом стримера, например «TWITCH: ник» или «@ник». "
+            "Ники, которые нас интересуют: " + ", ".join(low.values()) + ". Для каждого ролика напиши, какой из "
+            "этих ников написан на кадре; если ни одного или не разобрать — пустая строка. Не угадывай по лицу.\n"
+            'Ответь ТОЛЬКО JSON: {"0": "ник", "1": ""}')})
+        try:
+            d = _json(llm(blocks, 300)) or {}
+        except Exception as e:
+            log.warning("nicks_on_videos: %s", e)
+            continue
+        for i, vid in enumerate(shown):
+            got = str(d.get(str(i)) or "").strip().lstrip("@").lower()
+            got = next((low[k] for k in low if k == got or (got and k in got)), "")
+            out[vid] = cache[vid] = got
+    try:
+        cache_f.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return out
+
+
 def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
     """ИИ смотрит кадры в самые яркие секунды и находит баннеры килов на экране."""
     import base64
