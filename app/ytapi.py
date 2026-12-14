@@ -17,7 +17,7 @@ log = logging.getLogger("ytapi")
 CLIENT = cfg.DATA_DIR / "yt_client.json"
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]   # читать, менять, удалять свои ролики
 _LOCK = threading.Lock()
-_SVC: dict = {}
+_TLS = threading.local()   # свой клиент на каждый поток: httplib2 внутри него не потокобезопасен
 
 
 def _token(chan: str) -> Path:
@@ -33,21 +33,42 @@ def available(chan: str) -> bool:
     return CLIENT.exists() and _token(chan).exists()
 
 
+def _dead(chan: str, why: str):
+    """Вход в API больше не работает (отозван, истёк) — убираем токен: кнопка снова «🔌», работа идёт через браузер."""
+    t = _token(chan)
+    try:
+        t.replace(t.with_suffix(".dead"))
+    except OSError:
+        pass
+    getattr(_TLS, "svc", {}).pop(chan, None)
+    raise RuntimeError(f"вход в YouTube API для «{chan}» больше не действует ({why}) — войди заново в 🔑 Аккаунтах")
+
+
 def _service(chan: str):
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
-    with _LOCK:
-        svc = _SVC.get(chan)
-        if svc is not None:
-            return svc
-        creds = Credentials.from_authorized_user_file(str(_token(chan)), SCOPES)
-        if not creds.valid and creds.refresh_token:
-            creds.refresh(Request())
-            _token(chan).write_text(creds.to_json(), encoding="utf-8")
-        svc = build("youtube", "v3", credentials=creds, cache_discovery=False)
-        _SVC[chan] = svc
+    cache = getattr(_TLS, "svc", None)
+    if cache is None:
+        cache = _TLS.svc = {}
+    svc = cache.get(chan)
+    if svc is not None and svc._creds.valid:
         return svc
+    with _LOCK:   # обновление токена и запись файла — по одному
+        creds = Credentials.from_authorized_user_file(str(_token(chan)), SCOPES)
+        if not creds.valid:
+            if not creds.refresh_token:
+                _dead(chan, "нет ключа обновления")
+            try:
+                creds.refresh(Request())
+            except RefreshError as e:
+                _dead(chan, str(e)[:80])
+            _token(chan).write_text(creds.to_json(), encoding="utf-8")
+    svc = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    svc._creds = creds
+    cache[chan] = svc
+    return svc
 
 
 def login(chan: str, expect_id: str = "") -> str:
@@ -58,6 +79,7 @@ def login(chan: str, expect_id: str = "") -> str:
         raise RuntimeError("нет data/yt_client.json — ключа приложения Google")
     flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT), SCOPES)
     creds = flow.run_local_server(port=0, open_browser=True, timeout_seconds=600,
+                                  access_type="offline", prompt="consent",   # нужен ключ обновления
                                   authorization_prompt_message="", success_message=
                                   "Готово: можно закрыть вкладку и вернуться в Telegram.")
     yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
@@ -67,8 +89,10 @@ def login(chan: str, expect_id: str = "") -> str:
     ch = items[0]
     if expect_id and ch["id"] != expect_id:
         raise RuntimeError(f"вошёл в канал «{ch['snippet']['title']}», а нужен другой — войди ещё раз и выбери нужный")
+    if not creds.refresh_token:
+        raise RuntimeError("Google не выдал ключ обновления — войди ещё раз")
     _token(chan).write_text(creds.to_json(), encoding="utf-8")
-    _SVC.pop(chan, None)
+    getattr(_TLS, "svc", {}).pop(chan, None)
     return ch["snippet"]["title"]
 
 
@@ -85,7 +109,9 @@ def info(chan: str, vids: list[str]) -> dict:
             dur = sum(int(x or 0) * k for x, k in zip(m.groups(), (3600, 60, 1))) if m else 0
             ts = datetime.fromisoformat(sn["publishedAt"].replace("Z", "+00:00")).timestamp()
             out[it["id"]] = {"title": sn.get("title", ""), "desc": sn.get("description", ""),
-                             "views": int(it.get("statistics", {}).get("viewCount", 0)), "dur": float(dur),
+                             "views": int(it.get("statistics", {}).get("viewCount", 0)),
+                             "views_raw": (int(v) if (v := it.get("statistics", {}).get("viewCount")) is not None
+                                           else None), "dur": float(dur),
                              "ts": ts, "privacy": it.get("status", {}).get("privacyStatus", "")}
     return out
 
@@ -97,11 +123,13 @@ def update_text(chan: str, vid: str, title: str | None = None, desc: str | None 
     if not items:
         raise RuntimeError("видео не найдено")
     sn = items[0]["snippet"]
-    body = {"id": vid, "snippet": {"title": (title if title is not None else sn["title"])[:100],
-                                   "description": (desc if desc is not None else sn.get("description", ""))[:5000],
-                                   "categoryId": sn.get("categoryId", "20"),
-                                   **({"tags": sn["tags"]} if sn.get("tags") else {}),
-                                   **({"defaultLanguage": sn["defaultLanguage"]} if sn.get("defaultLanguage") else {})}}
+    d = desc if desc is not None else sn.get("description", "")
+    d = d.replace("<", "‹").replace(">", "›")   # YouTube не принимает < > в описании
+    while len(d.encode("utf-8")) > 5000:   # лимит — 5000 байт, кириллица по 2 байта
+        d = d[:-50]
+    keep = {k: sn[k] for k in ("tags", "defaultLanguage", "defaultAudioLanguage") if sn.get(k)}
+    body = {"id": vid, "snippet": {"title": (title if title is not None else sn["title"])[:100], "description": d,
+                                   "categoryId": sn.get("categoryId", "20"), **keep}}
     yt.videos().update(part="snippet", body=body).execute()
 
 

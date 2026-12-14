@@ -69,7 +69,7 @@ def _info(vid: str) -> dict:
             got = ytapi.info("game", [vid]).get(vid)
             if got is None:
                 raise RuntimeError("Video unavailable (removed)")
-            return {**got, "views_raw": got["views"]}
+            return got
         except RuntimeError:
             raise
         except Exception as e:
