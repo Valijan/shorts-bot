@@ -1594,6 +1594,7 @@ def _dupes_text(plan: dict) -> tuple[str, int, int]:
     """Текст «оставлю / удалю» и сколько к удалению: без просмотров, с просмотрами."""
     from . import earn
     lines, zero, viewed = ["🧹 <b>Дубли на каналах</b>"], 0, 0
+    shown: set[str] = set()   # удаляем только то, что владелец видел в списке
     for chan, groups in plan.items():
         if not groups:
             continue
@@ -1607,17 +1608,26 @@ def _dupes_text(plan: dict) -> tuple[str, int, int]:
                 lines.append(f"🗑 удалю: <a href='https://youtube.com/shorts/{d['id']}'>{d['id']}</a> · {vw(d)}"
                              + (" ⚠️ только отдельной кнопкой" if d["extra"] else ""))
                 zero, viewed = zero + (not d["extra"]), viewed + bool(d["extra"])
+                shown.add(d["id"])
     if not zero and not viewed:
-        return "🧹 Дублей на каналах не нашёл (общие названия вроде «Момент со стрима» не считаю).", 0, 0
+        return "🧹 Дублей на каналах не нашёл (общие названия вроде «Момент со стрима» не считаю).", 0, 0, shown
     lines.append("\nОставляю копию с тегами кампании в названии, иначе — с бо́льшими просмотрами. "
                  "Перед удалением проверю, что оставляемая копия на месте. Удаление навсегда, вернуть нельзя.")
-    out = ""
+    out, vis = "", set()
+    zero = viewed = 0
     for k, ln in enumerate(lines):   # режем по строкам: обрезка посреди <a href> ломает HTML для Telegram
-        if len(out) + len(ln) > 3800:
-            out += f"\n…список длинный, показал не всё (всего к удалению: {zero + viewed})"
+        if len(out) + len(ln) > 3600:
+            out += "\n…список длинный: удалю только показанное, остальное — следующим нажатием «🧹 Дубли»"
             break
         out += ("\n" if k else "") + ln
-    return out, zero, viewed
+        m = re.search(r"🗑 удалю: <a href='https://youtube.com/shorts/([\w-]+)'", ln)
+        if m:
+            vis.add(m.group(1))
+            if "отдельной кнопкой" in ln:
+                viewed += 1
+            else:
+                zero += 1
+    return out, zero, viewed, vis
 
 
 def _dupes_kb(zero: int, viewed: int) -> InlineKeyboardMarkup:
@@ -1633,7 +1643,7 @@ def _dupes_kb(zero: int, viewed: int) -> InlineKeyboardMarkup:
 
 
 async def _dupes_show(msg, uid: int):
-    text, zero, viewed = _dupes_text(DUPES[uid]["plan"])
+    text, zero, viewed, DUPES[uid]["shown"] = _dupes_text(DUPES[uid]["plan"])
     try:
         await msg.edit_text(text, reply_markup=_dupes_kb(zero, viewed) if zero or viewed else None,
                             disable_web_page_preview=True)
@@ -1645,6 +1655,8 @@ async def _dupes_show(msg, uid: int):
 async def on_dupes(c: CallbackQuery):
     from . import earn
     uid, act = c.from_user.id, c.data.split(":", 1)[1]
+    if act == "scan" and (DUPES.get(uid) or {}).get("busy"):
+        return await c.answer("Сейчас удаляю дубли — дождись отчёта")
     if act == "scan":
         await c.answer()
         msg = await c.message.answer("🧹 Смотрю Shorts обоих каналов…")
@@ -1697,9 +1709,25 @@ async def on_dupes(c: CallbackQuery):
         for chan, groups in d["plan"].items():
             ids = []
             for g in groups:
-                todo = [x["id"] for x in g["drop"] if x["extra"] == extra]
+                todo = [x["id"] for x in g["drop"] if x["extra"] == extra and x["id"] in d.get("shown", ())]
                 if not todo:
                     continue
+                if not extra:   # за время показа «нулевой» дубль мог набрать просмотры — перепроверяем
+                    fresh = []
+                    for v in todo:
+                        try:
+                            raw = (await asyncio.to_thread(earn._info, v)).get("views_raw")
+                        except Exception as e:
+                            raw, why = None, str(e)[:60]
+                        else:
+                            why = f"теперь {raw} просм." if raw else "просмотры не узнал"
+                        if raw == 0:
+                            fresh.append(v)
+                        else:
+                            failed[v] = f"не удаляю обычной кнопкой: {why} — нажми «🧹 Дубли» заново"
+                    todo = fresh
+                    if not todo:
+                        continue
                 try:   # оставляемая копия ещё на канале? Иначе удалили бы клип целиком
                     await asyncio.to_thread(earn._info, g["keep"]["id"])
                 except Exception as e:

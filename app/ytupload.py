@@ -425,14 +425,10 @@ def _delete_video(page, vid: str) -> bool:
     return bool(gone)
 
 
-GONE_RX = re.compile(r"не найден|не существует|был[оа]? удален|удалено|not found|doesn't exist|does not exist|"
-                     r"has been deleted|was deleted|no longer available", re.I)
-
-
 def video_gone(page, vid: str, wait_s: int = 30):
-    """Удалено ли видео по странице Studio: True — явный признак (Studio увела со страницы видео или пишет
-    «не найдено»), False — поле названия на месте (видео живо), None — не понять (долгая загрузка,
-    слетел вход, ошибка страницы)."""
+    """Удалено ли видео по странице Studio: True — явный признак (Studio увела со страницы видео),
+    False — поле названия на месте (видео живо), None — не понять (долгая загрузка, слетел вход, ошибка
+    страницы). Текст страницы не читаем: слово «удалено» бывает и в описании живого ролика."""
     try:
         page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
     except Exception as e:
@@ -447,8 +443,6 @@ def video_gone(page, vid: str, wait_s: int = 30):
                 return False
             if page.locator("ytcp-app").count() and f"/video/{vid}" not in page.url:
                 return True   # Studio сама увела со страницы несуществующего видео
-            if GONE_RX.search(page.locator("body").inner_text(timeout=3000)):
-                return True
         except Exception:
             pass
         page.wait_for_timeout(1000)
