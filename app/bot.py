@@ -607,7 +607,7 @@ HELP = (
 
 
 MENU_COMMANDS = [
-    ("menu", "🏠 Главное меню и кнопки внизу"), ("queue", "📋 Очередь: что режется и что не вышло"), ("limits", "📺 Лимит загрузок по каналам"),
+    ("menu", "🏠 Главное меню и кнопки внизу"), ("queue", "📋 Очередь: что режется и что не вышло"), ("channels", "📺 По каналам: кто нарезан и что вышло"), ("limits", "📺 Лимит загрузок по каналам"),
     ("cut", "✂️ Нарезать видео"),
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
@@ -2168,7 +2168,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     if eff.get("camp_id") and content in pipeline.GAMES:
         title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
-            "content": content, "chan": chan, "key": key}
+            "content": content, "chan": chan, "key": key, "src": src_label(st, A)}
     if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок
         meta["camp"] = eff["camp_id"]
         plats = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}
@@ -2204,6 +2204,17 @@ def yt_chan(cid: str) -> str:
     except Exception:
         return "game"
     return meta_chan(meta)
+
+
+def src_label(st: dict | None, A: dict) -> str:
+    """Откуда клип: стример (эфир/запись) или фильм — для экрана «📺 По каналам»."""
+    st = st or {}
+    if (st.get("content") or A.get("content")) == "movie":
+        order = (st.get("film"), A.get("src_title"), A.get("src_name"), st.get("_src_name"))
+    else:
+        order = (st.get("_src_name"), A.get("src_owner"), A.get("src_title"), A.get("src_name"))
+    name = next((str(x).strip() for x in order if x and str(x).strip()), "")
+    return re.sub(r"(?i)^twitch[:\s]+", "", name)[:40] or "без названия"
 
 
 def meta_chan(meta: dict) -> str:
@@ -2436,7 +2447,8 @@ async def _do_digest(bot: Bot, job: dict, progress, set_status):
     (OUTBOX / f"{cid}.json").write_text(json.dumps(
         {"title": res["title"], "desc": res["desc"], "adult": res["adult"],
          "chan": "kino" if (job.get("game") == "movie" or kinds == {"movie"}) else "game",
-         "reasons": ["в подборке есть клипы 18+"] if res["adult"] else []}, ensure_ascii=False))
+         "reasons": ["в подборке есть клипы 18+"] if res["adult"] else [], "src": "🎞 подборка"},
+        ensure_ascii=False))
     mode = get_global().get("yt_mode", "off")
     kb = yt_kb(cid, res["adult"]) if ytupload.available() and mode != "auto" else None
     cap = (f"🎞 <b>{html.escape(res['title'])}</b>\n{res['count']} клипов · {fmt_hms(res['dur'])}\n\n"
@@ -3285,7 +3297,9 @@ async def worker(bot: Bot):
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
-                await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
+                chan = yt_chan(yt["id"]) if yt else ("kino" if r.get("content") == "movie" else "game")
+                # для недельной подборки (/digest) и экрана «📺 По каналам»: какой канал, какой стример
+                await asyncio.to_thread(digest.archive, r, adult, chan, src_label(st, A))
             if yt and yt["block"]:
                 await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")

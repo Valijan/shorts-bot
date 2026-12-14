@@ -62,7 +62,7 @@ def cleanup():
         _save(keep)
 
 
-def archive(r: dict, adult: bool = False):
+def archive(r: dict, adult: bool = False, chan: str = "", src: str = ""):
     """Копия готового клипа в архив. Ошибки не мешают основной работе бота."""
     try:
         src = Path(r["path"])
@@ -75,7 +75,8 @@ def archive(r: dict, adult: bool = False):
         items = _load()
         items.append({"id": cid, "file": f"{cid}.mp4", "ts": time.time(), "title": title[:90],
                       "content": r.get("content", "auto"), "score": float(r.get("score") or 0),
-                      "dur": float(r["end"] - r["start"]), "adult": bool(adult), "used": False})
+                      "dur": float(r["end"] - r["start"]), "adult": bool(adult), "used": False,
+                      "chan": chan, "src": src})
         _save(items)
         cleanup()
     except Exception as e:

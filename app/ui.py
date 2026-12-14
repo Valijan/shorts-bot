@@ -256,10 +256,11 @@ async def scheduler(bot: Bot):
             log.exception("scheduler")
 
 
-def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""):
+def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = "", chan: str = "", src: str = ""):
     with PUBLOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
-                            "url": res.get("url", ""), "pattern": pattern, "camp": camp}, ensure_ascii=False) + "\n")
+                            "url": res.get("url", ""), "pattern": pattern, "camp": camp,
+                            "chan": chan, "src": src}, ensure_ascii=False) + "\n")
 
 
 async def publish(bot: Bot, cid: str, chat: int):
@@ -313,7 +314,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
-        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
+        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), chan, meta.get("src", ""))
         if p == "yt" and res.get("ok"):
             try:   # запоминаем: этот клип этого видео уже на канале — повторно не выкладываем
                 B.note_published(meta.get("key", ""), res.get("url", ""))
@@ -577,7 +578,8 @@ async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
         tags = B.YT_TAGS.get(i["content"]) or B.YT_TAGS[chan]
         title = (i.get("title") or ("Момент из фильма" if chan == "kino" else "Момент со стрима")).strip()
         meta = {"title": title, "desc": f"{title}\n\n{tags}", "adult": False, "reasons": [],
-                "content": i["content"], "chan": chan, "only": [plat], "approved": True}
+                "content": i["content"], "chan": chan, "only": [plat], "approved": True,
+                "src": i.get("src", "")}
         (B.OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
         i.setdefault("posted", []).append(plat)   # второй раз этот клип в эту соцсеть не уйдёт
         await pub_enqueue(bot, cid, chat)
@@ -668,6 +670,7 @@ def stats_view_sync():
     text += "".join(f"\n🛑 {ytupload.CHANNELS[c]['name']}: загрузки на паузе — {html.escape(r)}" for c, r in pz if r)
     rows = [[Btn(text="🔄 Обновить", callback_data="ui:stats_r"),
              Btn(text="🔗 Указать канал", callback_data="ui:chan")],
+            [Btn(text="📺 По каналам: кто нарезан, что вышло", callback_data="ui:chans")],
             [Btn(text="🛡 Проверить авторские права", callback_data="ui:cr")]]
     rows += [[Btn(text=f"▶️ Снять паузу: {ytupload.CHANNELS[c]['name']}", callback_data=f"ui:unpause:{c}")]
              for c, r in pz if r]
@@ -816,15 +819,20 @@ def queue_view():
              "adult": "🔞 похоже на 18+, ждут твоего решения"}
     if rc:
         lines.append(f"\n📦 <b>Нарезаны, но не опубликованы ({len(rc)}):</b>")
-        for key, name in names.items():
-            grp = [x for x in rc if x[2] == key]
-            if not grp:
+        for chan, cinfo in ytupload.CHANNELS.items():   # каждый канал отдельно — не путать кино и игры
+            mine = [x for x in rc if B.meta_chan(x[1]) == chan]
+            if not mine:
                 continue
-            lines.append(f"{name}: {len(grp)}")
-            for cid, meta, _ in grp[-5:]:
-                ch = B.CHAN_ICON[B.meta_chan(meta)].split()[0]
-                lines.append(f"   {ch} {html.escape(meta.get('title', '')[:50])} · {_ago(meta['_ts'])} назад")
-        lines.append("<i>Неопубликованные клипы хранятся 7 дней.</i>")
+            lines.append(f"\n{B.CHAN_ICON[chan].split()[0]} <b>{cinfo['name']}</b> — {len(mine)}")
+            for key, name in names.items():
+                grp = [x for x in mine if x[2] == key]
+                if not grp:
+                    continue
+                lines.append(f"{name}: {len(grp)}")
+                for cid, meta, _ in grp[-5:]:
+                    who = f"{html.escape(meta['src'][:20])}: " if meta.get("src") else ""
+                    lines.append(f"   • {who}{html.escape(meta.get('title', '')[:45])} · {_ago(meta['_ts'])} назад")
+        lines.append("\n<i>Неопубликованные клипы хранятся 7 дней.</i>")
     else:
         lines.append("\n📦 Неопубликованных клипов нет.")
     if B.YTQ.qsize():
@@ -837,8 +845,72 @@ def queue_view():
         rows.append([Btn(text="❌ Отменить ожидающие публикации", callback_data="ui:q_unpub")])
     if wait:
         rows.append([Btn(text="🧹 Очистить ожидание нарезки", callback_data="ui:q_clear")])
+    rows.append([Btn(text="📺 По каналам: кто нарезан, что вышло", callback_data="ui:chans")])
     rows.append([Btn(text="🔄 Обновить", callback_data="ui:queue"), back()])
     return "\n".join(lines), kb(*rows)
+
+
+# ---------- 📺 По каналам: Хроногейт и FRAGMENT отдельно, по каждому стримеру/фильму ----------
+
+def _arch_chan(i: dict) -> str:
+    return i.get("chan") or ("kino" if i.get("content") == "movie" else "game")
+
+
+def channels_view(days: int = 7):
+    """Отдельно по каналам: сколько нарезано, сколько вышло на YouTube, сколько ждёт — по каждому
+    стримеру (FRAGMENT) и фильму (Хроногейт). Стример из автопилота без клипов виден сразу."""
+    since = time.time() - days * 86400
+    arch = [i for i in digest._load() if i.get("ts", 0) >= since]
+    pubs = []
+    if PUBLOG.exists():
+        for ln in PUBLOG.read_text(encoding="utf-8").splitlines():
+            try:
+                x = json.loads(ln)
+            except Exception:
+                continue
+            if x.get("ok") and x.get("ts", 0) >= since:
+                pubs.append(x)
+    rc = ready_clips()
+    old_pubs = sum(1 for x in pubs if x.get("plat") == "yt" and not x.get("chan"))
+    auto = [n.lower() for n in (B.get_global().get("auto_list") or [])]
+    lines = [f"📺 <b>По каналам — за {days} дн.</b>",
+             "<i>✂️ нарезано · ✅ вышло на YouTube · ✋ ждёт публикации</i>"]
+    for chan, cinfo in ytupload.CHANNELS.items():
+        cut = [i for i in arch if _arch_chan(i) == chan]
+        out = [x for x in pubs if x.get("plat") == "yt" and x.get("chan") == chan]
+        wait = [m for _, m, _ in rc if B.meta_chan(m) == chan]
+        srcs: dict[str, list[int]] = {}
+        for i in cut:
+            srcs.setdefault(i.get("src") or "", [0, 0, 0])[0] += 1
+        for x in out:
+            srcs.setdefault(x.get("src") or "", [0, 0, 0])[1] += 1
+        for m in wait:
+            srcs.setdefault(m.get("src") or "", [0, 0, 0])[2] += 1
+        lines.append(f"\n{B.CHAN_ICON[chan].split()[0]} <b>{cinfo['name']}</b>\n"
+                     f"✂️ {len(cut)} · ✅ {len(out)} · ✋ {len(wait)}")
+        named = sorted(((k, v) for k, v in srcs.items() if k), key=lambda kv: -sum(kv[1]))
+        for k, (a, b, w) in named[:15]:
+            lines.append(f"• {html.escape(k[:30])} — ✂️ {a} · ✅ {b} · ✋ {w}")
+        if len(named) > 15:
+            lines.append(f"…и ещё {len(named) - 15}")
+        if "" in srcs:
+            a, b, w = srcs[""]
+            lines.append(f"• <i>без подписи (клипы до этого обновления)</i> — ✂️ {a} · ✅ {b} · ✋ {w}")
+        if chan == "game" and auto:   # стримеры автопилота, по которым за период ничего не нарезано
+            have = {k.lower() for k in srcs if k}
+            miss = [n for n in auto if not any(n in h for h in have)]
+            if miss:
+                lines.append("⚠️ Автопилот, но клипов нет: " + ", ".join(html.escape(n) for n in miss))
+        if not srcs:
+            lines.append("• за этот срок ничего не нарезано")
+    if old_pubs:
+        lines.append(f"\n<i>Ещё вышло {old_pubs} клип(ов) до этого обновления — канал у них не записан.</i>")
+    if B.LIVE:
+        lines.append("\n🔴 Сейчас пишутся эфиры: " + ", ".join(html.escape(x.label) for x in B.LIVE.values()))
+    pick = [Btn(text=("✅ " if d == days else "") + t, callback_data=f"ui:chans:{d}")
+            for d, t in ((1, "Сутки"), (7, "Неделя"), (30, "Месяц"))]
+    return "\n".join(lines), kb(pick, [Btn(text="📋 Очередь", callback_data="ui:queue"),
+                                       Btn(text="🔄 Обновить", callback_data=f"ui:chans:{days}")], [back()])
 
 # Постоянные кнопки внизу чата (вместо клавиатуры) — главные действия в одно нажатие.
 QUICK = {"🏠 Меню": "home", "✂️ Нарезать": "cut", "🤖 Автопилот": "auto", "📤 Публикация": "pub", "📋 Очередь": "queue",
@@ -877,6 +949,11 @@ async def start_cmd(m: Message):
 @router.message(Command("queue"))
 async def queue_cmd(m: Message):
     await show(m, queue_view(), edit=False)
+
+
+@router.message(Command("channels"))
+async def channels_cmd(m: Message):
+    await show(m, await asyncio.to_thread(channels_view), edit=False)
 
 
 @router.message(Command("limits"))
@@ -961,6 +1038,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, auto_view())
     elif act == "queue":
         await show(c, queue_view())
+    elif act == "chans":
+        days = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 7
+        await show(c, await asyncio.to_thread(channels_view, days))
     elif act == "q_pub":
         todo = [cid for cid, _, state in ready_clips() if state == "wait"]
         for cid in todo:
