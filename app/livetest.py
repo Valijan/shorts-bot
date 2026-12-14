@@ -88,7 +88,14 @@ def _flow(clip, thumb, title, desc, tags, shot_dir, add, progress):
     res = ytupload.upload(clip, title, desc, False, "UNLISTED", shot_dir, CHAN, thumb, count=False)
     add("Загрузка в Studio (по ссылке)", res.get("ok"), res.get("url") or res.get("error", ""))
     if not res.get("ok"):
-        if res.get("draft_id"):
+        if res.get("published") and res.get("draft_id"):   # «Опубликовать» нажат — ролик вышел «по ссылке»: убираем
+            vid = res["draft_id"]
+            r = ytupload.delete_videos([vid], CHAN, None, "livetest")
+            gone = ytupload.public_gone(vid, 8, 15) and ytupload.public_gone(vid, 2, 10)
+            add("Ролик, вышедший при сбое, удалён", gone,
+                "" if gone else f"остался «по ссылке»: https://youtube.com/shorts/{vid} — удали в Studio "
+                                f"({r['failed'].get(vid, 'Studio не подтвердила')})")
+        elif res.get("draft_id"):
             add("Черновик после сбоя удалён", res.get("draft_deleted"),
                 "" if res.get("draft_deleted") else f"остался: https://youtube.com/shorts/{res['draft_id']} — удали в Studio")
         return
