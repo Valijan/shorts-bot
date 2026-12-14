@@ -75,7 +75,7 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,{f},{size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,{al},110,170,{mv},1
 Style: Title,{f},66,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,8,80,80,230,1
-Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,60,60,90,1
+Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,60,60,170,1
 Style: Hook,{f},90,&H00000000,&H000000FF,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,1,0,0,8,50,50,{hook_v},1
 Style: Camp,{f},66,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,6,2,8,40,40,150,1
 Style: Box,{f},20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00FFFFFF,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
@@ -220,7 +220,12 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     for a, b, text in labels or []:
         lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Title,,0,0,0,,{_esc(text)}")
     camp = st.get("camp")
-    mark = camp or st.get("mark") or ("" if st.get("_guest") else cfg.WATERMARK)   # гостю — без ника владельца
+    norm = lambda x: re.sub(r"[\s@_\-.]+", "", (x or "").lower())
+    kino = norm(st.get("mark_kino"))
+
+    def game_mark(x):   # знак кино-канала на стриме не ставим — ни с приставкой kino, ни совпадающий с ним
+        return "" if not x or re.match(r"^\s*(kino|кино)\b", x, re.I) or (kino and norm(x) == kino) else x
+    mark = camp or game_mark(st.get("mark")) or ("" if st.get("_guest") else game_mark(cfg.WATERMARK))
     if st.get("movie"):   # фильм: только знак кино-канала (/watermark kino), без ника стримера и WATERMARK из .env
         camp, mark = "", st.get("mark") or ""
     if mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой
@@ -248,6 +253,9 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
                          rf"{{\an7\pos(0,0)\p1}}m 0 0 l 1080 0 l 1080 {bar_h} l 0 {bar_h}{{\p0}}")
             lines.append(f"Dialogue: 6,{_ts(0)},{end},HeadText,,0,0,0,,{fade}"
                          rf"{{\an8\pos(540,22)}}" + r"\N".join(_esc(r) for r in rows))
+            # знак кино-канала в правом верхнем углу — под белой шапкой его не видно: показываем после неё
+            lines = [ln.replace(f"Dialogue: 1,{_ts(0)},", f"Dialogue: 1,{end},", 1) if ",Mark," in ln else ln
+                     for ln in lines]
         if st.get("part_label"):   # маленькая плашка «Часть 2»: под шапкой, а когда шапка ушла — в углу
             lab = _esc(st["part_label"].upper())
             cut = min(dur, HEAD_SECONDS) if bar_h else 0.0
@@ -315,6 +323,7 @@ def _movie_header(st) -> str:
     f = movie_font()
     h = st.get("res_h", 1080)
     size = {"s": 76, "m": 88, "l": 102}.get(st.get("size", "m"), 88)
+    mark_v = 36 if h < 1500 else 170   # знак кино-канала — в правом верхнем углу; на весь экран — ниже иконок Shorts
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -325,7 +334,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
-Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,60,60,60,1
+Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,9,36,36,{mark_v},1
 Style: Part,{f},40,&H00FFFFFF,&H000000FF,&H50000000,&H50000000,0,0,0,0,100,100,1,0,3,10,0,7,36,36,36,1
 Style: Head,Arial,20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: HeadText,Arial,56,&H00000000,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,0,1

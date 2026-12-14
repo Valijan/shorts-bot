@@ -26,7 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton as B
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, social, ytupload
+from . import digest, live, pubsched, social, srccache, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -381,6 +381,14 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 B.note_published(meta.get("key", ""), res.get("url", ""))
             except Exception as e:
                 log.warning("журнал выложенных клипов: %s", e)
+        if res["ok"] and p == "yt" and meta.get("replace") and not res.get("dup"):
+            rep = meta.pop("replace")
+            if not res.get("private_fallback") and g.get("yt_vis", "PUBLIC") == "PUBLIC":
+                # перерезка: исправленный вышел публично — теперь убираем старый ролик с неправильным знаком
+                asyncio.create_task(B.delete_old_video(bot, chat, rep))
+            else:   # новый не публичный — старый не трогаем, иначе пропадут просмотры
+                await bot.send_message(chat, "ℹ️ Исправленный клип вышел не публично — старый оставил. "
+                                             f"Удалить вручную: https://youtube.com/shorts/{rep.get('vid', '')}")
         if res["ok"]:
             meta["done"] = meta.get("done", []) + [p]   # сразу на диск: после сбоя повтор эту площадку пропустит
             mf.write_text(json.dumps(meta, ensure_ascii=False))
@@ -430,6 +438,13 @@ async def _publish(bot: Bot, cid: str, chat: int):
         await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — после подтверждения повтори кнопкой.",
                             reply_markup=markup)
     else:
+        # кнопка «🔁 Перерезать» под клипом должна работать и после выхода: исходник и ссылка на ролик
+        yt_url = next((ln.split(": ", 1)[1].split(" ")[0] for ln in lines if ln.startswith("✅ YouTube: http")), "")
+        try:
+            srccache.save_recut(cid, {k: meta.get(k) for k in ("src_url", "src_tg", "src_name", "title", "key", "chan")}
+                                | {"yt_url": yt_url})
+        except Exception as e:
+            log.warning("recut info: %s", e)
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
@@ -855,7 +870,8 @@ def set_view(uid: int, kino: bool = False):
     cur = st.get("_preset_ui") or ("talk" if st["content"] == "auto" else st["content"])
     text = ("🎨 <b>Настройки нарезки</b>\n\n"
             "Обычно ничего менять не нужно: тип видео бот определяет сам.\n"
-            f"Ник на видео: {html.escape(st['mark']) or 'нет'}")
+            f"Ник на играх: {html.escape(st['mark']) or 'нет'} · знак на фильмах: "
+            f"{html.escape(st.get('mark_kino') or '') or 'нет'}")
     games = [Btn(text=("✅ " if cur == k else "") + t, callback_data=f"ui:preset:{k}") for k, t in GAME_PRESETS]
     clips = [Btn(text=("✅ " if st["clips"] == n else "") + f"{n} шт.", callback_data=f"ui:s:clips:{n}")
              for n in (3, 5, 10)]
@@ -1113,7 +1129,8 @@ async def awaited_text(m: Message):
         await m.answer("Канал сохранён, считаю статистику…")
         await show(m, await asyncio.to_thread(stats_view_sync), edit=False)
     elif kind == "mark":
-        B.set_setting(uid, "mark", "" if t in ("-", "нет") else t[:30])
+        key, val = B.split_mark("" if t in ("-", "нет") else t)   # «kino @канал» — знак кино, не ник для игр
+        B.set_setting(uid, key, val)
         await show(m, set_view(uid), edit=False)
 
 
@@ -1319,9 +1336,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, set_view(uid))
     elif act == "preset":
         key = parts[2]
-        _, vals = B.PRESETS[key]
-        for k, v in vals.items():
-            B.set_setting(uid, k, v)
+        B.apply_preset(uid, key)
         B.set_setting(uid, "_preset_ui", key)
         await show(c, set_view(uid))
     elif act == "s":
@@ -1331,8 +1346,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, cut_view(uid) if key == "confirm" else set_view(uid, kino=key in kino_keys))
     elif act == "mark":
         AWAIT[uid] = "mark"
-        await c.message.answer("Пришли ник, который ставить на видео (например @fragment_clips), "
-                               "или «нет», чтобы убрать.")
+        await c.message.answer("Пришли ник для игр и стримов (например <code>@fragment_clips</code>) или "
+                               "знак для фильмов с приставкой kino: <code>kino @chronogatetv</code>. "
+                               "«нет» — убрать ник для игр.")
     elif act == "help":
         await show(c, (HELP, kb([back()])))
     await c.answer()

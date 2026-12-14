@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, cover, enc, fx, gamecam, media, reframe, review, subs, outro
+from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -264,7 +264,7 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
     t = st.get("title", "hook")
     style = {"color": st.get("sub_color", "yellow"), "size": st.get("sub_size", "m"),
              "pos": st.get("sub_pos", "bottom"), "title": t if t in ("on", "off", "hook") else "hook",
-             "mark": st.get("mark", ""), "words": 1 if one else 3,
+             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
              "camp": st.get("camp_label", "")}
     if lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
@@ -462,10 +462,21 @@ def analyze(src: Path, st: dict, progress) -> dict:
             letterbox = media.detect_letterbox(src, dur)
         except Exception as e:
             log.warning("letterbox detect failed: %s", e)
+    screen_nick = ""
+    camps = st.get("_camps") or {}
+    if content in GAMES and camps:
+        # по названию/каналу/файлу не понять, чей стрим, — смотрим ник на экране (оверлей, плашка у веб-камеры).
+        # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
+        hay = " ".join((src_title, src_owner, st.get("_src_name", ""), st.get("_src_file", ""))).lower()
+        nicks = [_camp_nick(c) for c in camps.values() if _camp_nick(c)]
+        if not any(_nick_in(n, hay) for n in nicks):
+            progress("👀 Смотрю, чей это стрим…")
+            screen_nick = ai.streamer_on_screen(src, dur, nicks)
+            log.info("стример по картинке: %s", screen_nick or "не видно")
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
             "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
-            "asr_draft": asr_draft}
+            "asr_draft": asr_draft, "screen_nick": screen_nick}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -542,16 +553,37 @@ def _with_detected(st: dict, A: dict) -> dict:
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов
     camps = st.get("_camps") or {}
-    if camps and st.get("content") in GAMES:
+    forced = st.get("camp_force")   # перерезка: владелец сам сказал, чей стрим («-» — ничей)
+    if forced and st.get("content") in GAMES:
+        c = camps.get(forced)
+        st = {**st, **off} if not c else {**st, "camp_id": forced, "camp_label": c.get("label", ""),
+                                          "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),
+                                          "camp_req": c.get("req") or {}}
+    elif camps and st.get("content") in GAMES:
         # несколько стримеров: кампанию выбираем по тому, чей это стрим, а не «включённую» —
         # иначе стрим Oneshot выходил бы с ником и тегами Smetanduck
-        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
+        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
+                        st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
         if hay.strip():
-            hit = next((cid for cid, c in camps.items() if _nick_in(_camp_nick(c), hay)), "")
+            # сначала то, что точно про автора: канал, эфир, ник на экране; потом название и имя файла.
+            # Два стримера в одном месте («Smetanduck vs Oneshot») — не угадываем, без кампании
+            hit = ""
+            for part in ((A.get("src_owner", ""), st.get("_src_name", "")), (A.get("screen_nick", ""),),
+                         (A.get("src_title", ""), st.get("_src_file", ""))):
+                h = " ".join(part).lower()
+                found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h)]
+                if found:
+                    hit = found[0] if len(found) == 1 else ""
+                    break
             c = camps.get(hit)
             st = {**st, **off} if not c else {**st, "camp_id": hit, "camp_label": c.get("label", ""),
                                               "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),
                                               "camp_req": c.get("req") or {}}
+        elif len(camps) > 1 and (st.get("camp_id") or st.get("camp_label")):
+            # чей стрим — неизвестно (файл без названия), а стримеров несколько: включённая кампания может быть
+            # чужой — тогда на клипе ник не того стримера. Без ника стримера честнее; на клипе — твой ник.
+            log.info("стример не определён (стримеров %d) — клип без ника и тегов кампании", len(camps))
+            st = {**st, **off}
     if camps and st.get("content") in GAMES and st.get("camp_label") and not st.get("camp_id"):
         # ник на видео есть (старая /campaign или ручная надпись), а кампании нет — клип выходил с ником
         # стримера, но без его тегов. Ищем кампанию с этим ником, чтобы теги и учёт тоже были.
@@ -564,8 +596,9 @@ def _with_detected(st: dict, A: dict) -> dict:
     if st.get("camp_id") or st.get("camp_label"):
         req = st.get("camp_req") or {}
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
-        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""))).lower()
-        if nick and hay.strip() and not _nick_in(nick, hay):
+        hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
+                        st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
+        if nick and hay.strip() and not _nick_in(nick, hay) and not forced:
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
             return {**st, **off}
@@ -711,6 +744,10 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
     lb = A.get("letterbox") if movie else None
     if lb:   # дальше работаем с картинкой без чёрных полос
         info = {**info, "w": lb[0], "h": lb[1]}
+    if movie and "logos" not in A:   # чужой логотип (ТВ, сайт, другой паблик) — один раз на фильм, замажем при вырезке
+        progress("🔎 Ищу чужой логотип на фильме…")
+        A["logos"] = delogo.detect(src, A["dur"], A["info"]["w"], A["info"]["h"], lb)
+    logos = A.get("logos") if movie else None
     sub_lang = st.get("subs", "orig")
     use_llm = _use_llm()
     results = []
@@ -734,10 +771,10 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                                                  lambda p: None, st.get("content", "auto"))["segments"] or segments
                 except Exception as e:
                     log.warning("точные субтитры истории не вышли (%s) — беру черновые", e)
-            _story_raw(src, d, c["beats"], raw, lb, info["audio"])
+            _story_raw(src, d, c["beats"], raw, lb, info["audio"], logos)
             seg_src, c = _remap_story(c, seg_src, cuts)
         else:
-            media.extract(src, c["start"], c["end"], raw, crop=lb)
+            media.extract(src, c["start"], c["end"], raw, crop=lb, logos=logos)
         keep = None if story else _keep_intervals(c, segments, st, info)
         keep = media.snap_keep(keep) if keep else keep
         if keep:
@@ -1066,7 +1103,7 @@ def _piece_lufs(p: Path) -> float | None:
     return v if v is not None and v > -60 else None
 
 
-def _story_raw(src, d, beats, raw, crop, has_audio):
+def _story_raw(src, d, beats, raw, crop, has_audio, logos=None):
     """Куски фильма (в порядке показа) → один файл.
     Картинка склеивается встык. Звук — с перекрытием STORY_XF: у каждого куска берём чуть звука
     до и после него из фильма, и соседние куски плавно перетекают, без щелчка и без провала тишины;
@@ -1075,7 +1112,7 @@ def _story_raw(src, d, beats, raw, crop, has_audio):
     parts = []
     for k, (a, b, _) in enumerate(beats):
         p = d / f"beat_{k}.mp4"
-        media.extract(src, a, b, p, crop=crop)
+        media.extract(src, a, b, p, crop=crop, logos=logos)
         parts.append(p)
     if len(parts) == 1:
         parts[0].replace(raw)
@@ -1225,7 +1262,7 @@ def _cover(src, d, c, A, info, movie, i):
         area = outro.picture_area(A["info"], A.get("letterbox") if movie else None)
         keep = outro.subtitle_keep(src, A["info"], area, A) if movie else 0.95
         return cover.make(src, A["info"], pick[0], pick[1], pick[2], cover.cover_text(c), d / f"cover_{i}.jpg",
-                          area, keep)
+                          area, keep, delogo.to_src(A.get("logos"), A.get("letterbox")) if movie else None)
     except Exception as e:
         log.warning("cover: %s", e)
         return None
@@ -1254,7 +1291,8 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
         area = outro.picture_area(A["info"], A.get("letterbox"))
         keep = outro.subtitle_keep(src, A["info"], area, A)
         mw, mh = movie_size(st)
-        edit = outro.build(src, A["info"], picks, mw, mh, d, MOVIE_ENC, piece, style, area, keep)
+        edit = outro.build(src, A["info"], picks, mw, mh, d, MOVIE_ENC, piece, style, area, keep,
+                           delogo.to_src(A.get("logos"), A.get("letterbox")))
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
         edit.unlink(missing_ok=True)

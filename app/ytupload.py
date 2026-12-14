@@ -781,7 +781,11 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 pass
             _type_box(page, "#title-textarea #textbox", title[:100])
             try:
-                _type_box(page, "#description-textarea #textbox", desc[:4900])
+                try:
+                    _type_box(page, "#description-textarea #textbox", desc[:4900])
+                except Exception:   # второй заход: поле иногда не успевает появиться
+                    page.wait_for_timeout(2000)
+                    _type_box(page, "#description-textarea #textbox", desc[:4900])
             except Exception as e:
                 log.warning("описание не заполнилось: %s", e)
                 res["no_desc"] = True
@@ -789,44 +793,51 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     page.screenshot(path=str(shot_dir / "desc_fail.png"))
                 except Exception:
                     pass
+                # без описания нет тегов кампании в нём — не публикуем; черновик удалится, клип повторится
+                raise RuntimeError("описание не вставилось — без него не публикую, повтори кнопкой")
             if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
-                try:
-                    # блок «Значок»: плитки «Загрузить файл» / «Выбрать из видео»; после загрузки появляется
-                    # плитка с картинкой. Считаем картинки в блоке до и после — не верим на слово.
-                    area = page.locator("ytcp-uploads-dialog").first
-                    prev = "img[src^='blob:'], img[src^='data:image']"   # превью своего файла, не кадры видео
-                    imgs = lambda: (area if area.count() else page).locator(prev).count()
-                    before = imgs()
-                    up_tile = page.locator(":text-is('Загрузить файл'), :text-is('Upload file')")
-                    tile_before = up_tile.count()   # плитку нашли до загрузки — только тогда её исчезновение = успех
-                    upl = page.locator("ytcp-thumbnails-compact-editor-uploader, #select-button, "
-                                       "button:has-text('Загрузить файл'), :text('Загрузить файл'), "
-                                       ":text('Upload file')").first
-                    try:   # нормальный путь — как человек: кнопка → окно выбора файла
-                        with page.expect_file_chooser(timeout=10000) as fc:
-                            upl.evaluate("el => el.click()")   # JS-клик: прозрачная подложка не мешает
-                        fc.value.set_files(str(thumb))
-                    except Exception:
-                        page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
-                                     "#file-loader, input[type=file][accept*='image']").first.set_input_files(
-                            str(thumb), timeout=15000)
-                    # после загрузки Studio заменяет плитки «Загрузить файл / Выбрать из видео» превью картинки
-                    # (проверено вручную на канале) — успех: плитка «Загрузить файл» исчезла или появилось превью
-                    ok = False
-                    for _ in range(20):
-                        page.wait_for_timeout(1000)
-                        if imgs() > before or (tile_before and (up_tile.count() == 0 or not up_tile.first.is_visible())):
-                            ok = True
-                            break
-                    if not ok:
-                        raise RuntimeError("Studio не показала превью обложки (не приняла файл)")
-                    res["thumb"] = True
-                except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
-                    log.warning("обложка не поставилась: %s", e)
+                for attempt in range(2):   # не приняла с первого раза — ещё одна попытка
                     try:
-                        page.screenshot(path=str(shot_dir / "thumb_fail.png"))
-                    except Exception:
-                        pass
+                        # блок «Значок»: плитки «Загрузить файл» / «Выбрать из видео»; после загрузки появляется
+                        # плитка с картинкой. Считаем картинки в блоке до и после — не верим на слово.
+                        area = page.locator("ytcp-uploads-dialog").first
+                        prev = "img[src^='blob:'], img[src^='data:image']"   # превью своего файла, не кадры видео
+                        imgs = lambda: (area if area.count() else page).locator(prev).count()
+                        before = imgs()
+                        up_tile = page.locator(":text-is('Загрузить файл'), :text-is('Upload file')")
+                        tile_before = up_tile.count()   # плитку нашли до загрузки — только тогда её исчезновение = успех
+                        upl = page.locator("ytcp-thumbnails-compact-editor-uploader, #select-button, "
+                                           "button:has-text('Загрузить файл'), :text('Загрузить файл'), "
+                                           ":text('Upload file')").first
+                        try:   # нормальный путь — как человек: кнопка → окно выбора файла
+                            with page.expect_file_chooser(timeout=10000) as fc:
+                                upl.evaluate("el => el.click()")   # JS-клик: прозрачная подложка не мешает
+                            fc.value.set_files(str(thumb))
+                        except Exception:
+                            page.locator("ytcp-thumbnails-compact-editor-uploader input[type=file], "
+                                         "#file-loader, input[type=file][accept*='image']").first.set_input_files(
+                                str(thumb), timeout=15000)
+                        # после загрузки Studio заменяет плитки «Загрузить файл / Выбрать из видео» превью картинки
+                        # (проверено вручную на канале) — успех: плитка «Загрузить файл» исчезла или появилось превью
+                        ok = False
+                        for _ in range(20):
+                            page.wait_for_timeout(1000)
+                            if imgs() > before or (tile_before and (up_tile.count() == 0 or not up_tile.first.is_visible())):
+                                ok = True
+                                break
+                        if not ok:
+                            raise RuntimeError("Studio не показала превью обложки (не приняла файл)")
+                        res["thumb"] = True
+                        break
+                    except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
+                        log.warning("обложка не поставилась (попытка %d): %s", attempt + 1, e)
+                        if attempt == 0:
+                            page.wait_for_timeout(2000)
+                            continue
+                        try:
+                            page.screenshot(path=str(shot_dir / "thumb_fail.png"))
+                        except Exception:
+                            pass
             else:
                 log.info("обложки нет: %s", thumb)
             _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
@@ -970,6 +981,14 @@ def available() -> bool:
 
 
 def cleanup_old(outbox: Path, days: int = 7):
+    shots = cfg.DATA_DIR / "yt-shots"   # снимки ошибок Studio/соцсетей — тоже не копим
+    if shots.exists():
+        for f in shots.glob("*.png"):
+            try:
+                if f.stat().st_mtime < time.time() - days * 86400:
+                    f.unlink(missing_ok=True)
+            except OSError:
+                pass
     if not outbox.exists():
         return
     cutoff = time.time() - days * 86400

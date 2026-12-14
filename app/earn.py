@@ -125,7 +125,7 @@ def snapshot(camps: dict, progress=None) -> int:
     return n
 
 
-def channel_shorts(limit: int = 200) -> list[str]:
+def channel_shorts(limit: int = 1000) -> list[str]:
     """Все Shorts игрового канала (id), новые первыми — не только то, что выложил бот."""
     from yt_dlp import YoutubeDL
     from . import ytupload
@@ -209,7 +209,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     import html
     snap, own = _load_snap(), owners()
     try:
-        ids = channel_shorts()
+        ids = channel_shorts()[::-1]   # старые первыми: «дублем» помечается повтор, а не оригинал
     except Exception as e:
         return f"💵 Не открылся список Shorts канала: {html.escape(str(e)[:150])}", 0
     for v in own:   # ролики из журнала, которых нет в списке (скрыты/удалены) — тоже покажем
