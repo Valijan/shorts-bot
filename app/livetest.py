@@ -50,18 +50,6 @@ def _read(vid: str, want, tries: int = 10, pause: int = 15) -> dict:
     return last
 
 
-def _gone(vid: str, tries: int = 8, pause: int = 15) -> bool:
-    """Снаружи: YouTube отвечает «видео недоступно/удалено»."""
-    for _ in range(tries):
-        try:
-            earn._info(vid)
-        except Exception as e:
-            if re.search(r"unavailable|removed|deleted|not available|недоступ|удал", str(e), re.I):
-                return True
-        time.sleep(pause)
-    return False
-
-
 def run(tags: str, progress=lambda s: None) -> tuple[list, list[Path], Path]:
     """Возвращает (шаги, скриншоты ошибок, папка — удалить после отправки)."""
     steps: list[tuple[str, bool, str]] = []
@@ -86,19 +74,32 @@ def run(tags: str, progress=lambda s: None) -> tuple[list, list[Path], Path]:
         add("Тестовый ролик 15 с", False, str(e)[:200])
         return steps, shots, d
 
+    try:
+        _flow(clip, thumb, title, desc, tags, shot_dir, add, progress)
+    except Exception as e:   # браузер занят, Chrome не запустился — отчёт всё равно будет, папка удалится
+        log.exception("livetest")
+        add("Сбой проверки", False, str(e)[:200])
+    shots += sorted(shot_dir.glob("*.png"))
+    return steps, shots, d
+
+
+def _flow(clip, thumb, title, desc, tags, shot_dir, add, progress):
     progress("📤 Загружаю на FRAGMENT «по ссылке»…")
-    res = ytupload.upload(clip, title, desc, False, "UNLISTED", shot_dir, CHAN, thumb)
+    res = ytupload.upload(clip, title, desc, False, "UNLISTED", shot_dir, CHAN, thumb, count=False)
+    add("Загрузка в Studio (по ссылке)", res.get("ok"), res.get("url") or res.get("error", ""))
+    if not res.get("ok"):
+        if res.get("draft_id"):
+            add("Черновик после сбоя удалён", res.get("draft_deleted"),
+                "" if res.get("draft_deleted") else f"остался: https://youtube.com/shorts/{res['draft_id']} — удали в Studio")
+        return
     m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{11})", res.get("url") or "")
     vid = m.group(1) if m else res.get("draft_id", "")
-    add("Загрузка в Studio (по ссылке)", res.get("ok"), res.get("url") or res.get("error", ""))
-    if res.get("draft_id") and not res.get("ok"):
-        add("Сбой: черновик удалён", res.get("draft_deleted"), res["draft_id"])
-    add("Описание вписано", res.get("ok") and not res.get("no_desc"))
-    add("Обложка принята Studio", res.get("thumb"), "" if res.get("thumb") else "превью обложки не появилось")
+    add("Описание вписано в Studio", not res.get("no_desc"))
+    add("Обложка принята Studio (по превью в окне загрузки)", res.get("thumb"),
+        "" if res.get("thumb") else "превью обложки не появилось")
     if not vid:
-        add("id ролика", False, "Studio не показала ссылку — дальше проверять нечего")
-        shots += sorted(shot_dir.glob("*.png"))
-        return steps, shots, d
+        add("id ролика", False, "Studio не показала ссылку — ролик мог остаться на канале «по ссылке», проверь в Studio")
+        return
 
     try:
         progress("🔎 Читаю ролик обратно с YouTube…")
@@ -126,12 +127,11 @@ def run(tags: str, progress=lambda s: None) -> tuple[list, list[Path], Path]:
         add("Удаление в Studio", vid in r["done"], r["failed"].get(vid, ""))
     except Exception as e:
         add("Удаление в Studio", False, str(e)[:200])
-    progress("🔎 Проверяю, что ролика больше нет…")
-    gone = _gone(vid)
+    progress("🔎 Проверяю снаружи, что ролика больше нет…")
+    # два ответа подряд «видео недоступно»; 503, «приватное», «войдите», сеть удалением не считаются
+    gone = ytupload.public_gone(vid, 8, 15) and ytupload.public_gone(vid, 2, 10)
     add("Ролик удалён (YouTube отвечает «недоступно»)", gone,
         "" if gone else f"ролик ещё открывается: https://youtube.com/shorts/{vid} — удали в Studio вручную")
-    shots += sorted(shot_dir.glob("*.png"))
-    return steps, shots, d
 
 
 def run_social(keys: list[str], progress=lambda s: None) -> tuple[list, list[Path], Path]:

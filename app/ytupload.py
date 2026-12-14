@@ -726,8 +726,8 @@ def _type_box(page, sel: str, text: str):
 
 
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
-           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None) -> dict:
-    """{'ok', 'url', 'error', 'shot', 'private_fallback'}"""
+           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None, count: bool = True) -> dict:
+    """{'ok', 'url', 'error', 'shot', 'private_fallback'}. count=False — не считать в суточный лимит (тест)."""
     from playwright.sync_api import sync_playwright
     want = _chan(chan)
     shot_dir = shot_dir or (cfg.DATA_DIR / "yt-shots")
@@ -954,7 +954,8 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             _remember_browser = _CTX_BROWSER.pop(id(ctx), None)
             if _remember_browser:
                 _browser_file(chan).write_text(_remember_browser)
-            _note_upload(chan)
+            if count:
+                _note_upload(chan)
         except Exception as e:
             log.warning("журнал загрузок: %s", e)
     return res

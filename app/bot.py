@@ -1856,6 +1856,7 @@ async def livetest_cmd(m: Message, bot: Bot):
         return await m.answer("🧪 Живая проверка уже идёт — дождись отчёта.")
     st = get_settings(m.from_user.id)
     tags = st.get("camp_tags") or next((c.get("tags") for c in get_camps(m.from_user.id).values() if c.get("tags")), "")
+    LIVETEST["on"] = True   # сразу: два быстрых /livetest не запустят два прогона
     asyncio.create_task(_livetest(bot, m.chat.id, tags))
 
 
@@ -1884,10 +1885,9 @@ def _progress_to(msg, loop):
 
 async def _livetest(bot: Bot, chat: int, tags: str):
     from . import livetest
-    if not ytupload.available():
-        return await bot.send_message(chat, "❌ На этом ПК нет Playwright — публикация недоступна, проверять нечего.")
-    LIVETEST["on"] = True
     try:
+        if not ytupload.available():
+            return await bot.send_message(chat, "❌ На этом ПК нет Playwright — публикация недоступна, проверять нечего.")
         status = await bot.send_message(chat, "🧪 Живая проверка: тестовый ролик → FRAGMENT «по ссылке» → проверка "
                                               "→ удаление. 3–6 минут. В журнал публикаций и /earnings он не попадёт.")
         steps, shots, d = await asyncio.to_thread(livetest.run, tags, _progress_to(status, asyncio.get_running_loop()))
@@ -1911,19 +1911,25 @@ async def _livetest(bot: Bot, chat: int, tags: str):
 @router.callback_query(F.data.startswith("livetest:"))
 async def on_livetest(c: CallbackQuery, bot: Bot):
     from . import livetest
-    await c.answer()
-    await c.message.edit_reply_markup(reply_markup=None)
-    if c.data.endswith("no") or is_guest(c.from_user.id):
+    start = not (c.data.endswith("no") or is_guest(c.from_user.id) or LIVETEST["on"])
+    if start:
+        LIVETEST["on"] = True   # до первого await: двойное нажатие не запустит второй прогон
+    await c.answer("" if start or c.data.endswith("no") else "Живая проверка уже идёт")
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    if not start:
         return
-    if LIVETEST["on"]:
-        return await c.message.answer("🧪 Живая проверка уже идёт — дождись отчёта.")
     keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
-    LIVETEST["on"] = True
     try:
         status = await c.message.answer("🧪 Загружаю тест в соцсети…")
         steps, shots, d = await asyncio.to_thread(livetest.run_social, keys,
                                                   _progress_to(status, asyncio.get_running_loop()))
         await _livetest_send(bot, c.message.chat.id, steps, shots, d)
+    except Exception as e:
+        log.exception("livetest social")
+        await c.message.answer(f"❌ Проверка соцсетей упала: {html.escape(str(e)[:300])}")
     finally:
         LIVETEST["on"] = False
 
