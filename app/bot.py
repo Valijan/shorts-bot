@@ -1987,6 +1987,32 @@ def _migrate_censor():
     store.write_json(SETTINGS_FILE, data)
 
 
+KINO_PREFIX = re.compile(r"^\s*(kino|кино)\b[\s:—-]*", re.I)
+
+
+def split_mark(text: str) -> tuple[str, str]:
+    """«kino @канал» / «кино канал» — знак кино-канала, иначе — ник для игр. → (ключ настройки, значение)."""
+    t = (text or "").strip()
+    if KINO_PREFIX.match(t):
+        return "mark_kino", KINO_PREFIX.sub("", t)[:30]
+    return "mark", t[:30]
+
+
+def _migrate_kino_mark():
+    """Ник для игр, введённый как «kino ChronogateTV», — это знак кино-канала: на стримах он стоял на
+    плашке под веб-камерой. Переносим в знак кино (если там пусто), из игр убираем."""
+    data, changed = load_all(), False
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict) and KINO_PREFIX.match(v.get("mark") or ""):
+            key, val = split_mark(v["mark"])
+            if not v.get("mark_kino"):
+                v["mark_kino"] = val
+            v["mark"] = ""
+            changed = True
+    if changed:
+        store.write_json(SETTINGS_FILE, data)
+
+
 def _migrate_camps():
     """Кампании, добавленные старой версией: дописать условия (Oneshot — из объявления, без ИИ)."""
     data = load_all()
@@ -3963,6 +3989,7 @@ async def main():
     asyncio.create_task(campfix_auto(bot))
     _migrate_camps()
     _migrate_censor()
+    _migrate_kino_mark()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))

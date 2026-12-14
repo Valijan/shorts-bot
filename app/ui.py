@@ -778,7 +778,8 @@ def set_view(uid: int):
             "<b>🖼 Обложка</b> — к каждому клипу картинка: герой крупно + 2–4 слова от ИИ.\n"
             "<b>Речь</b> — «быстро»: бот сначала находит яркие места по звуку и движению и распознаёт "
             "речь только в них (в разы быстрее); «всё видео» — дольше, но ничего не пропустит.\n\n"
-            f"Ник сейчас: {html.escape(st['mark']) or 'нет'}")
+            f"Ник на играх: {html.escape(st['mark']) or 'нет'} · знак на фильмах: "
+            f"{html.escape(st.get('mark_kino') or '') or 'нет'}")
     games = [Btn(text=("✅ " if cur == k else "") + t, callback_data=f"ui:preset:{k}") for k, t in GAME_PRESETS]
     clips = [Btn(text=("✅ " if st["clips"] == n else "") + f"{n} шт.", callback_data=f"ui:s:clips:{n}")
              for n in (3, 5, 10)]
@@ -1027,7 +1028,8 @@ async def awaited_text(m: Message):
         await m.answer("Канал сохранён, считаю статистику…")
         await show(m, await asyncio.to_thread(stats_view_sync), edit=False)
     elif kind == "mark":
-        B.set_setting(uid, "mark", "" if t in ("-", "нет") else t[:30])
+        key, val = B.split_mark("" if t in ("-", "нет") else t)   # «kino @канал» — знак кино, не ник для игр
+        B.set_setting(uid, key, val)
         await show(m, set_view(uid), edit=False)
 
 
@@ -1205,8 +1207,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, cut_view(uid) if key == "confirm" else set_view(uid))
     elif act == "mark":
         AWAIT[uid] = "mark"
-        await c.message.answer("Пришли ник, который ставить на видео (например @fragment_clips), "
-                               "или «нет», чтобы убрать.")
+        await c.message.answer("Пришли ник для игр и стримов (например <code>@fragment_clips</code>) или "
+                               "знак для фильмов с приставкой kino: <code>kino @chronogatetv</code>. "
+                               "«нет» — убрать ник для игр.")
     elif act == "help":
         await show(c, (HELP, kb([back()])))
     await c.answer()

@@ -462,10 +462,21 @@ def analyze(src: Path, st: dict, progress) -> dict:
             letterbox = media.detect_letterbox(src, dur)
         except Exception as e:
             log.warning("letterbox detect failed: %s", e)
+    screen_nick = ""
+    camps = st.get("_camps") or {}
+    if content in GAMES and camps:
+        # по названию/каналу/файлу не понять, чей стрим, — смотрим ник на экране (оверлей, плашка у веб-камеры).
+        # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
+        hay = " ".join((src_title, src_owner, st.get("_src_name", ""), st.get("_src_file", ""))).lower()
+        nicks = [_camp_nick(c) for c in camps.values() if _camp_nick(c)]
+        if not any(_nick_in(n, hay) for n in nicks):
+            progress("👀 Смотрю, чей это стрим…")
+            screen_nick = ai.streamer_on_screen(src, dur, nicks)
+            log.info("стример по картинке: %s", screen_nick or "не видно")
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
             "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
-            "asr_draft": asr_draft}
+            "asr_draft": asr_draft, "screen_nick": screen_nick}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -546,7 +557,7 @@ def _with_detected(st: dict, A: dict) -> dict:
         # несколько стримеров: кампанию выбираем по тому, чей это стрим, а не «включённую» —
         # иначе стрим Oneshot выходил бы с ником и тегами Smetanduck
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
-                        st.get("_src_file", ""))).lower()   # у файла из Telegram ник стримера бывает только в имени
+                        st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
         if hay.strip():
             hit = next((cid for cid, c in camps.items() if _nick_in(_camp_nick(c), hay)), "")
             c = camps.get(hit)
@@ -571,7 +582,7 @@ def _with_detected(st: dict, A: dict) -> dict:
         req = st.get("camp_req") or {}
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
-                        st.get("_src_file", ""))).lower()   # у файла из Telegram ник стримера бывает только в имени
+                        st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
         if nick and hay.strip() and not _nick_in(nick, hay):
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])

@@ -1059,6 +1059,36 @@ def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
         return "auto"
 
 
+def streamer_on_screen(src, dur: float, nicks: list[str]) -> str:
+    """Чей это стрим, по картинке: ник стримера в оверлее, под веб-камерой, на плашке. nicks — кандидаты
+    (стримеры кампаний). Возвращает ник из списка или "" — если не видно или не уверен."""
+    import base64
+    import subprocess
+    if not cfg.LLM_ON or not nicks or dur < 10:
+        return ""
+    imgs = [subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * f:.2f}", "-i", str(src), "-frames:v", "1",
+                            "-vf", "scale=768:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "5", "-"],
+                           capture_output=True).stdout for f in (0.2, 0.5, 0.8)]
+    blocks = []
+    for img in imgs:
+        if img:
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                       "data": base64.b64encode(img).decode()}})
+    if not blocks:
+        return ""
+    blocks.append({"type": "text", "text": (
+        "Это кадры стрима. Чей это стрим? Ищи ник стримера, написанный на экране: в оверлее, под или над "
+        "веб-камерой, на плашке, в углу. Ники игроков над героями в игре НЕ считаются. Варианты: "
+        + ", ".join(nicks) + ". Если ни один из этих ников на экране не написан или не уверен — null.\n"
+        'Ответь ТОЛЬКО JSON: {"nick": "<ник из списка или null>"}')})
+    try:
+        got = str((_json(llm(blocks, 100)) or {}).get("nick") or "").strip().lower()
+    except Exception as e:
+        log.warning("streamer_on_screen: %s", e)
+        return ""
+    return next((n for n in nicks if n.lower() == got), "")
+
+
 def offtopic(items: list[dict], progress=None) -> tuple[dict, bool]:
     """Ролики игрового канала, которые не подходят ему по теме: {id: что это}, смотрел ли ИИ.
     Сначала название (фильм/сериал — сразу мимо, MLBB/PUBG — подходит), остальное — ИИ по обложкам
