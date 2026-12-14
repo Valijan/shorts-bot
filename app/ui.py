@@ -1211,9 +1211,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, set_view(uid))
     elif act == "preset":
         key = parts[2]
-        _, vals = B.PRESETS[key]
-        for k, v in vals.items():
-            B.set_setting(uid, k, v)
+        B.apply_preset(uid, key)
         B.set_setting(uid, "_preset_ui", key)
         await show(c, set_view(uid))
     elif act == "s":

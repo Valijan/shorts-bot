@@ -158,6 +158,21 @@ PRESETS = {   # оформление игр/фильмов — общее с а�
 }
 
 
+PRESET_KEYS = sorted(set().union(*(set(v) for _, v in PRESETS.values())))
+
+
+def preset_values(key: str) -> dict:
+    """Полный набор пресета: чего в нём нет — по умолчанию. Иначе после «🎥 Фильм» в «🎙 Разговорное»
+    оставались киношные «ИИ-монтажник выкл», а после MLBB — игровые настройки."""
+    vals = PRESETS[key][1]
+    return {k: vals.get(k, DEFAULTS.get(k)) for k in PRESET_KEYS if k in vals or k in DEFAULTS}
+
+
+def apply_preset(uid: int, key: str):
+    for k, v in preset_values(key).items():
+        set_setting(uid, k, v)
+
+
 def load_all() -> dict:
     return store.read_json(SETTINGS_FILE, {}) or {}
 
@@ -2892,9 +2907,9 @@ async def on_menu(c: CallbackQuery):
 
 @router.callback_query(F.data.startswith("preset:"))
 async def on_preset(c: CallbackQuery):
-    name, vals = PRESETS[c.data.split(":", 1)[1]]
-    for k, v in vals.items():
-        set_setting(c.from_user.id, k, v)
+    key = c.data.split(":", 1)[1]
+    name = PRESETS[key][0]
+    apply_preset(c.from_user.id, key)
     try:
         await c.message.edit_text(f"✅ Пресет «{name}»\n\n" + settings_text(c.from_user.id),
                                   reply_markup=menu_kb(c.from_user.id))
