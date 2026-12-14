@@ -26,7 +26,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, Inline
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, qa, social, srccache, ytupload
+from . import digest, live, pubsched, qa, social, srccache, ytapi, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -410,6 +410,15 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 B.note_published(meta.get("key", ""), res.get("url", ""))
             except Exception as e:
                 log.warning("журнал выложенных клипов: %s", e)
+        if res["ok"] and p == "yt" and not res.get("thumb") and not res.get("dup") \
+                and (B.OUTBOX / f"{cid}.jpg").exists() and ytapi.available(chan):
+            # Studio не приняла обложку — ставим через YouTube API
+            try:
+                vid = B._yt_id(res.get("url", ""))
+                await asyncio.to_thread(ytapi.set_thumbnail, chan, vid, B.OUTBOX / f"{cid}.jpg")
+                res["thumb"] = True
+            except Exception as e:
+                log.warning("ytapi thumbnail: %s", e)
         if res["ok"] and p == "yt" and meta.get("replace") and not res.get("dup"):
             rep = meta.pop("replace")
             if not res.get("private_fallback") and g.get("yt_vis", "PUBLIC") == "PUBLIC":
@@ -699,6 +708,8 @@ def accounts_view():
                 Btn(text="🔑 🎮 Instagram", callback_data="ui:login:ig:game")],
                [Btn(text="🔑 🎥 TikTok", callback_data="ui:login:tt:kino"),
                 Btn(text="🔑 🎥 Instagram", callback_data="ui:login:ig:kino")],
+               [Btn(text=("✅ " if ytapi.available("game") else "🔌 ") + "API: 🎮 Игры", callback_data="ui:apilogin:game"),
+                Btn(text=("✅ " if ytapi.available("kino") else "🔌 ") + "API: 🎥 Кино", callback_data="ui:apilogin:kino")],
                vis, [Btn(text="🔎 Проверить входы", callback_data="ui:logins"), back("pub")]))
 
 
@@ -1250,6 +1261,18 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "shadow":
         await c.answer("Проверяю")
         asyncio.create_task(B.shadow_check(c.message.chat.id, uid, bot, parts[2]))
+        return
+    elif act == "apilogin":   # вход в YouTube API: на ПК откроется браузер, там выбрать нужный канал
+        ch = parts[2]
+        await c.answer("Открываю вход на ПК")
+        note = await c.message.answer(f"🔌 На ПК открылось окно Google. Войди и выбери канал "
+                                      f"«{ytupload.CHANNELS[ch]['name']}», потом нажми «Разрешить». Жду до 10 минут.")
+        try:
+            name = await asyncio.to_thread(ytapi.login, ch, ytupload.CHANNELS[ch]["id"])
+            await note.edit_text(f"✅ YouTube API подключён: «{html.escape(name)}». Теги, обложки и удаление "
+                                 "теперь идут через API, браузер — запасной вариант.")
+        except Exception as e:
+            await note.edit_text(f"❌ Вход в API не вышел: {html.escape(str(e)[:200])}")
         return
     elif act == "audit":
         if len(parts) < 3:

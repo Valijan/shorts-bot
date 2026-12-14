@@ -478,6 +478,48 @@ def public_gone(vid: str, tries: int = 4, pause: int = 10) -> bool:
 
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
                       progress=None, nick: str = "", line: str = "") -> dict:
+    """Через YouTube API (если вход в API сделан), что не вышло — через Studio в браузере."""
+    from . import ytapi
+    if not ytapi.available(chan):
+        return _set_campaign_tags_studio(video_ids, add, remove, chan, progress, nick, line)
+    out = {"done": [], "skipped": [], "failed": {}}
+    words, rest = add.split(), []
+    try:
+        cur = ytapi.info(chan, video_ids)
+    except Exception as e:
+        log.warning("ytapi info: %s — через Studio", e)
+        return _set_campaign_tags_studio(video_ids, add, remove, chan, progress, nick, line)
+    for n, vid in enumerate(video_ids, 1):
+        progress and progress(f"🏷 YouTube API: {n}/{len(video_ids)}…")
+        if vid not in cur:
+            out["failed"][vid] = "видео не найдено на канале"
+            continue
+        try:
+            t, d = cur[vid]["title"], cur[vid]["desc"]
+            new_t, new_d = retag(t, d, add, remove, nick, line)
+            if new_t == t and new_d == d:
+                out["skipped"].append(vid)
+                continue
+            ytapi.update_text(chan, vid, new_t, new_d)
+            got = ytapi.info(chan, [vid]).get(vid, {})   # проверка: правка правда сохранилась
+            text = (got.get("title", "") + "\n" + got.get("desc", "")).lower()
+            if not all(text.count(w.lower()) >= 2 for w in words) or \
+                    any(re.search(r"(?i)" + re.escape(x) + r"(?![\w])", text) for x in remove):
+                raise RuntimeError("после сохранения теги не те")
+            out["done"].append(vid)
+        except Exception as e:
+            log.warning("ytapi retag %s: %s — попробую через Studio", vid, e)
+            rest.append(vid)
+    if rest:
+        r = _set_campaign_tags_studio(rest, add, remove, chan, progress, nick, line)
+        for k in ("done", "skipped"):
+            out[k] += r[k]
+        out["failed"].update(r["failed"])
+    return out
+
+
+def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
+                              progress=None, nick: str = "", line: str = "") -> dict:
     """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
     теги ДРУГИХ стримеров — убрать (чужие теги на видео = нарушение условий обоих).
     {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}}"""
@@ -532,8 +574,32 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
 
 
 def delete_videos(video_ids: list[str], chan: str = "game", progress=None, why: str = "campfix: не по теме") -> dict:
-    """Удалить ролики канала навсегда через Studio. {'done': [...], 'failed': {id: причина}}.
+    """Удалить ролики канала навсегда: через YouTube API, что не вышло — через Studio. {'done', 'failed'}.
     Вызывать только после явного подтверждения владельца: вернуть нельзя."""
+    from . import ytapi
+    out = {"done": [], "failed": {}}
+    rest = list(video_ids)
+    if ytapi.available(chan):
+        rest = []
+        for n, vid in enumerate(video_ids, 1):
+            progress and progress(f"🗑 YouTube API: удаляю {n}/{len(video_ids)}…")
+            try:
+                ytapi.delete(chan, vid)
+                out["done"].append(vid)
+            except Exception as e:
+                log.warning("ytapi delete %s: %s — через Studio", vid, e)
+                rest.append(vid)
+    if rest:
+        r = _delete_videos_studio(rest, chan, progress)
+        out["done"] += r["done"]
+        out["failed"].update(r["failed"])
+    with (cfg.DATA_DIR / "deleted.jsonl").open("a", encoding="utf-8") as f:
+        for vid in out["done"]:
+            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": why}, ensure_ascii=False) + "\n")
+    return out
+
+
+def _delete_videos_studio(video_ids: list[str], chan: str = "game", progress=None) -> dict:
     from playwright.sync_api import sync_playwright
     out = {"done": [], "failed": {}}
     with sync_playwright() as p:
@@ -554,9 +620,6 @@ def delete_videos(video_ids: list[str], chan: str = "game", progress=None, why: 
                     out["failed"][vid] = str(e)[:150]
         finally:
             ctx.close()
-    with (cfg.DATA_DIR / "deleted.jsonl").open("a", encoding="utf-8") as f:
-        for vid in out["done"]:
-            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": why}, ensure_ascii=False) + "\n")
     return out
 
 
