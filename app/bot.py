@@ -271,6 +271,32 @@ def get_camps(uid) -> dict:
     return camps
 
 
+def pub_uids() -> set[int]:
+    """Кто выкладывал ролики (uid в журнале публикаций) — у каждого свои кампании."""
+    out = set()
+    try:
+        for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines():
+            if '"uid"' in ln:
+                try:
+                    u = json.loads(ln).get("uid")
+                except ValueError:
+                    continue
+                if u:
+                    out.add(int(u))
+    except OSError:
+        pass
+    return out
+
+
+def camps_all(owner: int) -> dict:
+    """Кампании всех, кто выкладывал ролики, плюс владельца. Одинаковый id — берём владельца."""
+    camps: dict = {}
+    for u in sorted(pub_uids() - {owner}):
+        camps.update(load_all().get(f"camps:{u}") or {})
+    camps.update(get_camps(owner))
+    return camps
+
+
 def save_camps(uid, camps: dict):
     data = load_all()
     data[f"camps:{uid}"] = camps
@@ -1591,7 +1617,7 @@ async def views_snapshots():
         try:
             owner = next(iter(cfg.ALLOWED_USERS), 0) or get_global().get("auto_chat", 0)
             if owner:
-                n = await asyncio.to_thread(earn.snapshot, get_camps(owner))
+                n = await asyncio.to_thread(earn.snapshot, camps_all(owner))
                 log.info("просмотры кампаний: замеров %d", n)
         except Exception:
             log.exception("views snapshot")
@@ -2169,6 +2195,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
             "content": content, "chan": chan, "key": key}
+    if (st or {}).get("_uid"):   # кто нарезал: кампании при публикации берём из ЕГО настроек
+        meta["uid"] = st["_uid"]
     if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок
         meta["camp"] = eff["camp_id"]
         plats = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}

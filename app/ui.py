@@ -256,10 +256,13 @@ async def scheduler(bot: Bot):
             log.exception("scheduler")
 
 
-def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""):
+def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = "", uid: int = 0):
+    x = {"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
+         "url": res.get("url", ""), "pattern": pattern, "camp": camp}
+    if uid:   # чьи кампании: замер просмотров (views_snapshots) берёт их по этому uid
+        x["uid"] = uid
     with PUBLOG.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
-                            "url": res.get("url", ""), "pattern": pattern, "camp": camp}, ensure_ascii=False) + "\n")
+        f.write(json.dumps(x, ensure_ascii=False) + "\n")
 
 
 async def publish(bot: Bot, cid: str, chat: int):
@@ -279,8 +282,12 @@ async def _publish(bot: Bot, cid: str, chat: int):
     g = B.get_global()
     chan = B.meta_chan(meta)
     if meta.get("camp"):   # условия кампании стримера: без обязательных тегов просмотры не засчитают
-        owner = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
+        # кампании того, кто нарезал клип; у старых клипов uid нет — как раньше, владелец
+        main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
+        owner = meta.get("uid") or main
         camp = B.get_camps(owner).get(meta["camp"], {}) if owner else {}
+        if not camp and main and owner != main:   # у него такой кампании нет — как раньше, у владельца
+            camp = B.get_camps(main).get(meta["camp"], {})
         tags = camp.get("tags", "")
         miss = B.camp_check(meta, {"camp_tags": tags})
         if miss:
@@ -313,7 +320,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                                           g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
         else:
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
-        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""))
+        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0)
         if p == "yt" and res.get("ok"):
             try:   # запоминаем: этот клип этого видео уже на канале — повторно не выкладываем
                 B.note_published(meta.get("key", ""), res.get("url", ""))
