@@ -568,7 +568,7 @@ def _with_detected(st: dict, A: dict) -> dict:
             # сначала то, что точно про автора: канал, эфир, ник на экране; потом название и имя файла.
             # Два стримера в одном месте («Smetanduck vs Oneshot») — не угадываем, без кампании
             hit = ""
-            for part in ((A.get("src_owner", ""), st.get("_src_name", ""), A.get("screen_nick", "")),
+            for part in ((A.get("src_owner", ""), st.get("_src_name", "")), (A.get("screen_nick", ""),),
                          (A.get("src_title", ""), st.get("_src_file", ""))):
                 h = " ".join(part).lower()
                 found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h)]

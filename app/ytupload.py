@@ -794,7 +794,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 except Exception:
                     pass
                 # без описания нет тегов кампании в нём — не публикуем; черновик удалится, клип повторится
-                raise RuntimeError("описание не вставилось — без него не публикую (черновик убран), повтори кнопкой")
+                raise RuntimeError("описание не вставилось — без него не публикую, повтори кнопкой")
             if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
                 for attempt in range(2):   # не приняла с первого раза — ещё одна попытка
                     try:
