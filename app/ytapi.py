@@ -26,9 +26,8 @@ def _token(chan: str) -> Path:
 
 def available(chan: str) -> bool:
     """Можно ли работать через API с этим каналом (есть ключ приложения и вход)."""
-    try:
-        import googleapiclient  # noqa: F401
-    except ImportError:
+    import importlib.util
+    if importlib.util.find_spec("googleapiclient") is None:   # библиотека ещё не доустановилась
         return False
     return CLIENT.exists() and _token(chan).exists()
 
