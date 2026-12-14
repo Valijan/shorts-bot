@@ -232,8 +232,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         snap.setdefault(vid, []).append([time.time(), i["views"]])
         cid = detect_camp(i, camps, own.get(vid))
         link = f"<a href='https://youtube.com/shorts/{vid}'>{html.escape(i['title'][:45])}</a>"
-        if seen_t[key] > 1 and len(key) >= 8 and key not in ("моментсострима", "моментизфильма", "топ5моментов") \
-                and not re.fullmatch(r"часть\d+", key):   # тот же клип второй раз
+        if seen_t[key] > 1 and not is_generic(key):   # тот же клип второй раз
             link += " ⚠️ дубль"
             dups[key] = seen_t[key]
         if not cid:
@@ -285,3 +284,66 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     out.append("❌ — условие заказчика не выполнено, за ролик не заплатят (исправь: /campfix).\n"
                "Считаю только YouTube; TikTok/Instagram — смотри в приложении.")
     return "\n\n".join(out), total
+
+
+# ---------- 🧹 дубли на канале ----------
+GENERIC_T = {"моментсострима", "моментизфильма", "топ5моментов"}   # одинаковые названия у разных клипов
+
+
+def title_key(t: str) -> str:
+    """Название без хэштегов, регистра и знаков — так сравниваем копии одного клипа."""
+    return re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())
+
+
+def is_generic(key: str) -> bool:
+    return len(key) < 8 or key in GENERIC_T or bool(re.fullmatch(r"(часть|part)\d+", key))
+
+
+def plan_dupes(videos: list[dict], camp_tags: list[str]) -> list[dict]:
+    """videos: [{id, title, views}]. Группы с одинаковым названием (кроме общих): оставляем копию с тегами
+    кампании в названии, при равенстве — с бо́льшими просмотрами; остальные — на удаление.
+    [{'title', 'keep': v, 'drop': [v, ...]}]"""
+    groups: dict[str, list[dict]] = {}
+    for v in videos:
+        k = title_key(v.get("title", ""))
+        if not is_generic(k):
+            groups.setdefault(k, []).append(v)
+    out = []
+    for vs in groups.values():
+        if len(vs) < 2:
+            continue
+        tagged = lambda v: any(_has(t, v.get("title", "")) for t in camp_tags)
+        vs = sorted(vs, key=lambda v: (tagged(v), v.get("views") or 0), reverse=True)
+        out.append({"title": vs[0].get("title", ""), "keep": {**vs[0], "tagged": tagged(vs[0])},
+                    "drop": [{**v, "tagged": tagged(v)} for v in vs[1:]]})
+    return out
+
+
+def channel_videos(chan: str, limit: int = 300) -> list[dict]:
+    """Shorts канала: id, название, просмотры (одним списком, без открытия каждого ролика)."""
+    from yt_dlp import YoutubeDL
+    from . import ytupload
+    url = f"https://www.youtube.com/channel/{ytupload.CHANNELS[chan]['id']}/shorts"
+    with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": limit, "skip_download": True}) as y:
+        ents = y.extract_info(url, download=False).get("entries") or []
+    # просмотров в этом списке YouTube обычно не отдаёт — None = «не знаю», не 0
+    return [{"id": e["id"], "title": e.get("title") or "",
+             "views": int(e["view_count"]) if e.get("view_count") is not None else None}
+            for e in ents if e.get("id")]
+
+
+def find_dupes(chan: str, camp_tags: list[str], progress=None) -> list[dict]:
+    """Дубли канала с настоящими просмотрами: у кандидатов открываем каждый ролик. Не открылся —
+    просмотры None («не знаю»): такой ролик удаляется только отдельной кнопкой, как ролик с просмотрами."""
+    vids = channel_videos(chan)
+    cand = {x["id"] for g in plan_dupes(vids, camp_tags) for x in [g["keep"], *g["drop"]]}
+    for k, v in enumerate(x for x in vids if x["id"] in cand):
+        progress and progress(f"🧹 Проверяю просмотры: {k + 1}/{len(cand)}…")
+        try:
+            i = _info(v["id"])
+            v["views"], v["title"] = i["views"], i["title"] or v["title"]
+        except Exception as e:
+            log.warning("дубли: %s не открылся: %s", v["id"], e)
+            v["views"] = None
+    return plan_dupes([v for v in vids if v["id"] in cand], camp_tags)
+

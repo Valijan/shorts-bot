@@ -418,11 +418,31 @@ def _delete_video(page, vid: str) -> bool:
                                "button:has-text('Удалить навсегда')", "button:has-text('Delete forever')"], 6000):
         return False
     page.wait_for_timeout(5000)
-    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
-    page.wait_for_timeout(5000)
-    gone = not page.locator("#title-textarea #textbox").first.is_visible()   # страницы видео больше нет
-    log.info("черновик %s удалён: %s", vid, gone)
+    gone = video_gone(page, vid)
+    log.info("видео %s удалено: %s", vid, gone)
     return gone
+
+
+def video_gone(page, vid: str, wait_s: int = 20) -> bool:
+    """Удалено ли видео: открываем его страницу в Studio. Поле названия появилось — видео живо.
+    Не появилось за wait_s, но мы в Studio, а не на странице входа, — удалено. Вход слетел или
+    страница не открылась — «не знаю», то есть False (лучше лишний раз сказать «не удалось»)."""
+    try:
+        page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+    except Exception as e:
+        log.warning("проверка удаления %s: %s", vid, str(e)[:150])
+        return False
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        if "accounts.google.com" in page.url:
+            return False
+        try:
+            if page.locator("#title-textarea #textbox").first.is_visible():
+                return False
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    return "studio.youtube.com" in page.url and "accounts.google.com" not in page.url
 
 
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
@@ -480,7 +500,7 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
     return out
 
 
-def delete_videos(video_ids: list[str], chan: str = "game", progress=None) -> dict:
+def delete_videos(video_ids: list[str], chan: str = "game", progress=None, why: str = "campfix: не по теме") -> dict:
     """Удалить ролики канала навсегда через Studio. {'done': [...], 'failed': {id: причина}}.
     Вызывать только после явного подтверждения владельца: вернуть нельзя."""
     from playwright.sync_api import sync_playwright
@@ -505,7 +525,7 @@ def delete_videos(video_ids: list[str], chan: str = "game", progress=None) -> di
             ctx.close()
     with (cfg.DATA_DIR / "deleted.jsonl").open("a", encoding="utf-8") as f:
         for vid in out["done"]:
-            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": "campfix: не по теме"}) + "\n")
+            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": why}, ensure_ascii=False) + "\n")
     return out
 
 

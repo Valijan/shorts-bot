@@ -1581,6 +1581,117 @@ async def _earnings(chat: int, uid: int, bot: Bot):
     await _safe_edit(msg, parts[0])
     for p in parts[1:]:
         await bot.send_message(chat, p, disable_web_page_preview=True)
+    await bot.send_message(chat, "Две копии одного клипа на канале (после сбоя загрузки) — найти и убрать лишние:",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                               InlineKeyboardButton(text="🧹 Дубли", callback_data="dup:scan")]]))
+
+
+# ---------- 🧹 дубли на каналах ----------
+DUPES: dict[int, dict] = {}   # uid → {"plan": {chan: [группы]}, "ts"}
+
+
+def _dupes_text(plan: dict) -> tuple[str, int, int]:
+    """Текст «оставлю / удалю» и сколько к удалению: без просмотров, с просмотрами."""
+    from . import earn
+    lines, zero, viewed = ["🧹 <b>Дубли на каналах</b>"], 0, 0
+    for chan, groups in plan.items():
+        if not groups:
+            continue
+        lines.append(f"\n{CHAN_ICON[chan].split()[0]} <b>{ytupload.CHANNELS[chan]['name']}</b>")
+        for g in groups:
+            k = g["keep"]
+            vw = lambda x: "просмотры не узнал" if x["views"] is None else f"{earn._n(x['views'])} просм."
+            lines.append(f"\n«{html.escape(g['title'][:60])}»\n✅ оставлю: <a href='https://youtube.com/shorts/{k['id']}'>"
+                         f"{k['id']}</a> · {vw(k)}" + (" · теги кампании" if k["tagged"] else ""))
+            for d in g["drop"]:
+                lines.append(f"🗑 удалю: <a href='https://youtube.com/shorts/{d['id']}'>{d['id']}</a> · {vw(d)}"
+                             + ("" if d["views"] == 0 else " ⚠️ только отдельной кнопкой"))
+                zero, viewed = zero + (d["views"] == 0), viewed + (d["views"] != 0)
+    if not zero and not viewed:
+        return "🧹 Дублей на каналах не нашёл (общие названия вроде «Момент со стрима» не считаю).", 0, 0
+    lines.append("\nОставляю копию с тегами кампании в названии, иначе — с бо́льшими просмотрами. "
+                 "Удаление навсегда, вернуть нельзя.")
+    return "\n".join(lines), zero, viewed
+
+
+def _dupes_kb(zero: int, viewed: int) -> InlineKeyboardMarkup:
+    rows = []
+    if zero:
+        rows.append([InlineKeyboardButton(text=f"✅ Подтвердить: удалить {zero} без просмотров",
+                                          callback_data="dup:go0")])
+    if viewed:
+        rows.append([InlineKeyboardButton(text=f"⚠️ Удалить ещё {viewed} с просмотрами (или неизвестными)…",
+                                          callback_data="dup:ask")])
+    rows.append([InlineKeyboardButton(text="Закрыть", callback_data="dup:no")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _dupes_show(msg, uid: int):
+    text, zero, viewed = _dupes_text(DUPES[uid]["plan"])
+    try:
+        await msg.edit_text(text[:4000], reply_markup=_dupes_kb(zero, viewed) if zero or viewed else None,
+                            disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data.startswith("dup:"))
+async def on_dupes(c: CallbackQuery):
+    from . import earn
+    uid, act = c.from_user.id, c.data.split(":", 1)[1]
+    if act == "scan":
+        await c.answer()
+        msg = await c.message.answer("🧹 Смотрю Shorts обоих каналов…")
+        tags = [t for camp in get_camps(uid).values() for t in (camp.get("tags") or "").split()]
+        plan = {}
+        loop = asyncio.get_running_loop()
+        prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+        for chan in ytupload.CHANNELS:
+            try:
+                plan[chan] = await asyncio.to_thread(earn.find_dupes, chan, tags, prog)
+            except Exception as e:
+                return await _safe_edit(msg, f"🧹 Не открылся список Shorts канала "
+                                             f"«{ytupload.CHANNELS[chan]['name']}»: {html.escape(str(e)[:150])}")
+        DUPES[uid] = {"plan": plan, "ts": time.time()}
+        return await _dupes_show(msg, uid)
+    d = DUPES.get(uid)
+    if act == "no" or not d or time.time() - d["ts"] > 3600:
+        DUPES.pop(uid, None)
+        await c.answer("Закрыто" if act == "no" else "Список устарел — нажми «🧹 Дубли» ещё раз", show_alert=act != "no")
+        return await c.message.edit_reply_markup(reply_markup=None)
+    if act == "ask":
+        n = sum(1 for gs in d["plan"].values() for g in gs for x in g["drop"] if x["views"] != 0)
+        await c.answer()
+        return await c.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"🗑 Да, удалить {n} с просмотрами навсегда", callback_data="dup:goall")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="dup:back")]]))
+    if act == "back":
+        await c.answer()
+        return await _dupes_show(c.message, uid)
+    if act not in ("go0", "goall"):
+        return await c.answer()
+    want_views = act == "goall"   # go0 — только без просмотров; goall — отдельное подтверждение тех, что с ними
+    await c.answer("Удаляю…")
+    await c.message.edit_reply_markup(reply_markup=None)
+    status = await c.message.answer("🗑 Открываю Studio…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(status, t), loop)
+    done, failed = [], {}
+    for chan, groups in d["plan"].items():
+        ids = [x["id"] for g in groups for x in g["drop"] if (x["views"] != 0) == want_views]   # None — тоже «с просмотрами»
+        if not ids:
+            continue
+        res = await asyncio.to_thread(ytupload.delete_videos, ids, chan, prog, "дубль (🧹)")
+        done += res["done"]
+        failed.update(res["failed"])
+        for g in groups:   # удалённое — из списка, чтобы вторая кнопка не трогала его снова
+            g["drop"] = [x for x in g["drop"] if x["id"] not in res["done"]]
+        d["plan"][chan] = [g for g in groups if g["drop"]]
+    text = f"🗑 Удалил дублей: {len(done)}."
+    if failed:
+        text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in failed.items())
+    await _safe_edit(status, text[:4000])
+    await _dupes_show(c.message, uid)
 
 
 async def views_snapshots():
