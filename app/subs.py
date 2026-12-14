@@ -243,10 +243,11 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
         words = [{**w, "w": censor_word(w["w"])} for w in words]
     if st.get("movie"):
         h = st.get("res_h", 1080)
-        # знак кино-канала — как надпись стримеров («▶ КАНАЛ»), но по центру кадра и полупрозрачный:
-        # не мешает смотреть и не даёт перезалить ролик без нашего знака. Весь ролик, под шапку не прячется
-        lines = [f"Dialogue: 2,{_ts(0)},{_ts(dur)},KinoMark,,0,0,0,,{{\\an5\\pos(540,{h // 2})}}"
-                 f"▶ {_esc(mark.lstrip('@').upper())}"] if mark else []
+        # знак кино-канала — как надпись стримеров («▶ КАНАЛ», треугольник их цвета), полупрозрачный, внизу:
+        # под субтитрами (они на 68 % высоты) и выше подписи и кнопок Shorts. Весь ролик, шапка не закрывает
+        ky = h - 64 if h < 1500 else 1480
+        lines = [f"Dialogue: 2,{_ts(0)},{_ts(dur)},KinoMark,,0,0,0,,{{\\an2\\pos(540,{ky})}}"
+                 f"{{\\c&HFF4D9F&}}▶ {{\\c&HFFFFFF&}}{_esc(mark.lstrip('@').upper())}"] if mark else []
         bar_h = 0
         if st.get("movie_hook"):   # белая шапка с заголовком сцены сверху — первые ~11 с, как у референса
             txt = no_emoji(st["movie_hook"].replace("*", ""))
@@ -335,7 +336,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
-Style: KinoMark,{f},64,&H80FFFFFF,&H000000FF,&H90000000,&HFF000000,-1,0,0,0,100,100,2,0,1,2,0,5,40,40,0,1
+Style: KinoMark,{f},52,&H80FFFFFF,&H000000FF,&H90000000,&HFF000000,-1,0,0,0,100,100,2,0,1,2,0,5,40,40,0,1
 Style: Part,{f},40,&H00FFFFFF,&H000000FF,&H50000000,&H50000000,0,0,0,0,100,100,1,0,3,10,0,7,36,36,36,1
 Style: Head,Arial,20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: HeadText,Arial,56,&H00000000,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,0,1
