@@ -419,30 +419,61 @@ def _delete_video(page, vid: str) -> bool:
         return False
     page.wait_for_timeout(5000)
     gone = video_gone(page, vid)
+    if gone is None:   # Studio явно не сказала — спрашиваем YouTube снаружи
+        gone = public_gone(vid)
     log.info("видео %s удалено: %s", vid, gone)
-    return gone
+    return bool(gone)
 
 
-def video_gone(page, vid: str, wait_s: int = 20) -> bool:
-    """Удалено ли видео: открываем его страницу в Studio. Поле названия появилось — видео живо.
-    Не появилось за wait_s, но мы в Studio, а не на странице входа, — удалено. Вход слетел или
-    страница не открылась — «не знаю», то есть False (лучше лишний раз сказать «не удалось»)."""
+GONE_RX = re.compile(r"не найден|не существует|был[оа]? удален|удалено|not found|doesn't exist|does not exist|"
+                     r"has been deleted|was deleted|no longer available", re.I)
+
+
+def video_gone(page, vid: str, wait_s: int = 30):
+    """Удалено ли видео по странице Studio: True — явный признак (Studio увела со страницы видео или пишет
+    «не найдено»), False — поле названия на месте (видео живо), None — не понять (долгая загрузка,
+    слетел вход, ошибка страницы)."""
     try:
         page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
     except Exception as e:
         log.warning("проверка удаления %s: %s", vid, str(e)[:150])
-        return False
+        return None
     t0 = time.time()
     while time.time() - t0 < wait_s:
         if "accounts.google.com" in page.url:
-            return False
+            return None
         try:
             if page.locator("#title-textarea #textbox").first.is_visible():
                 return False
+            if page.locator("ytcp-app").count() and f"/video/{vid}" not in page.url:
+                return True   # Studio сама увела со страницы несуществующего видео
+            if GONE_RX.search(page.locator("body").inner_text(timeout=3000)):
+                return True
         except Exception:
             pass
         page.wait_for_timeout(1000)
-    return "studio.youtube.com" in page.url and "accounts.google.com" not in page.url
+    return None
+
+
+def public_gone(vid: str, tries: int = 4, pause: int = 10) -> bool:
+    """Снаружи (yt-dlp): YouTube отвечает «видео недоступно/удалено». «Приватное», «войдите» и сетевые
+    ошибки удалением не считаем."""
+    from yt_dlp import YoutubeDL
+    for k in range(tries):
+        try:
+            with YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+                            "ignore_no_formats_error": True, "socket_timeout": 30}) as y:
+                y.extract_info(f"https://www.youtube.com/shorts/{vid}", download=False)
+        except Exception as e:
+            msg = str(e)
+            if re.search(r"private|sign in|войд|приват|timed out|connection|network", msg, re.I):
+                pass
+            elif re.search(r"video unavailable|has been removed|no longer available|does not exist|"
+                           r"недоступно|удален", msg, re.I):
+                return True
+        if k < tries - 1:
+            time.sleep(pause)
+    return False
 
 
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",

@@ -1605,13 +1605,19 @@ def _dupes_text(plan: dict) -> tuple[str, int, int]:
                          f"{k['id']}</a> · {vw(k)}" + (" · теги кампании" if k["tagged"] else ""))
             for d in g["drop"]:
                 lines.append(f"🗑 удалю: <a href='https://youtube.com/shorts/{d['id']}'>{d['id']}</a> · {vw(d)}"
-                             + ("" if d["views"] == 0 else " ⚠️ только отдельной кнопкой"))
-                zero, viewed = zero + (d["views"] == 0), viewed + (d["views"] != 0)
+                             + (" ⚠️ только отдельной кнопкой" if d["extra"] else ""))
+                zero, viewed = zero + (not d["extra"]), viewed + bool(d["extra"])
     if not zero and not viewed:
         return "🧹 Дублей на каналах не нашёл (общие названия вроде «Момент со стрима» не считаю).", 0, 0
     lines.append("\nОставляю копию с тегами кампании в названии, иначе — с бо́льшими просмотрами. "
-                 "Удаление навсегда, вернуть нельзя.")
-    return "\n".join(lines), zero, viewed
+                 "Перед удалением проверю, что оставляемая копия на месте. Удаление навсегда, вернуть нельзя.")
+    out = ""
+    for k, ln in enumerate(lines):   # режем по строкам: обрезка посреди <a href> ломает HTML для Telegram
+        if len(out) + len(ln) > 3800:
+            out += f"\n…список длинный, показал не всё (всего к удалению: {zero + viewed})"
+            break
+        out += ("\n" if k else "") + ln
+    return out, zero, viewed
 
 
 def _dupes_kb(zero: int, viewed: int) -> InlineKeyboardMarkup:
@@ -1629,7 +1635,7 @@ def _dupes_kb(zero: int, viewed: int) -> InlineKeyboardMarkup:
 async def _dupes_show(msg, uid: int):
     text, zero, viewed = _dupes_text(DUPES[uid]["plan"])
     try:
-        await msg.edit_text(text[:4000], reply_markup=_dupes_kb(zero, viewed) if zero or viewed else None,
+        await msg.edit_text(text, reply_markup=_dupes_kb(zero, viewed) if zero or viewed else None,
                             disable_web_page_preview=True)
     except TelegramBadRequest:
         pass
@@ -1655,12 +1661,18 @@ async def on_dupes(c: CallbackQuery):
         DUPES[uid] = {"plan": plan, "ts": time.time()}
         return await _dupes_show(msg, uid)
     d = DUPES.get(uid)
+    if d and d.get("busy"):
+        return await c.answer("Уже удаляю — дождись отчёта")
     if act == "no" or not d or time.time() - d["ts"] > 3600:
         DUPES.pop(uid, None)
         await c.answer("Закрыто" if act == "no" else "Список устарел — нажми «🧹 Дубли» ещё раз", show_alert=act != "no")
-        return await c.message.edit_reply_markup(reply_markup=None)
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        return
     if act == "ask":
-        n = sum(1 for gs in d["plan"].values() for g in gs for x in g["drop"] if x["views"] != 0)
+        n = sum(1 for gs in d["plan"].values() for g in gs for x in g["drop"] if x["extra"])
         await c.answer()
         return await c.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"🗑 Да, удалить {n} с просмотрами навсегда", callback_data="dup:goall")],
@@ -1670,27 +1682,45 @@ async def on_dupes(c: CallbackQuery):
         return await _dupes_show(c.message, uid)
     if act not in ("go0", "goall"):
         return await c.answer()
-    want_views = act == "goall"   # go0 — только без просмотров; goall — отдельное подтверждение тех, что с ними
-    await c.answer("Удаляю…")
-    await c.message.edit_reply_markup(reply_markup=None)
-    status = await c.message.answer("🗑 Открываю Studio…")
-    loop = asyncio.get_running_loop()
-    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(status, t), loop)
-    done, failed = [], {}
-    for chan, groups in d["plan"].items():
-        ids = [x["id"] for g in groups for x in g["drop"] if (x["views"] != 0) == want_views]   # None — тоже «с просмотрами»
-        if not ids:
-            continue
-        res = await asyncio.to_thread(ytupload.delete_videos, ids, chan, prog, "дубль (🧹)")
-        done += res["done"]
-        failed.update(res["failed"])
-        for g in groups:   # удалённое — из списка, чтобы вторая кнопка не трогала его снова
-            g["drop"] = [x for x in g["drop"] if x["id"] not in res["done"]]
-        d["plan"][chan] = [g for g in groups if g["drop"]]
-    text = f"🗑 Удалил дублей: {len(done)}."
-    if failed:
-        text += "\n❌ Не вышло:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in failed.items())
-    await _safe_edit(status, text[:4000])
+    extra = act == "goall"   # go0 — только 0 просмотров; goall — отдельно подтверждённые (с просмотрами/неизвестно)
+    d["busy"] = True   # до первого await: второе нажатие не запустит второй проход
+    try:
+        await c.answer("Удаляю…")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        status = await c.message.answer("🗑 Проверяю оставляемые копии и открываю Studio…")
+        loop = asyncio.get_running_loop()
+        prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(status, t), loop)
+        done, failed = [], {}
+        for chan, groups in d["plan"].items():
+            ids = []
+            for g in groups:
+                todo = [x["id"] for x in g["drop"] if x["extra"] == extra]
+                if not todo:
+                    continue
+                try:   # оставляемая копия ещё на канале? Иначе удалили бы клип целиком
+                    await asyncio.to_thread(earn._info, g["keep"]["id"])
+                except Exception as e:
+                    for v in todo:
+                        failed[v] = f"не удаляю: оставляемая копия {g['keep']['id']} не открылась ({str(e)[:60]})"
+                    continue
+                ids += todo
+            if not ids:
+                continue
+            res = await asyncio.to_thread(ytupload.delete_videos, ids, chan, prog, "дубль (🧹)")
+            done += res["done"]
+            failed.update(res["failed"])
+            for g in groups:   # удалённое — из списка, чтобы вторая кнопка не трогала его снова
+                g["drop"] = [x for x in g["drop"] if x["id"] not in res["done"]]
+            d["plan"][chan] = [g for g in groups if g["drop"]]
+        text = f"🗑 Удалил дублей: {len(done)}."
+        if failed:
+            text += "\n❌ Не удалил:\n" + "\n".join(f"• {k}: {html.escape(v)}" for k, v in failed.items())
+        await c.message.answer(text[:4000])   # новым сообщением: запоздавший прогресс его не затрёт
+    finally:
+        d["busy"] = False
     await _dupes_show(c.message, uid)
 
 

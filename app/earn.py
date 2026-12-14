@@ -71,7 +71,8 @@ def _info(vid: str) -> dict:
         opts["cookiefile"] = cfg.YTDLP_COOKIES
     with YoutubeDL(opts) as y:
         i = y.extract_info(f"https://www.youtube.com/shorts/{vid}", download=False)
-    return {"views": int(i.get("view_count") or 0), "dur": float(i.get("duration") or 0),
+    return {"views": int(i.get("view_count") or 0), "views_raw": i.get("view_count"),
+            "dur": float(i.get("duration") or 0),
             "title": i.get("title") or "", "desc": i.get("description") or "",
             "ts": float(i.get("timestamp") or 0)}
 
@@ -314,8 +315,9 @@ def plan_dupes(videos: list[dict], camp_tags: list[str]) -> list[dict]:
             continue
         tagged = lambda v: any(_has(t, v.get("title", "")) for t in camp_tags)
         vs = sorted(vs, key=lambda v: (tagged(v), v.get("views") or 0), reverse=True)
+        unsure = vs[0].get("views") is None   # про оставляемую копию ничего не знаем — удаление только отдельно
         out.append({"title": vs[0].get("title", ""), "keep": {**vs[0], "tagged": tagged(vs[0])},
-                    "drop": [{**v, "tagged": tagged(v)} for v in vs[1:]]})
+                    "drop": [{**v, "tagged": tagged(v), "extra": unsure or v.get("views") != 0} for v in vs[1:]]})
     return out
 
 
@@ -341,7 +343,8 @@ def find_dupes(chan: str, camp_tags: list[str], progress=None) -> list[dict]:
         progress and progress(f"🧹 Проверяю просмотры: {k + 1}/{len(cand)}…")
         try:
             i = _info(v["id"])
-            v["views"], v["title"] = i["views"], i["title"] or v["title"]
+            raw = i.get("views_raw")   # YouTube не отдал число — «не знаю», а не 0
+            v["views"], v["title"] = (int(raw) if raw is not None else None), i["title"] or v["title"]
         except Exception as e:
             log.warning("дубли: %s не открылся: %s", v["id"], e)
             v["views"] = None

@@ -37,4 +37,14 @@ def test_unique_titles_no_plan():
 def test_unknown_views_not_zero():
     plan = earn.plan_dupes([{"id": "a", "title": "Смешная история", "views": None},
                             {"id": "b", "title": "Смешная история", "views": 5}], TAGS)
-    assert plan[0]["keep"]["id"] == "b" and plan[0]["drop"][0]["views"] is None
+    assert plan[0]["keep"]["id"] == "b" and plan[0]["drop"][0]["views"] is None and plan[0]["drop"][0]["extra"]
+
+
+def test_extra_confirm_rules():
+    plan = earn.plan_dupes([{"id": "a", "title": "Смешная история", "views": 270},
+                            {"id": "b", "title": "Смешная история", "views": 0},
+                            {"id": "c", "title": "Смешная история", "views": 2}], TAGS)
+    assert {x["id"]: x["extra"] for x in plan[0]["drop"]} == {"b": False, "c": True}
+    plan = earn.plan_dupes([{"id": "a", "title": "Смешная история", "views": None},
+                            {"id": "b", "title": "Смешная история", "views": None}], TAGS)
+    assert plan[0]["drop"][0]["extra"]   # про оставляемую ничего не знаем — только отдельной кнопкой
