@@ -363,6 +363,12 @@ def copyright_check(chan: str = "game") -> dict:
                 texts.append(page.locator("body").inner_text(timeout=10000))
             res["claims"] = sum(len(re.findall(r"^\s*(Авторские права|Copyright)\s*$", tx, re.M | re.I))
                                 for tx in texts[:2])
+            # другие отметки в колонке «Ограничения» списка видео (для проверки теневого бана)
+            for name, rx in (("age", r"Возрастн\w* ограничени\w*|Age restriction"),
+                             ("rules", r"Нарушени\w* правил|Community guidelines"),
+                             ("kids", r"Для детей|Made for kids"),
+                             ("brand", r"Неприемлем\w* для рекламодател\w*|Not advertiser.friendly")):
+                res[name] = sum(len(re.findall(rf"^\s*({rx})\s*$", tx, re.M | re.I)) for tx in texts[:2])
             res["strike"] = any(STRIKE_RE.search(tx) for tx in texts)
             res["ok"] = True
         except Exception as e:
