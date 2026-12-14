@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from . import enc as encmod
-from . import fx, media, reframe
+from . import delogo, fx, media, reframe
 
 log = logging.getLogger(__name__)
 
@@ -595,7 +595,7 @@ def pick_style(setting: str) -> str:
 
 
 def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc: list[str],
-          piece: float = 2.0, style: str = "bw", area=None, keep: float = 0.82) -> Path | None:
+          piece: float = 2.0, style: str = "bw", area=None, keep: float = 0.82, logos=None) -> Path | None:
     """Склеивает эдит из планов героя. picks: [(старт, x, y центра лица 0..1)].
     Нижние 18% кадра отрезаем: там у фильмов бывают вшитые субтитры — в эдите их быть не должно."""
     if not picks:
@@ -632,7 +632,7 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
             if k == 0:
                 fx_in += ",fade=t=in:st=0:d=0.18:color=white"
         fade = f",fade=t=out:st={piece_k - 0.6:.2f}:d=0.6" if last else ""
-        vf = (f"crop={cw}:{ch}:{cx}:{max(ay, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
+        vf = (f"{delogo.vf(logos)}crop={cw}:{ch}:{cx}:{max(ay, cy)},fps={fps},scale={out_w}:{out_h}:flags=lanczos{fx_in},"
               f"{STYLES[style]},setsar=1,format=yuv420p{fade}")
         p = work / f"hero_{k}.mp4"
         media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.3f}", "-t", f"{piece_k + 0.1:.3f}", "-i", str(src),

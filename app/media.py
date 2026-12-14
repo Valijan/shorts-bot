@@ -129,10 +129,11 @@ def detect_letterbox(path: Path, duration: float) -> tuple[int, int, int, int] |
     return best
 
 
-def extract(src: Path, start: float, end: float, dst: Path, crop: tuple | None = None):
+def extract(src: Path, start: float, end: float, dst: Path, crop: tuple | None = None, logos=None):
     """Точная вырезка фрагмента (с перекодированием, чтобы не было рывков на старте).
-    crop=(w, h, x, y) — сразу отрезать чёрные полосы фильма."""
-    pre = f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else ""
+    crop=(w, h, x, y) — сразу отрезать чёрные полосы фильма; logos — замазать чужие логотипы (после обрезки)."""
+    from . import delogo
+    pre = (f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else "") + delogo.vf(logos)
     run([
         "ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(src),
         "-t", f"{end - start:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
