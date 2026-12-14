@@ -649,13 +649,9 @@ HELP = (
 )
 
 
-MENU_COMMANDS = [
-    ("menu", "🏠 Главное меню и кнопки внизу"), ("queue", "📋 Очередь: что режется и что не вышло"), ("limits", "📺 Лимит загрузок по каналам"),
-    ("cut", "✂️ Нарезать видео"),
-    ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
-    ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
-    ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("test", "🧪 Тест-нарезка своего файла"), ("selftest", "🧪 Самопроверка бота"), ("livetest", "🧪 Живая проверка публикации на YouTube"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+MENU_COMMANDS = [   # в меню «/» — только главное; остальные команды работают, но не мешают
+    ("menu", "🏠 Сводка и кнопки внизу"), ("queue", "📋 Очередь и выкладка"), ("money", "💵 Деньги и стримеры"),
+    ("more", "⚙️ Ещё: автопилот, настройки, проверки"), ("stop", "🛑 Остановить"), ("update", "🔄 Обновить бота"),
 ]
 
 
@@ -907,8 +903,8 @@ async def banfilm_cmd(m: Message, command: CommandObject):
 
 
 @router.message(Command("cancel"))
-async def cancel(m: Message):
-    uid, removed = m.from_user.id, 0
+async def cancel(m: Message, uid: int = 0):
+    uid, removed = uid or m.from_user.id, 0
     kept = []
     while not queue.empty():
         j = queue.get_nowait()
@@ -954,6 +950,10 @@ SUPERVISED = os.getenv("SB_SUPERVISED") == "1"   # запущен из start_bot
 
 @router.message(Command("update", "restart"))
 async def update_cmd(m: Message):
+    await do_update(m)
+
+
+async def do_update(m: Message):
     if not SUPERVISED:
         return await m.answer("Здесь бот запущен без автоперезапуска — обновление командой недоступно.")
     if STATE["busy"] or LIVE:
@@ -1150,8 +1150,12 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
 
 @router.message(Command("campfix"))
 async def campfix_cmd(m: Message):
+    await campfix_open(m, m.from_user.id)
+
+
+async def campfix_open(m: Message, uid: int):
     """Шаг 1 — чей это стрим: у каждого стримера свои теги."""
-    camps = get_camps(m.from_user.id)
+    camps = get_camps(uid)
     rows0 = [[InlineKeyboardButton(text="🧹 Ролики не по теме канала", callback_data="campfix:off")]]
     if not camps:
         return await m.answer("Кампаний нет — добавь в /campaigns. Проверить канал на ролики не по теме можно и так.",
@@ -1613,7 +1617,8 @@ async def _earnings(chat: int, uid: int, bot: Bot):
     msg = await bot.send_message(chat, "💵 Считаю: открываю каждый ролик кампаний на YouTube…")
     loop = asyncio.get_running_loop()
     prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
-    text, _ = await asyncio.to_thread(earn.report, get_camps(uid), prog)
+    text, total = await asyncio.to_thread(earn.report, get_camps(uid), prog)
+    store.write_json(cfg.DATA_DIR / "earn_last.json", {"total": total, "ts": time.time()})   # для сводки и 💵 Деньги
     parts, cur = [], ""   # режем по строкам, а не посреди HTML-тега (иначе Telegram отклонит сообщение)
     for ln in text.split("\n"):
         if len(cur) + len(ln) + 1 > 3900 and cur:
@@ -1893,12 +1898,16 @@ LIVETEST = {"on": False}
 
 @router.message(Command("livetest"))
 async def livetest_cmd(m: Message, bot: Bot):
-    if is_guest(m.from_user.id):
+    await livetest_start(m, m.from_user.id, bot)
+
+
+async def livetest_start(m: Message, uid: int, bot: Bot):
+    if is_guest(uid):
         return await m.answer("Эта проверка — только для владельца каналов.")
     if LIVETEST["on"]:
         return await m.answer("🧪 Живая проверка уже идёт — дождись отчёта.")
-    st = get_settings(m.from_user.id)
-    tags = st.get("camp_tags") or next((c.get("tags") for c in get_camps(m.from_user.id).values() if c.get("tags")), "")
+    st = get_settings(uid)
+    tags = st.get("camp_tags") or next((c.get("tags") for c in get_camps(uid).values() if c.get("tags")), "")
     LIVETEST["on"] = True   # сразу: два быстрых /livetest не запустят два прогона
     asyncio.create_task(_livetest(bot, m.chat.id, tags))
 
@@ -3714,8 +3723,8 @@ async def worker(bot: Bot):
             if yt and yt["block"]:
                 await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
                                        "). Сам публиковать не стал — реши кнопкой под клипом.")
-            elif yt and yt["mode"] == "auto":
-                await ui.pub_enqueue(bot, yt["id"], chat)
+            elif yt and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
+                await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
             if r.get("yt_dup"):
                 await bot.send_message(chat, "♻️ Этот клип уже выложен на YouTube — второй раз не загружаю: "
                                              + html.escape(r["yt_dup"]), disable_web_page_preview=True)
