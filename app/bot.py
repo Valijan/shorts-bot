@@ -312,10 +312,6 @@ def parse_campaign(text: str) -> dict:
     return c
 
 
-def camp_nick(label: str, req: dict | None = None) -> str:
-    return ((req or {}).get("nick") or (label or "").split(":")[-1]).strip().lower()
-
-
 def camp_dress(title: str, desc: str, st: dict) -> tuple[str, str]:
     """Требования кампании к тексту публикации: ник в названии, тег в названии, строка в описании."""
     req = st.get("camp_req") or {}
@@ -732,7 +728,7 @@ async def add_campaign(m: Message):
                               "объявления блогера (условия, теги, канал, контакт).\n\nИли вручную:\n"
                               "<code>/addcampaign\nИмя: Блогер\nКанал: TWITCH: nick\nТеги: #tag1 #tag2\n"
                               "Мин. длина: 15\nОплата: 100к — 2000 ₽\nКонтакт: @manager\nСрок: 2 недели</code>")
-    c = parse_campaign(body[0])
+    c = await asyncio.to_thread(parse_campaign, body[0])
     uid = m.from_user.id
     camps = get_camps(uid)
     cid = re.sub(r"\W+", "", c["name"].lower())[:20] or uuid.uuid4().hex[:6]
@@ -752,7 +748,8 @@ async def on_camp(c: CallbackQuery):
     camps = get_camps(uid)
     text = CAMPS_HELP
     if act == "on" and cid in camps:
-        activate_camp(uid, cid)
+        await asyncio.to_thread(activate_camp, uid, cid)
+        camps = get_camps(uid)
         text = "✅ Включена кампания:\n\n" + camp_card(camps[cid], True)
     elif act == "off":
         activate_camp(uid, None)
@@ -946,7 +943,7 @@ def _env_set(key: str, value: str):
     os.environ[key] = value
 
 
-KEY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{30,}|sk-[0-9A-Za-z_\-]{20,}(?:\s+https?://\S+)?)")
+KEY_RE = re.compile(r"(?<![\w/.\-])(AIza[0-9A-Za-z_\-]{30,}|sk-[0-9A-Za-z_\-]{20,}(?:\s+https?://\S+)?)")
 
 
 @router.message(F.text.regexp(KEY_RE, mode=RegexpMode.SEARCH))
@@ -2018,13 +2015,17 @@ async def night_cmd(m: Message, bot: Bot):
     loop = asyncio.get_running_loop()
     uid, chat = m.from_user.id, m.chat.id
 
-    def on_clip(path, info, login):
-        fire(_night_clip(bot, uid, chat, login, path, info), loop)
+    def on_clip(path, info, login):   # ждём, пока клип встанет в очередь, — иначе папку уберут раньше переноса
+        try:
+            fire(_night_clip(bot, uid, chat, login, path, info), loop).result(timeout=120)
+        except Exception as e:
+            log.warning("night: клип %s не поставлен в очередь: %s", login, e)
 
     def on_event(text):
         fire(bot.send_message(chat, text), loop)
 
-    run = night.NightRun(logins, per, cfg.DATA_DIR / "night", on_clip, on_event, queue.qsize)
+    run = night.NightRun(logins, per, cfg.DATA_DIR / "night", on_clip, on_event,
+                         lambda: queue._unfinished_tasks)   # в очереди + монтируется сейчас
     NIGHT["run"] = run
     run.start()
     await m.answer(f"🌙 Ночной разбор: {', '.join(logins)} — по {per} клипов, по очереди.\n"
@@ -2090,8 +2091,8 @@ VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PR
 
 
 def clip_safety(r: dict, A: dict) -> dict:
-    speech = " ".join(sg.get("text", "") for sg in A.get("segments", [])
-                      if sg.get("end", 0) >= r["start"] and sg.get("start", 0) <= r["end"])
+    speech = " ".join(sg.get("t", "") for sg in A.get("segments", [])
+                      if sg.get("e", 0) >= r["start"] and sg.get("s", 0) <= r["end"])
     return safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
 
 
@@ -2285,44 +2286,11 @@ async def yt_worker(bot: Bot):
             YTQ.task_done()
 
 
-def yt_menu_kb() -> InlineKeyboardMarkup:
-    g = get_global()
-    modes = [InlineKeyboardButton(text=("✅ " if g["yt_mode"] == k else "") + v, callback_data=f"ytset:yt_mode:{k}")
-             for k, v in YT_LABELS.items()]
-    vis = [InlineKeyboardButton(text=("✅ " if g["yt_vis"] == k else "") + v, callback_data=f"ytset:yt_vis:{k}")
-           for k, v in VIS_LABELS.items()]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔑 Войти: FRAGMENT (игры)", callback_data="ytlogin:game")],
-        [InlineKeyboardButton(text="🔑 Войти: Хроногейт (кино)", callback_data="ytlogin:kino")],
-        [InlineKeyboardButton(text="🔎 Проверить вход", callback_data="ytcheck")], modes, vis])
-
-
-def yt_menu_text() -> str:
-    g = get_global()
-    return ("📤 <b>Публикация на YouTube</b>\n"
-            f"Режим: <b>{YT_LABELS[g['yt_mode']]}</b> · видимость: <b>{VIS_LABELS[g['yt_vis']]}</b>\n\n"
-            "Перед загрузкой бот проверяет клип на 18+ (мат и откровенные темы в речи, реакция чата) и сам "
-            "ставит «Возрастное ограничение» и «Не для детей». Откровенный контент сам не публикует — спросит.\n"
-            "Первый раз: «Войти» — на ПК откроется Chrome, войди в Google (через AnyDesk). Один раз."
-            + ("" if ytupload.available() else "\n\n⚠️ На этом сервере нет Playwright — публикация недоступна."))
-
-
 @router.message(Command("youtube"))
 async def youtube_cmd(m: Message):
     """Старое меню заменено общим меню публикации: YouTube (2 канала), TikTok, Instagram — в одном месте."""
     text, markup = ui.pub_view()
     await m.answer(text, reply_markup=markup)
-
-
-@router.callback_query(F.data.startswith("ytset:"))
-async def on_ytset(c: CallbackQuery):
-    _, key, val = c.data.split(":", 2)
-    set_setting(c.from_user.id, key, val)
-    try:
-        await c.message.edit_text(yt_menu_text(), reply_markup=yt_menu_kb())
-    except TelegramBadRequest:
-        pass
-    await c.answer("Сохранено")
 
 
 @router.callback_query(F.data.startswith("ytlogin"))
@@ -2354,12 +2322,6 @@ async def yt_status_lines() -> list[str]:
         out.append(f"{'✅' if ok else '❌'} YouTube {CHAN_ICON[chan]} ({ch['name']}): "
                    + ("подключён" if ok else html.escape(info)))
     return out
-
-
-@router.callback_query(F.data == "ytcheck")
-async def on_ytcheck(c: CallbackQuery):
-    await c.answer("Проверяю…")
-    await c.message.answer("\n".join(await yt_status_lines()))
 
 
 @router.callback_query(F.data.startswith("ytup:"))

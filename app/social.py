@@ -34,17 +34,26 @@ def login_window(key: str, timeout: int = 900, chan: str = "game") -> tuple[bool
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         ctx = _context(p, headless=False, chan=chan)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(SITES[key]["login"], wait_until="domcontentloaded")
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if _has_session(ctx, key):
-                time.sleep(4)
+        try:   # ctx.close() обязателен: только он отпускает блокировку профиля
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(SITES[key]["login"], wait_until="domcontentloaded", timeout=120000)
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                try:
+                    if _has_session(ctx, key):
+                        time.sleep(4)
+                        return True, SITES[key]["name"]
+                except Exception:   # окно закрыли руками
+                    return False, "окно входа закрыто"
+                if not ctx.pages:
+                    return False, "окно входа закрыто"
+                time.sleep(2)
+            return False, "не дождался входа (15 минут)"
+        finally:
+            try:
                 ctx.close()
-                return True, SITES[key]["name"]
-            time.sleep(2)
-        ctx.close()
-        return False, "не дождался входа (15 минут)"
+            except Exception:
+                pass
 
 
 def status(key: str, chan: str = "game") -> bool:

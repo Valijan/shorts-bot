@@ -298,6 +298,9 @@ async def _publish(bot: Bot, cid: str, chat: int):
                                        f"({ytupload.CHANNELS[chan]['name']})…")
     lines, failed, limited = [], [], 0.0
     for p in plats:
+        if p in meta.get("done", []):   # уже вышло в прошлой попытке (бот упал на следующей площадке)
+            lines.append(f"✅ {PLAT_NAMES[p]}: уже опубликовано раньше")
+            continue
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
             continue
@@ -317,6 +320,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
             except Exception as e:
                 log.warning("журнал выложенных клипов: %s", e)
         if res["ok"]:
+            meta["done"] = meta.get("done", []) + [p]   # сразу на диск: после сбоя повтор эту площадку пропустит
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             if res.get("dup"):
                 note += " · уже был на канале (прошлая попытка всё же вышла) — повтор не загружал"
@@ -329,7 +334,10 @@ async def _publish(bot: Bot, cid: str, chat: int):
             limited = res.get("limit") or limited
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(res['error'])}")
             if res.get("shot") and not res.get("limit"):
-                await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
+                try:
+                    await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
+                except Exception as e:
+                    log.warning("снимок ошибки не отправлен: %s", e)
     if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
@@ -564,7 +572,7 @@ async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
     todo = sorted(todo, key=lambda i: -float(i.get("score") or 0))[:5]   # по 5 лучших за нажатие: соцсети не любят пачки
     B.OUTBOX.mkdir(parents=True, exist_ok=True)
     for i in todo:
-        cid = "r" + i["id"]
+        cid = f"r{i['id']}{plat}"   # свой файл на каждую площадку — Instagram и TikTok не затирают друг друга
         shutil.copy(digest.ARCHIVE / i["file"], B.OUTBOX / f"{cid}.mp4")
         tags = B.YT_TAGS.get(i["content"]) or B.YT_TAGS[chan]
         title = (i.get("title") or ("Момент из фильма" if chan == "kino" else "Момент со стрима")).strip()
@@ -764,7 +772,7 @@ def ready_clips() -> list[tuple[str, dict, str]]:
         elif cid in retry:
             state = "retry"
             meta["_when"] = retry[cid]
-        elif meta.get("adult"):
+        elif meta.get("adult") and not meta.get("approved"):   # одобренный 18+ после перезапуска — в публикацию
             state = "adult"
         else:
             state = "wait"
