@@ -271,6 +271,32 @@ def get_camps(uid) -> dict:
     return camps
 
 
+def camp_uids() -> set[int]:
+    """У кого есть свои кампании (ключи camps:<uid> в настройках), кроме гостей."""
+    out = set()
+    for k in load_all():
+        m = re.fullmatch(r"camps:(-?\d+)", k)
+        if m and int(m.group(1)) not in GUESTS:
+            out.add(int(m.group(1)))
+    return out
+
+
+def camps_by_user(owner: int) -> list[tuple[int, str, dict]]:
+    """(uid, id кампании, кампания) по всем пользователям; одинаковый id — один раз, приоритет у владельца."""
+    seen, out = set(), []
+    for u in [owner] + sorted(camp_uids() - {owner}):
+        for cid, c in (get_camps(u) if u == owner else load_all().get(f"camps:{u}") or {}).items():
+            if cid not in seen:
+                seen.add(cid)
+                out.append((u, cid, c))
+    return out
+
+
+def camps_all(owner: int) -> dict:
+    """Кампании всех пользователей и владельца (для замера просмотров). Одинаковый id — берём владельца."""
+    return {cid: c for _, cid, c in camps_by_user(owner)}
+
+
 def save_camps(uid, camps: dict):
     data = load_all()
     data[f"camps:{uid}"] = camps
@@ -1591,7 +1617,7 @@ async def views_snapshots():
         try:
             owner = next(iter(cfg.ALLOWED_USERS), 0) or get_global().get("auto_chat", 0)
             if owner:
-                n = await asyncio.to_thread(earn.snapshot, get_camps(owner))
+                n = await asyncio.to_thread(earn.snapshot, camps_all(owner))
                 log.info("просмотры кампаний: замеров %d", n)
         except Exception:
             log.exception("views snapshot")
@@ -1607,10 +1633,10 @@ async def campfix_auto(bot: Bot):
             owner = next(iter(cfg.ALLOWED_USERS), 0)
             if owner and get_global().get("campfix_auto", "on") == "on":
                 out = []
-                for cid, camp in get_camps(owner).items():
+                for uid, cid, camp in camps_by_user(owner):   # кампании всех, кто нарезает, не только владельца
                     if not (camp.get("tags") or "").strip():
                         continue
-                    r = await _campfix_scan(owner, cid)
+                    r = await _campfix_scan(uid, cid)
                     sel = r["fix"] + r["old"]
                     if not sel:
                         continue
@@ -2169,6 +2195,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
             "content": content, "chan": chan, "key": key}
+    if (st or {}).get("_uid"):   # кто нарезал: кампании при публикации берём из ЕГО настроек
+        meta["uid"] = st["_uid"]
     if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок
         meta["camp"] = eff["camp_id"]
         plats = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}
