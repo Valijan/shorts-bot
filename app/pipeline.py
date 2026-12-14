@@ -266,9 +266,9 @@ def own_label(chan: str) -> str:
 
 def expected_label(st: dict) -> str:
     """Что должно быть написано на видео — то же правило, что в subs.build_ass."""
-    if st.get("content") not in GAMES:
+    if st.get("content") == "movie":   # как в _render: фильмом оформляется только movie, «авто» — как игра
         return st.get("mark_kino") or own_label("kino")
-    if st.get("camp_label"):
+    if st.get("camp_label") and st.get("content") in GAMES:
         return st["camp_label"]
     m = st.get("mark") or ""
     kino = re.sub(r"[\s@_\-.]+", "", (st.get("mark_kino") or "").lower())

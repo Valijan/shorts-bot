@@ -242,8 +242,11 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     if st.get("censor"):
         words = [{**w, "w": censor_word(w["w"])} for w in words]
     if st.get("movie"):
-        lines = [ln for ln in lines if ",Mark," in ln]   # у кино-нарезок нет плашек, только водяной знак
         h = st.get("res_h", 1080)
+        # знак кино-канала — как надпись стримеров («▶ КАНАЛ»), но по центру кадра и полупрозрачный:
+        # не мешает смотреть и не даёт перезалить ролик без нашего знака. Весь ролик, под шапку не прячется
+        lines = [f"Dialogue: 2,{_ts(0)},{_ts(dur)},KinoMark,,0,0,0,,{{\\an5\\pos(540,{h // 2})}}"
+                 f"▶ {_esc(mark.lstrip('@').upper())}"] if mark else []
         bar_h = 0
         if st.get("movie_hook"):   # белая шапка с заголовком сцены сверху — первые ~11 с, как у референса
             txt = no_emoji(st["movie_hook"].replace("*", ""))
@@ -255,9 +258,6 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
                          rf"{{\an7\pos(0,0)\p1}}m 0 0 l 1080 0 l 1080 {bar_h} l 0 {bar_h}{{\p0}}")
             lines.append(f"Dialogue: 6,{_ts(0)},{end},HeadText,,0,0,0,,{fade}"
                          rf"{{\an8\pos(540,22)}}" + r"\N".join(_esc(r) for r in rows))
-            # знак кино-канала в правом верхнем углу — под белой шапкой его не видно: показываем после неё
-            lines = [ln.replace(f"Dialogue: 1,{_ts(0)},", f"Dialogue: 1,{end},", 1) if ",Mark," in ln else ln
-                     for ln in lines]
         if st.get("part_label"):   # маленькая плашка «Часть 2»: под шапкой, а когда шапка ушла — в углу
             lab = _esc(st["part_label"].upper())
             cut = min(dur, HEAD_SECONDS) if bar_h else 0.0
@@ -325,7 +325,6 @@ def _movie_header(st) -> str:
     f = movie_font()
     h = st.get("res_h", 1080)
     size = {"s": 76, "m": 88, "l": 102}.get(st.get("size", "m"), 88)
-    mark_v = 36 if h < 1500 else 170   # знак кино-канала — в правом верхнем углу; на весь экран — ниже иконок Shorts
     return f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -336,7 +335,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
-Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,9,36,36,{mark_v},1
+Style: KinoMark,{f},64,&HA0FFFFFF,&H000000FF,&HC0000000,&HFF000000,-1,0,0,0,100,100,2,0,1,2,0,5,40,40,0,1
 Style: Part,{f},40,&H00FFFFFF,&H000000FF,&H50000000,&H50000000,0,0,0,0,100,100,1,0,3,10,0,7,36,36,36,1
 Style: Head,Arial,20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: HeadText,Arial,56,&H00000000,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,8,40,40,0,1

@@ -1665,6 +1665,20 @@ async def channel_audit(chat: int, uid: int, bot: Bot, limit: int | None):
     await send_long(bot, chat, text, msg)
 
 
+async def shadow_check(chat: int, uid: int, bot: Bot, chan: str):
+    """🕵️ Признаки теневого бана канала: просмотры, поиск, видимость без входа, отметки в Studio."""
+    from . import shadow
+    msg = await bot.send_message(chat, "🕵️ Проверяю канал на теневой бан — пара минут…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    tags = " ".join(c.get("tags", "").split()[0] for c in get_camps(uid).values() if c.get("tags")) if chan == "game" else ""
+    try:
+        text = await asyncio.to_thread(shadow.check, chan, tags, prog)
+    except Exception as e:
+        text = f"🕵️ Проверка не вышла: {html.escape(str(e)[:200])}"
+    await send_long(bot, chat, text, msg)
+
+
 # ---------- 🧹 дубли на каналах ----------
 DUPES: dict[int, dict] = {}   # uid → {"plan": {chan: [группы]}, "ts"}
 
@@ -2504,8 +2518,8 @@ def qa_expect(st: dict, camps: dict) -> dict:
     """Требования к картинке ролика: надпись стримера (или своего канала), без чужих надписей, теги."""
     game = st.get("content") in pipeline.GAMES
     label = pipeline.expected_label(st)
-    others = [c.get("label") or "" for k, c in camps.items() if k != st.get("camp_id")]
-    if game:
+    others = [c.get("label") or "" for k, c in camps.items() if k != st.get("camp_id") or not game]
+    if st.get("content") != "movie":
         forbid = [st.get("mark_kino") or "", pipeline.own_label("kino")] + others
     else:
         forbid = [c.get("label") or "" for c in camps.values()] + [pipeline.own_label("game")]

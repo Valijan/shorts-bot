@@ -356,7 +356,10 @@ async def _publish(bot: Bot, cid: str, chat: int):
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
     if meta.get("expect") and not meta.get("qa_ok") and not meta.get("done"):
         # проверка по требованиям перед выкладкой: надпись стримера/канала на видео, теги, длина, монтаж
-        qr = await asyncio.to_thread(qa.check, f, {**meta["expect"], "title": meta["title"], "desc": meta.get("desc", "")})
+        exp = {**meta["expect"], "title": meta["title"], "desc": meta.get("desc", "")}
+        if meta.get("camp"):   # теги — текущие у стримера (их могли поменять после нарезки)
+            exp["tags"] = tags
+        qr = await asyncio.to_thread(qa.check, f, exp)
         if not qr["ok"]:
             meta.update(approved=False, qa=qr["problems"])
             mf.write_text(json.dumps(meta, ensure_ascii=False))
@@ -365,13 +368,13 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     + "\n\nПерережь или выложи как есть.")
             kbd = kb(B.recut_row(cid), [Btn(text="📤 Выложить всё равно", callback_data=f"ui:qa_ok:{cid}")])
             try:
-                if qr.get("shot"):
-                    await bot.send_photo(chat, BufferedInputFile(qr["shot"], "qa.jpg"), caption=text[:1000],
-                                         reply_markup=kbd)
+                if qr.get("shot") and len(text) <= 1000:
+                    await bot.send_photo(chat, BufferedInputFile(qr["shot"], "qa.jpg"), caption=text, reply_markup=kbd)
                 else:
                     await bot.send_message(chat, text, reply_markup=kbd)
-            except Exception as e:
+            except Exception as e:   # без сообщения клип молча застрял бы — шлём хотя бы текст
                 log.warning("qa msg: %s", e)
+                await bot.send_message(chat, text, reply_markup=kbd)
             return
         meta["qa_ok"] = True
         if not qr.get("ai"):
@@ -614,6 +617,8 @@ def more_view():
         [Btn(text="📤 Куда выкладывать", callback_data="ui:pub"), Btn(text="📊 Статистика", callback_data="ui:stats")],
         [Btn(text="🎨 Настройки нарезки", callback_data="ui:set")],
         [Btn(text="🧪 Самопроверка", callback_data="ui:selftest"), Btn(text="🧪 Проверка YouTube", callback_data="ui:livetest")],
+        [Btn(text="🕵️ 🎮 Теневой бан", callback_data="ui:shadow:game"),
+         Btn(text="🕵️ 🎥 Теневой бан", callback_data="ui:shadow:kino")],
         [Btn(text="🔄 Обновить бота", callback_data="ui:update"), Btn(text="🛑 Остановить", callback_data="ui:stop")],
         [Btn(text="❓ Помощь", callback_data="ui:help")])
 
@@ -1234,6 +1239,10 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
                                                                 if sched_mode() == "even" else ""))
         await show(c, queue_view())
+        return
+    elif act == "shadow":
+        await c.answer("Проверяю")
+        asyncio.create_task(B.shadow_check(c.message.chat.id, uid, bot, parts[2]))
         return
     elif act == "audit":
         if len(parts) < 3:

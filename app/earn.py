@@ -125,11 +125,11 @@ def snapshot(camps: dict, progress=None) -> int:
     return n
 
 
-def channel_shorts(limit: int = 1000) -> list[str]:
-    """Все Shorts игрового канала (id), новые первыми — не только то, что выложил бот."""
+def channel_shorts(limit: int = 1000, chan: str = "game") -> list[str]:
+    """Все Shorts канала (id), новые первыми — не только то, что выложил бот."""
     from yt_dlp import YoutubeDL
     from . import ytupload
-    url = f"https://www.youtube.com/channel/{ytupload.CHANNELS['game']['id']}/shorts"
+    url = f"https://www.youtube.com/channel/{ytupload.CHANNELS[chan]['id']}/shorts"
     with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": limit, "skip_download": True}) as y:
         return [e["id"] for e in (y.extract_info(url, download=False).get("entries") or []) if e.get("id")]
 
