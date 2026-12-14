@@ -286,7 +286,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
         main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
         owner = meta.get("uid") or main
         camp = B.get_camps(owner).get(meta["camp"], {}) if owner else {}
-        if not camp and main and owner != main:   # у него такой кампании нет — как раньше, у владельца
+        if not (camp.get("tags") or "").strip() and main and owner != main:   # нет кампании или тегов — у владельца
             camp = B.get_camps(main).get(meta["camp"], {})
         tags = camp.get("tags", "")
         miss = B.camp_check(meta, {"camp_tags": tags})

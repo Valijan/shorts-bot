@@ -271,30 +271,30 @@ def get_camps(uid) -> dict:
     return camps
 
 
-def pub_uids() -> set[int]:
-    """Кто выкладывал ролики (uid в журнале публикаций) — у каждого свои кампании."""
+def camp_uids() -> set[int]:
+    """У кого есть свои кампании (ключи camps:<uid> в настройках), кроме гостей."""
     out = set()
-    try:
-        for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines():
-            if '"uid"' in ln:
-                try:
-                    u = json.loads(ln).get("uid")
-                except ValueError:
-                    continue
-                if u:
-                    out.add(int(u))
-    except OSError:
-        pass
+    for k in load_all():
+        m = re.fullmatch(r"camps:(-?\d+)", k)
+        if m and int(m.group(1)) not in GUESTS:
+            out.add(int(m.group(1)))
+    return out
+
+
+def camps_by_user(owner: int) -> list[tuple[int, str, dict]]:
+    """(uid, id кампании, кампания) по всем пользователям; одинаковый id — один раз, приоритет у владельца."""
+    seen, out = set(), []
+    for u in [owner] + sorted(camp_uids() - {owner}):
+        for cid, c in (get_camps(u) if u == owner else load_all().get(f"camps:{u}") or {}).items():
+            if cid not in seen:
+                seen.add(cid)
+                out.append((u, cid, c))
     return out
 
 
 def camps_all(owner: int) -> dict:
-    """Кампании всех, кто выкладывал ролики, плюс владельца. Одинаковый id — берём владельца."""
-    camps: dict = {}
-    for u in sorted(pub_uids() - {owner}):
-        camps.update(load_all().get(f"camps:{u}") or {})
-    camps.update(get_camps(owner))
-    return camps
+    """Кампании всех пользователей и владельца (для замера просмотров). Одинаковый id — берём владельца."""
+    return {cid: c for _, cid, c in camps_by_user(owner)}
 
 
 def save_camps(uid, camps: dict):
@@ -1633,10 +1633,10 @@ async def campfix_auto(bot: Bot):
             owner = next(iter(cfg.ALLOWED_USERS), 0)
             if owner and get_global().get("campfix_auto", "on") == "on":
                 out = []
-                for cid, camp in get_camps(owner).items():
+                for uid, cid, camp in camps_by_user(owner):   # кампании всех, кто нарезает, не только владельца
                     if not (camp.get("tags") or "").strip():
                         continue
-                    r = await _campfix_scan(owner, cid)
+                    r = await _campfix_scan(uid, cid)
                     sel = r["fix"] + r["old"]
                     if not sel:
                         continue
