@@ -536,6 +536,8 @@ def _with_detected(st: dict, A: dict) -> dict:
         st = {**st, "content": A["content"]}
     if st.get("content") not in GAMES and st.get("mode") == "game":   # игровой макет фильму не нужен ни при каком раскладе
         st = {**st, "mode": "auto"}
+    if st.get("censor") == "games":   # мат запикиваем в играх и стримах (FRAGMENT), в фильмах — нет
+        st = {**st, "censor": "off" if st.get("content") == "movie" else "on"}
     off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов

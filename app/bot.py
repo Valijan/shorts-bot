@@ -85,7 +85,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "subs": "orig", "mode": "auto", "sub_color": "yellow", "sub_size": "m",
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "mark_kino": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
-            "loop": "auto", "censor": "off", "sub_anim": "pop", "vision": "on",
+            "loop": "auto", "censor": "games", "sub_anim": "pop", "vision": "on",
             "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
@@ -116,7 +116,7 @@ OPTIONS = {
     "teaser": [("Авто (игры)", "auto"), ("🎯 Всегда", "on"), ("Выкл", "off")],
     "pbar": [("Авто (игры)", "auto"), ("▬ Всегда", "on"), ("Выкл", "off")],
     "loop": [("Авто (игры)", "auto"), ("🔁 Всегда", "on"), ("Выкл", "off")],
-    "censor": [("Без цензуры", "off"), ("🤐 Запикивать мат", "on")],
+    "censor": [("🎮 Только игры и стримы", "games"), ("🤐 Везде", "on"), ("Без цензуры", "off")],
     "sub_anim": [("💥 Выпрыгивают", "pop"), ("Без анимации", "none")],
     "vision": [("👁 ИИ видит килы", "on"), ("Выкл", "off")],
     "asr": [("⚡ Быстро: только яркие места", "fast"), ("Всё видео (медленно)", "full")],
@@ -1686,6 +1686,19 @@ async def _safe_edit(msg, text):
 @router.message(Command("selftest"))
 async def selftest_cmd(m: Message, bot: Bot):
     asyncio.create_task(run_selftest(bot, m.chat.id, m.from_user.id))
+
+
+def _migrate_censor():
+    """Один раз: запикивание мата — для игр и стримов (фильмы без него). Кто раньше стоял на «выкл»
+    по умолчанию — переводим; дальше выбор в ⚙️ «Оформление» не трогаем."""
+    data = load_all()
+    if data.get("_global", {}).get("censor_games_v1"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("censor", "off") == "off":
+            v["censor"] = "games"
+    data.setdefault("_global", {})["censor_games_v1"] = True
+    store.write_json(SETTINGS_FILE, data)
 
 
 def _migrate_camps():
@@ -3661,6 +3674,7 @@ async def main():
     asyncio.create_task(views_snapshots())
     asyncio.create_task(campfix_auto(bot))
     _migrate_camps()
+    _migrate_censor()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
