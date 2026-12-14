@@ -220,10 +220,12 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     for a, b, text in labels or []:
         lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Title,,0,0,0,,{_esc(text)}")
     camp = st.get("camp")
-    own = st.get("mark") or ""
-    if re.match(r"^\s*(kino|кино)\b", own, re.I):   # знак кино-канала на стриме не ставим
-        own = ""
-    mark = camp or own or ("" if st.get("_guest") else cfg.WATERMARK)   # гостю — без ника владельца
+    norm = lambda x: re.sub(r"[\s@_\-.]+", "", (x or "").lower())
+    kino = norm(st.get("mark_kino"))
+
+    def game_mark(x):   # знак кино-канала на стриме не ставим — ни с приставкой kino, ни совпадающий с ним
+        return "" if not x or re.match(r"^\s*(kino|кино)\b", x, re.I) or (kino and norm(x) == kino) else x
+    mark = camp or game_mark(st.get("mark")) or ("" if st.get("_guest") else game_mark(cfg.WATERMARK))
     if st.get("movie"):   # фильм: только знак кино-канала (/watermark kino), без ника стримера и WATERMARK из .env
         camp, mark = "", st.get("mark") or ""
     if mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой

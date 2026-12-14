@@ -264,7 +264,7 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
     t = st.get("title", "hook")
     style = {"color": st.get("sub_color", "yellow"), "size": st.get("sub_size", "m"),
              "pos": st.get("sub_pos", "bottom"), "title": t if t in ("on", "off", "hook") else "hook",
-             "mark": st.get("mark", ""), "words": 1 if one else 3,
+             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
              "camp": st.get("camp_label", "")}
     if lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
@@ -565,7 +565,16 @@ def _with_detected(st: dict, A: dict) -> dict:
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
                         st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
         if hay.strip():
-            hit = next((cid for cid, c in camps.items() if _nick_in(_camp_nick(c), hay)), "")
+            # сначала то, что точно про автора: канал, эфир, ник на экране; потом название и имя файла.
+            # Два стримера в одном месте («Smetanduck vs Oneshot») — не угадываем, без кампании
+            hit = ""
+            for part in ((A.get("src_owner", ""), st.get("_src_name", ""), A.get("screen_nick", "")),
+                         (A.get("src_title", ""), st.get("_src_file", ""))):
+                h = " ".join(part).lower()
+                found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h)]
+                if found:
+                    hit = found[0] if len(found) == 1 else ""
+                    break
             c = camps.get(hit)
             st = {**st, **off} if not c else {**st, "camp_id": hit, "camp_label": c.get("label", ""),
                                               "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),

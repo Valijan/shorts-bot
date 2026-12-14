@@ -51,7 +51,8 @@ def make(src: Path, info: dict, t: float, x: float, y: float, text: str, out: Pa
         cx = int(min(max(x * info["w"] - cw / 2, ax), ax + aw - cw))
         cy = int(min(max(y * info["h"] - ch * 0.30, ay), ay + max(0, int(ah * keep) - ch)))
         from . import delogo
-        vf = [*(delogo.vf(logos).split(",")[:-1]), f"crop={cw}:{ch}:{cx}:{cy}",   # чужой логотип — до обрезки f"scale={W}:{H}:flags=lanczos",
+        # чужой логотип замазываем до обрезки (рамки — в координатах исходника)
+        vf = [*(delogo.vf(logos).split(",")[:-1]), f"crop={cw}:{ch}:{cx}:{cy}", f"scale={W}:{H}:flags=lanczos",
               "eq=contrast=1.12:saturation=1.15:gamma=1.03", "unsharp=5:5:0.8:5:5:0",
               # затемнение снизу под текст: две полупрозрачные полосы — мягкий переход
               f"drawbox=x=0:y={int(H * 0.55)}:w={W}:h={int(H * 0.45)}:color=black@0.25:t=fill",

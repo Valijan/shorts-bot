@@ -2576,31 +2576,38 @@ def _yt_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
-async def replace_old(bot: Bot, chat: int, rep: dict):
-    """Перерезка: удалить с канала старый ролик (неправильный ник/знак) и забыть его ключ — иначе новый
-    клип того же куска бот счёл бы повтором и не выложил."""
+def forget_old(rep: dict):
+    """Перерезка: забыть ключ старого клипа (иначе новый того же куска счёлся бы повтором) и убрать старый
+    из «исходящих» и очереди, если он ещё не вышел. С канала ничего не удаляет."""
     key = rep.get("key")
-    if key:
-        store.update_json(PUB_KEYS, lambda d: {k: v for k, v in (d or {}).items() if k != key}, {},
-                          ensure_ascii=False)
-        # старый клип ещё не вышел — убираем из «исходящих» и очереди, иначе вместо нового выйдет он
-        olds = [mf.stem for mf in OUTBOX.glob("*.json") if (store.read_json(mf, {}) or {}).get("key") == key] \
-            if OUTBOX.exists() else []
-        if olds:
-            ui._q_save([x for x in ui._q() if x[0] not in olds])
-            for o in olds:
-                for ext in ("mp4", "json", "jpg"):
-                    (OUTBOX / f"{o}.{ext}").unlink(missing_ok=True)
+    if not key:
+        return
+    store.update_json(PUB_KEYS, lambda d: {k: v for k, v in (d or {}).items() if k != key}, {}, ensure_ascii=False)
+    olds = [mf.stem for mf in OUTBOX.glob("*.json") if (store.read_json(mf, {}) or {}).get("key") == key] \
+        if OUTBOX.exists() else []
+    if olds:
+        ui._q_save([x for x in ui._q() if x[0] not in olds])
+        for o in olds:
+            for ext in ("mp4", "json", "jpg"):
+                (OUTBOX / f"{o}.{ext}").unlink(missing_ok=True)
+
+
+async def delete_old_video(bot: Bot, chat: int, rep: dict):
+    """Старый ролик с неправильным знаком — с канала долой. Зовётся только после того, как новый вышел."""
     vid = rep.get("vid")
     if not vid:
         return
-    res = await asyncio.to_thread(ytupload.delete_videos, [vid], rep.get("chan") or "game", None,
-                                  "перерезка: неправильный знак")
-    if vid in res.get("done", []):
-        await bot.send_message(chat, "🗑 Старый ролик с неправильным знаком удалён с канала — новый встанет в очередь.",
+    try:
+        res = await asyncio.to_thread(ytupload.delete_videos, [vid], rep.get("chan") or "game", None,
+                                      "перерезка: неправильный знак")
+        ok, why = vid in res.get("done", []), str(res.get("failed", {}).get(vid, ""))
+    except Exception as e:
+        ok, why = False, str(e)
+    if ok:
+        await bot.send_message(chat, "🗑 Старый ролик с неправильным знаком удалён — вместо него уже вышел исправленный.",
                                disable_notification=True)
     else:
-        await bot.send_message(chat, f"⚠️ Старый ролик удалить не вышло ({html.escape(str(res.get('failed', {}).get(vid, '')))[:120]}). "
+        await bot.send_message(chat, f"⚠️ Старый ролик удалить не вышло ({html.escape(why[:120])}). "
                                f"Удали вручную в Studio: https://youtube.com/shorts/{vid}")
 
 
@@ -2628,15 +2635,17 @@ async def on_recut(c: CallbackQuery):
         await c.answer()
         rows = [[B_(text=f"💰 {cc['name']}", callback_data=f"recut:{cid}:{kind}:{k}")] for k, cc in camps.items()]
         rows.append([B_(text="Без стримера — мой ник", callback_data=f"recut:{cid}:{kind}:-")])
-        return await c.message.edit_text("🔁 Чей это стрим? От этого ник на видео и теги.",
-                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        kbd = InlineKeyboardMarkup(inline_keyboard=rows)
+        if c.message.text:   # наше меню «как перерезать» — правим его
+            return await c.message.edit_text("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
+        return await c.message.answer("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
     over = {"content": kind, "content_lock": 1}
     if kind in pipeline.GAMES:
         over["camp_force"] = arg if arg in camps else "-"
     key = meta.get("key") or ""
     km = re.search(r"\|(\d+)\|(\d+)$", key)
     if km and int(km.group(2)) > int(km.group(1)):   # только этот кусок, а не всё видео заново
-        over.update(ranges=[[float(km.group(1)), float(km.group(2))]], clips=1)
+        over.update(ranges=[[float(km.group(1)), float(km.group(2))]], clips=1, pick="best")
     vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
     if vid or key:
         over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
@@ -3646,13 +3655,23 @@ async def worker(bot: Bot):
                 return await send_test_clip(bot, chat, r, st, A, job)
             st = pipeline._with_detected(st, A)   # кампания только на клипах своего стримера
             rep = (job.get("over") or {}).get("_replace")
-            if rep and not job.get("_replaced"):   # перерезка: старый ролик с неправильным знаком — долой
+            if rep and not job.get("_replaced"):   # перерезка: старый клип — не повтор, его место займёт новый
                 job["_replaced"] = True
-                jobs_sync()   # после перезапуска второй раз не удаляем
-                await replace_old(bot, chat, rep)
+                jobs_sync()
+                await asyncio.to_thread(forget_old, rep)
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
+            if rep and rep.get("vid") and job.get("_replaced") is True:
+                job["_replaced"] = "done"
+                if yt:   # старый ролик удалим, когда новый выйдет на YouTube (ui.publish), не раньше
+                    mf = OUTBOX / f"{yt['id']}.json"
+                    meta = store.read_json(mf, {}) or {}
+                    meta["replace"] = rep
+                    mf.write_text(json.dumps(meta, ensure_ascii=False))
+                else:
+                    await bot.send_message(chat, "ℹ️ Публикация выключена — старый ролик на канале не трогаю. "
+                                                 f"Удалить вручную: https://youtube.com/shorts/{rep['vid']}")
             kb = None
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
@@ -3710,6 +3729,10 @@ async def worker(bot: Bot):
                     except OSError:
                         pass
                 else:
+                    ban = film_banned(job.get("file_name", ""))   # фильм файлом — тот же запрет, что и по ссылке
+                    if ban:
+                        raise RuntimeError(f"«{ban}» в списке /banfilm — на него была блокировка Content ID, "
+                                           "не режу, чтобы не ловить новые заявки и страйк.")
                     tg_file = await bot.get_file(job["file_id"])
                     if LOCAL and os.path.isabs(tg_file.file_path) and os.path.exists(tg_file.file_path):
                         src = local_src = Path(tg_file.file_path)  # файл уже на диске сервера

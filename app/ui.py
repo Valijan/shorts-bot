@@ -380,6 +380,9 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 B.note_published(meta.get("key", ""), res.get("url", ""))
             except Exception as e:
                 log.warning("журнал выложенных клипов: %s", e)
+        if res["ok"] and p == "yt" and meta.get("replace") and not res.get("dup"):
+            # перерезка: исправленный вышел — теперь убираем старый ролик с неправильным знаком
+            asyncio.create_task(B.delete_old_video(bot, chat, meta.pop("replace")))
         if res["ok"]:
             meta["done"] = meta.get("done", []) + [p]   # сразу на диск: после сбоя повтор эту площадку пропустит
             mf.write_text(json.dumps(meta, ensure_ascii=False))
