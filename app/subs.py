@@ -225,7 +225,9 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
 
     def game_mark(x):   # знак кино-канала на стриме не ставим — ни с приставкой kino, ни совпадающий с ним
         return "" if not x or re.match(r"^\s*(kino|кино)\b", x, re.I) or (kino and norm(x) == kino) else x
-    mark = camp or game_mark(st.get("mark")) or ("" if st.get("_guest") else game_mark(cfg.WATERMARK))
+    # на видео всегда либо стример, либо твой канал: без ника — название игрового канала
+    mark = camp or game_mark(st.get("mark")) or ("" if st.get("_guest") else
+                                                  game_mark(cfg.WATERMARK) or st.get("own_chan", ""))
     if st.get("movie"):   # фильм: только знак кино-канала (/watermark kino), без ника стримера и WATERMARK из .env
         camp, mark = "", st.get("mark") or ""
     if mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой

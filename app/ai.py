@@ -1089,6 +1089,36 @@ def streamer_on_screen(src, dur: float, nicks: list[str]) -> str:
     return next((n for n in nicks if n.lower() == got), "")
 
 
+def read_frames(imgs: list[bytes]) -> dict:
+    """Что на кадрах Shorts-ролика: все надписи-оверлеи (ники, каналы, водяные знаки — не субтитры речи и
+    не интерфейс игры) и что это за видео. {"labels": [...], "kind": "game"|"film"|"other", "notes": "..."}.
+    Пустой dict — ИИ недоступен."""
+    import base64
+    if not cfg.LLM_ON:
+        return {}
+    blocks = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                           "data": base64.b64encode(b).decode()}} for b in imgs if b]
+    if not blocks:
+        return {}
+    blocks.append({"type": "text", "text": (
+        "Это кадры одного вертикального ролика (Shorts). Выпиши дословно ВСЕ надписи-подписи поверх видео: "
+        "ник стримера, название канала, Twitch/YouTube-ник, водяной знак, плашку под веб-камерой. "
+        "НЕ выписывай субтитры речи, заголовок-крючок, интерфейс игры и ники игроков над героями.\n"
+        "kind: game — игра или стрим игры, film — фильм или сериал, other — другое.\n"
+        "notes — коротко, если видно явную проблему монтажа: чёрный экран, картинка обрезана, лицо "
+        "закрыто надписью, надписи налезают друг на друга. Иначе пусто.\n"
+        'Ответь ТОЛЬКО JSON: {"labels": ["..."], "kind": "game|film|other", "notes": ""}')})
+    try:
+        d = _json(llm(blocks, 300)) or {}
+    except Exception as e:
+        log.warning("read_frames: %s", e)
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {"labels": [str(x)[:80] for x in d.get("labels") or [] if str(x).strip()][:8],
+            "kind": str(d.get("kind") or "other"), "notes": str(d.get("notes") or "")[:200]}
+
+
 def offtopic(items: list[dict], progress=None) -> tuple[dict, bool]:
     """Ролики игрового канала, которые не подходят ему по теме: {id: что это}, смотрел ли ИИ.
     Сначала название (фильм/сериал — сразу мимо, MLBB/PUBG — подходит), остальное — ИИ по обложкам

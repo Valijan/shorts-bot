@@ -1634,6 +1634,37 @@ async def _earnings(chat: int, uid: int, bot: Bot):
                                InlineKeyboardButton(text="🧹 Дубли", callback_data="dup:scan")]]))
 
 
+async def send_long(bot: Bot, chat: int, text: str, first=None):
+    """Длинный HTML-отчёт — несколькими сообщениями, режем по строкам (не посреди тега)."""
+    parts, cur = [], ""
+    for ln in text.split("\n"):
+        if len(cur) + len(ln) + 1 > 3900 and cur:
+            parts.append(cur)
+            cur = ""
+        cur += ln + "\n"
+    parts.append(cur or "—")
+    if first is not None:
+        await _safe_edit(first, parts[0])
+        parts = parts[1:]
+    for p in parts:
+        await bot.send_message(chat, p, disable_web_page_preview=True)
+
+
+async def channel_audit(chat: int, uid: int, bot: Bot, limit: int | None):
+    """🔎 Проверить канал: теги стримеров и надписи на видео у уже выложенных Shorts."""
+    from . import qa
+    msg = await bot.send_message(chat, "🔎 Проверяю канал: открываю ролики и читаю надписи на кадрах…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    st = get_settings(uid)
+    own = pipeline.expected_label({"content": "mlbb", "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", "")})
+    try:
+        text = await asyncio.to_thread(qa.audit_channel, get_camps(uid), limit, prog, own)
+    except Exception as e:
+        text = f"🔎 Проверка не вышла: {html.escape(str(e)[:200])}"
+    await send_long(bot, chat, text, msg)
+
+
 # ---------- 🧹 дубли на каналах ----------
 DUPES: dict[int, dict] = {}   # uid → {"plan": {chan: [группы]}, "ts"}
 
@@ -2469,6 +2500,19 @@ def note_published(key: str, url: str):
     store.update_json(PUB_KEYS, add, {}, ensure_ascii=False)
 
 
+def qa_expect(st: dict, camps: dict) -> dict:
+    """Требования к картинке ролика: надпись стримера (или своего канала), без чужих надписей, теги."""
+    game = st.get("content") in pipeline.GAMES
+    label = pipeline.expected_label(st)
+    others = [c.get("label") or "" for k, c in camps.items() if k != st.get("camp_id")]
+    if game:
+        forbid = [st.get("mark_kino") or "", pipeline.own_label("kino")] + others
+    else:
+        forbid = [c.get("label") or "" for c in camps.values()] + [pipeline.own_label("game")]
+    return {"content": st.get("content", ""), "label": label, "forbid": [f for f in forbid if f and f != label],
+            "tags": st.get("camp_tags", "") if game and st.get("camp_id") else ""}
+
+
 def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     """Кладёт клип в «исходящие» для YouTube: название, описание, проверка 18+.
     Тот же клип того же видео второй раз в исходящие не кладём (иначе после перезапуска — дубль)."""
@@ -2528,6 +2572,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             meta["only"] = allow
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
+    if st is not None:   # что должно и чего не должно быть на видео — для проверки перед выкладкой (qa)
+        meta["expect"] = qa_expect({**eff, "content": content}, eff.get("_camps") or st.get("_camps") or {})
     if A.get("src_url"):
         meta["src_url"] = A["src_url"]
     elif A.get("src_tg"):

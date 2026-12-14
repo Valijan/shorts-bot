@@ -21,12 +21,12 @@ from types import SimpleNamespace
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, KeyboardButton,
+from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, KeyboardButton,
                            Message, ReplyKeyboardMarkup)
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, social, srccache, ytupload
+from . import digest, live, pubsched, qa, social, srccache, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -354,6 +354,29 @@ async def _publish(bot: Bot, cid: str, chat: int):
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
+    if meta.get("expect") and not meta.get("qa_ok") and not meta.get("done"):
+        # проверка по требованиям перед выкладкой: надпись стримера/канала на видео, теги, длина, монтаж
+        qr = await asyncio.to_thread(qa.check, f, {**meta["expect"], "title": meta["title"], "desc": meta.get("desc", "")})
+        if not qr["ok"]:
+            meta.update(approved=False, qa=qr["problems"])
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
+            text = (f"🛑 <b>Не выложил «{html.escape(meta['title'][:60])}»</b> — не прошёл проверку:\n"
+                    + "\n".join(f"• {html.escape(p)}" for p in qr["problems"])
+                    + "\n\nПерережь или выложи как есть.")
+            kbd = kb(B.recut_row(cid), [Btn(text="📤 Выложить всё равно", callback_data=f"ui:qa_ok:{cid}")])
+            try:
+                if qr.get("shot"):
+                    await bot.send_photo(chat, BufferedInputFile(qr["shot"], "qa.jpg"), caption=text[:1000],
+                                         reply_markup=kbd)
+                else:
+                    await bot.send_message(chat, text, reply_markup=kbd)
+            except Exception as e:
+                log.warning("qa msg: %s", e)
+            return
+        meta["qa_ok"] = True
+        if not qr.get("ai"):
+            meta["qa_note"] = "надписи на видео не проверены — ИИ недоступен"
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
     names = ", ".join(PLAT_NAMES[p] for p in plats)
     msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
                                        f"({ytupload.CHANNELS[chan]['name']})…",
@@ -581,6 +604,7 @@ def money_view(uid: int):
         [Btn(text="💵 Посчитать заработок", callback_data="ui:earn")],
         [Btn(text="🏷 Проверить теги", callback_data="ui:campfix"),
          Btn(text="🧹 Дубли", callback_data="dup:scan")],
+        [Btn(text="🔎 Проверить канал: теги и надписи", callback_data="ui:audit")],
         [Btn(text="💰 Стримеры и условия", callback_data="ui:camps")])
 
 
@@ -1210,6 +1234,31 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
                                                                 if sched_mode() == "even" else ""))
         await show(c, queue_view())
+        return
+    elif act == "audit":
+        if len(parts) < 3:
+            return await show(c, ("🔎 <b>Проверка канала</b>\n\nБот откроет ролики игрового канала, проверит теги "
+                                  "стримера в названии и описании и прочитает надпись на видео (ник стримера или твой "
+                                  "канал). Каждый ролик — запрос к ИИ, около 20 с.",
+                                  kb([Btn(text="Последние 30", callback_data="ui:audit:30"),
+                                      Btn(text="Все", callback_data="ui:audit:all")], [back("money")])))
+        await c.answer("Запускаю проверку")
+        asyncio.create_task(B.channel_audit(c.message.chat.id, uid, bot, None if parts[2] == "all" else int(parts[2])))
+        return
+    elif act == "qa_ok":   # владелец посмотрел и решил: выложить, хоть проверка и нашла замечания
+        cid = parts[2]
+        mf = B.OUTBOX / f"{cid}.json"
+        meta = store.read_json(mf, {}) or {}
+        if not meta:
+            return await c.answer("Клип уже удалён", show_alert=True)
+        meta["qa_ok"] = True
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
+        await c.answer("Поставил в очередь на выкладку")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         return
     elif act == "q_next":   # выпустить следующий ролик канала вне очереди; дальше — через обычный промежуток
         ch = parts[2]

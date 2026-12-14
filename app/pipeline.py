@@ -258,13 +258,33 @@ def _use_llm():
     return cfg.LLM_ON
 
 
+def own_label(chan: str) -> str:
+    """Надпись своего канала, если ник не задан: на видео всегда должен быть либо стример, либо твой канал."""
+    from . import ytupload
+    return "@" + re.sub(r"\s+", "", ytupload.CHANNELS.get(chan, ytupload.CHANNELS["game"])["name"])
+
+
+def expected_label(st: dict) -> str:
+    """Что должно быть написано на видео — то же правило, что в subs.build_ass."""
+    if st.get("content") not in GAMES:
+        return st.get("mark_kino") or own_label("kino")
+    if st.get("camp_label"):
+        return st["camp_label"]
+    m = st.get("mark") or ""
+    kino = re.sub(r"[\s@_\-.]+", "", (st.get("mark_kino") or "").lower())
+    if not m or re.match(r"^\s*(kino|кино)\b", m, re.I) or (kino and re.sub(r"[\s@_\-.]+", "", m.lower()) == kino):
+        m = cfg.WATERMARK or own_label("game")
+    return m
+
+
 def style_of(st: dict, lay: dict | None = None) -> dict:
     words = st.get("sub_words", "auto")
     one = words == "1" or (words == "auto" and st.get("content") in GAMES)
     t = st.get("title", "hook")
     style = {"color": st.get("sub_color", "yellow"), "size": st.get("sub_size", "m"),
              "pos": st.get("sub_pos", "bottom"), "title": t if t in ("on", "off", "hook") else "hook",
-             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "words": 1 if one else 3,
+             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "own_chan": own_label("game"),
+             "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
              "camp": st.get("camp_label", "")}
     if lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
@@ -829,7 +849,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
             style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
                          part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
-                         mark=st.get("mark_kino", ""), camp="")
+                         mark=st.get("mark_kino") or own_label("kino"), camp="")
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
                        style=style, labels=c.get("labels"))
