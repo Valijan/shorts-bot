@@ -21,3 +21,19 @@ def test_kino_mark_not_on_stream(tmp_path):
     st = pipeline.style_of({"mark": "kino ChronogateTV"}, None)
     subs.build_ass(tmp_path / "a.ass", segs, 0, 3, "", True, style={**st, "_guest": True})
     assert "Chronogate" not in (tmp_path / "a.ass").read_text(encoding="utf-8")
+
+
+def test_recut_forced_streamer_and_none():
+    st = {"content": "mlbb", "content_lock": 1, "_camps": CAMPS, "camp_force": "smetanduck"}
+    out = pipeline._with_detected(st, {"content": "mlbb", "src_title": "Oneshot стрим"})
+    assert out["camp_id"] == "smetanduck"          # владелец сказал — так и есть, даже если в названии другой
+    out = pipeline._with_detected({**st, "camp_force": "-", "camp_id": "oneshot", "camp_label": "x"},
+                                  {"content": "mlbb", "src_title": "Oneshot стрим"})
+    assert not out.get("camp_id") and not out.get("camp_label")
+
+
+def test_recut_film_never_gets_campaign():
+    st = {"content": "movie", "content_lock": 1, "_camps": CAMPS, "camp_force": "smetanduck",
+          "camp_label": "TWITCH: Smetanduck", "camp_id": "smetanduck"}
+    out = pipeline._with_detected(st, {"content": "movie"})
+    assert not out.get("camp_label")

@@ -55,7 +55,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced")
 
 
 def jobs_sync():
@@ -2555,11 +2555,10 @@ def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
 
 
 def recut_row(cid: str) -> list:
-    return [InlineKeyboardButton(text="🔁 Перерезать: 🎥 как фильм", callback_data=f"recut:{cid}:movie"),
-            InlineKeyboardButton(text="🎮 как игру", callback_data=f"recut:{cid}:mlbb")]
+    return [InlineKeyboardButton(text="🔁 Перерезать", callback_data=f"recut:{cid}:menu")]
 
 
-def recut_only_kb(A: dict, title: str) -> InlineKeyboardMarkup | None:
+def recut_only_kb(A: dict, title: str, key: str = "") -> InlineKeyboardMarkup | None:
     """Кнопка «Перерезать» под клипом, когда кнопок YouTube нет (публикация выключена или «сразу»)."""
     if A.get("src_url"):
         info = {"src_url": A["src_url"]}
@@ -2568,13 +2567,48 @@ def recut_only_kb(A: dict, title: str) -> InlineKeyboardMarkup | None:
     else:
         return None
     rid = uuid.uuid4().hex[:10]
-    srccache.save_recut(rid, {**info, "title": title[:60]})
+    srccache.save_recut(rid, {**info, "title": title[:60], "key": key})
     return InlineKeyboardMarkup(inline_keyboard=[recut_row(rid)])
+
+
+def _yt_id(url: str) -> str:
+    m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{11})", url or "")
+    return m.group(1) if m else ""
+
+
+async def replace_old(bot: Bot, chat: int, rep: dict):
+    """Перерезка: удалить с канала старый ролик (неправильный ник/знак) и забыть его ключ — иначе новый
+    клип того же куска бот счёл бы повтором и не выложил."""
+    key = rep.get("key")
+    if key:
+        store.update_json(PUB_KEYS, lambda d: {k: v for k, v in (d or {}).items() if k != key}, {},
+                          ensure_ascii=False)
+        # старый клип ещё не вышел — убираем из «исходящих» и очереди, иначе вместо нового выйдет он
+        olds = [mf.stem for mf in OUTBOX.glob("*.json") if (store.read_json(mf, {}) or {}).get("key") == key] \
+            if OUTBOX.exists() else []
+        if olds:
+            ui._q_save([x for x in ui._q() if x[0] not in olds])
+            for o in olds:
+                for ext in ("mp4", "json", "jpg"):
+                    (OUTBOX / f"{o}.{ext}").unlink(missing_ok=True)
+    vid = rep.get("vid")
+    if not vid:
+        return
+    res = await asyncio.to_thread(ytupload.delete_videos, [vid], rep.get("chan") or "game", None,
+                                  "перерезка: неправильный знак")
+    if vid in res.get("done", []):
+        await bot.send_message(chat, "🗑 Старый ролик с неправильным знаком удалён с канала — новый встанет в очередь.",
+                               disable_notification=True)
+    else:
+        await bot.send_message(chat, f"⚠️ Старый ролик удалить не вышло ({html.escape(str(res.get('failed', {}).get(vid, '')))[:120]}). "
+                               f"Удали вручную в Studio: https://youtube.com/shorts/{vid}")
 
 
 @router.callback_query(F.data.startswith("recut:"))
 async def on_recut(c: CallbackQuery):
-    _, cid, kind = c.data.split(":", 2)
+    parts = c.data.split(":")
+    cid, kind = parts[1], parts[2]
+    arg = parts[3] if len(parts) > 3 else ""
     try:
         meta = json.loads((OUTBOX / f"{cid}.json").read_text())
     except (OSError, ValueError):
@@ -2582,14 +2616,39 @@ async def on_recut(c: CallbackQuery):
     url, tg = meta.get("src_url"), meta.get("src_tg")
     if not (url or tg):
         return await c.answer("Ссылка на исходник не сохранилась — пришли её заново.", show_alert=True)
+    uid = c.from_user.id
+    B_ = InlineKeyboardButton
+    if kind == "menu":   # шаг 1: игра или фильм
+        await c.answer()
+        return await c.message.answer("🔁 Как перерезать этот клип?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [B_(text="🎮 Игра / стрим", callback_data=f"recut:{cid}:mlbb:?"),
+             B_(text="🎥 Фильм", callback_data=f"recut:{cid}:movie:-")]]))
+    camps = {} if is_guest(uid) else get_camps(uid)
+    if kind in pipeline.GAMES and arg in ("", "?") and camps:   # шаг 2: чей стрим — от этого ник и теги
+        await c.answer()
+        rows = [[B_(text=f"💰 {cc['name']}", callback_data=f"recut:{cid}:{kind}:{k}")] for k, cc in camps.items()]
+        rows.append([B_(text="Без стримера — мой ник", callback_data=f"recut:{cid}:{kind}:-")])
+        return await c.message.edit_text("🔁 Чей это стрим? От этого ник на видео и теги.",
+                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     over = {"content": kind, "content_lock": 1}
+    if kind in pipeline.GAMES:
+        over["camp_force"] = arg if arg in camps else "-"
+    key = meta.get("key") or ""
+    km = re.search(r"\|(\d+)\|(\d+)$", key)
+    if km and int(km.group(2)) > int(km.group(1)):   # только этот кусок, а не всё видео заново
+        over.update(ranges=[[float(km.group(1)), float(km.group(2))]], clips=1)
+    vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
+    if vid or key:
+        over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
     what = url or meta.get("src_name") or "видеофайл"
     cached = srccache.lookup(src_key(url) if url else srccache.key_for("tg", tg))
-    status = await c.message.answer(f"⏳ Перережу {'как фильм' if kind == 'movie' else 'как игру'}"
-                                    f"{' (видео уже на ПК, качать не буду)' if cached else ''}: "
+    who = ("как фильм" if kind == "movie" else "как игру" +
+           (f" ({camps[arg]['name']})" if arg in camps else " (без стримера)"))
+    status = await c.message.answer(f"⏳ Перережу {who}{' (видео уже на ПК, качать не буду)' if cached else ''}"
+                                    f"{' — старый ролик удалю с канала' if vid else ''}: "
                                     f"{html.escape(what[:60])}", disable_web_page_preview=True)
     job = {"type": "new", "label": meta.get("title", what)[:40], "over": over,
-           "chat_id": c.message.chat.id, "uid": c.from_user.id, "status_id": status.message_id,
+           "chat_id": c.message.chat.id, "uid": uid, "status_id": status.message_id,
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     if url:
         job.update(src="url", url=url)
@@ -3586,6 +3645,11 @@ async def worker(bot: Bot):
             if st.get("_test"):
                 return await send_test_clip(bot, chat, r, st, A, job)
             st = pipeline._with_detected(st, A)   # кампания только на клипах своего стримера
+            rep = (job.get("over") or {}).get("_replace")
+            if rep and not job.get("_replaced"):   # перерезка: старый ролик с неправильным знаком — долой
+                job["_replaced"] = True
+                jobs_sync()   # после перезапуска второй раз не удаляем
+                await replace_old(bot, chat, rep)
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
@@ -3593,7 +3657,7 @@ async def worker(bot: Bot):
             if yt and (yt["mode"] == "button" or yt["block"]):
                 kb = yt_kb(yt["id"], yt["adult"])
             elif not guest_clip and not st.get("_src_name"):   # эфиры не перерезаем: там кусок, а не видео
-                kb = recut_only_kb(A, r.get("title") or r.get("text") or "")
+                kb = recut_only_kb(A, r.get("title") or r.get("text") or "", clip_key(r, A, st))
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
                                  duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,

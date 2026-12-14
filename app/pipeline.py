@@ -553,7 +553,13 @@ def _with_detected(st: dict, A: dict) -> dict:
     if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов
     camps = st.get("_camps") or {}
-    if camps and st.get("content") in GAMES:
+    forced = st.get("camp_force")   # перерезка: владелец сам сказал, чей стрим («-» — ничей)
+    if forced and st.get("content") in GAMES:
+        c = camps.get(forced)
+        st = {**st, **off} if not c else {**st, "camp_id": forced, "camp_label": c.get("label", ""),
+                                          "camp_tags": c.get("tags", ""), "camp_min": int(c.get("min_len") or 0),
+                                          "camp_req": c.get("req") or {}}
+    elif camps and st.get("content") in GAMES:
         # несколько стримеров: кампанию выбираем по тому, чей это стрим, а не «включённую» —
         # иначе стрим Oneshot выходил бы с ником и тегами Smetanduck
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
@@ -583,7 +589,7 @@ def _with_detected(st: dict, A: dict) -> dict:
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
                         st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
-        if nick and hay.strip() and not _nick_in(nick, hay):
+        if nick and hay.strip() and not _nick_in(nick, hay) and not forced:
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
             return {**st, **off}

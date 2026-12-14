@@ -26,7 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton as B
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, social, ytupload
+from . import digest, live, pubsched, social, srccache, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -429,6 +429,13 @@ async def _publish(bot: Bot, cid: str, chat: int):
         await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — после подтверждения повтори кнопкой.",
                             reply_markup=markup)
     else:
+        # кнопка «🔁 Перерезать» под клипом должна работать и после выхода: исходник и ссылка на ролик
+        yt_url = next((ln.split(": ", 1)[1].split(" ")[0] for ln in lines if ln.startswith("✅ YouTube: http")), "")
+        try:
+            srccache.save_recut(cid, {k: meta.get(k) for k in ("src_url", "src_tg", "src_name", "title", "key", "chan")}
+                                | {"yt_url": yt_url})
+        except Exception as e:
+            log.warning("recut info: %s", e)
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
