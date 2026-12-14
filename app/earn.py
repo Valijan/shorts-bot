@@ -63,6 +63,17 @@ def _info(vid: str) -> dict:
     """Название, описание, длина, просмотры ролика. Нужны только данные, не видео: если YouTube не отдаёт
     форматы (бывает без входа), yt-dlp раньше падал на «Requested format is not available» и ролик
     считался «не открылся», хотя данные были."""
+    from . import ytapi
+    if ytapi.available("game"):   # официальный API: точнее и не ломается от смены сайта
+        try:
+            got = ytapi.info("game", [vid]).get(vid)
+            if got is None:
+                raise RuntimeError("Video unavailable (removed)")
+            return got
+        except RuntimeError:
+            raise
+        except Exception as e:
+            log.warning("ytapi info %s: %s — через yt-dlp", vid, e)
     from yt_dlp import YoutubeDL
     from pathlib import Path
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
