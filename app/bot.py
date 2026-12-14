@@ -638,7 +638,7 @@ MENU_COMMANDS = [
     ("autopilot", "🤖 Автопилот стримов"), ("publish", "📤 Публикация и соцсети"),
     ("digest", "🎞 Подборка за неделю"), ("stats", "📊 Статистика"),
     ("settings", "⚙️ Настройки"), ("live", "📡 Резать эфир: /live канал"),
-    ("banfilm", "🚫 Фильмы, которые не резать"), ("test", "🧪 Тест-нарезка своего файла"), ("selftest", "🧪 Самопроверка бота"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
+    ("banfilm", "🚫 Фильмы, которые не резать"), ("test", "🧪 Тест-нарезка своего файла"), ("selftest", "🧪 Самопроверка бота"), ("livetest", "🧪 Живая проверка публикации на YouTube"), ("campfix", "🏷 Проверить ролики по условиям стримера"), ("earnings", "💵 Сколько заработал по кампаниям"), ("stop", "🛑 Остановить работу"), ("update", "🔄 Обновить бота"), ("help", "❓ Справка"),
 ]
 
 
@@ -1869,6 +1869,95 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
             await bot.send_message(chat, f"❌ Telegram не принял {f.name}: {html.escape(str(e)[:150])}")
     shutil.rmtree(d, ignore_errors=True)
     SELFTEST_STAMP.write_text(_code_stamp())
+
+
+LIVETEST = {"on": False}
+
+
+@router.message(Command("livetest"))
+async def livetest_cmd(m: Message, bot: Bot):
+    if is_guest(m.from_user.id):
+        return await m.answer("Эта проверка — только для владельца каналов.")
+    if LIVETEST["on"]:
+        return await m.answer("🧪 Живая проверка уже идёт — дождись отчёта.")
+    st = get_settings(m.from_user.id)
+    tags = st.get("camp_tags") or next((c.get("tags") for c in get_camps(m.from_user.id).values() if c.get("tags")), "")
+    LIVETEST["on"] = True   # сразу: два быстрых /livetest не запустят два прогона
+    asyncio.create_task(_livetest(bot, m.chat.id, tags))
+
+
+async def _livetest_send(bot: Bot, chat: int, steps, shots, d):
+    from . import livetest
+    try:
+        await bot.send_message(chat, livetest.report(steps), disable_web_page_preview=True)
+        for f in shots:
+            try:
+                await bot.send_photo(chat, FSInputFile(f), caption=f"📸 {f.name}")
+            except Exception as e:
+                log.warning("livetest: снимок %s не ушёл: %s", f.name, e)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)   # ролик, обложка, снимки — на ПК ничего не остаётся
+
+
+def _progress_to(msg, loop):
+    last = {"t": 0.0}
+
+    def progress(t):
+        if time.time() - last["t"] > 3:
+            last["t"] = time.time()
+            asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    return progress
+
+
+async def _livetest(bot: Bot, chat: int, tags: str):
+    from . import livetest
+    try:
+        if not ytupload.available():
+            return await bot.send_message(chat, "❌ На этом ПК нет Playwright — публикация недоступна, проверять нечего.")
+        status = await bot.send_message(chat, "🧪 Живая проверка: тестовый ролик → FRAGMENT «по ссылке» → проверка "
+                                              "→ удаление. 3–6 минут. В журнал публикаций и /earnings он не попадёт.")
+        steps, shots, d = await asyncio.to_thread(livetest.run, tags, _progress_to(status, asyncio.get_running_loop()))
+        await _livetest_send(bot, chat, steps, shots, d)
+    except Exception as e:
+        log.exception("livetest")
+        await bot.send_message(chat, f"❌ Живая проверка упала: {html.escape(str(e)[:300])}")
+    finally:
+        LIVETEST["on"] = False
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    if keys:
+        names = ", ".join({"ig": "Instagram", "tt": "TikTok"}[k] for k in keys)
+        await bot.send_message(
+            chat, f"Включены {names}. Проверить загрузку и туда? Пост «Тест бота» выйдет по-настоящему, "
+                  "а удалить его бот не умеет — удалишь в приложении сам.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text=f"▶️ Проверить {names}", callback_data="livetest:social"),
+                InlineKeyboardButton(text="Не надо", callback_data="livetest:no")]]))
+
+
+@router.callback_query(F.data.startswith("livetest:"))
+async def on_livetest(c: CallbackQuery, bot: Bot):
+    from . import livetest
+    start = not (c.data.endswith("no") or is_guest(c.from_user.id) or LIVETEST["on"])
+    if start:
+        LIVETEST["on"] = True   # до первого await: двойное нажатие не запустит второй прогон
+    await c.answer("" if start or c.data.endswith("no") else "Живая проверка уже идёт")
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    if not start:
+        return
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    try:
+        status = await c.message.answer("🧪 Загружаю тест в соцсети…")
+        steps, shots, d = await asyncio.to_thread(livetest.run_social, keys,
+                                                  _progress_to(status, asyncio.get_running_loop()))
+        await _livetest_send(bot, c.message.chat.id, steps, shots, d)
+    except Exception as e:
+        log.exception("livetest social")
+        await c.message.answer(f"❌ Проверка соцсетей упала: {html.escape(str(e)[:300])}")
+    finally:
+        LIVETEST["on"] = False
 
 
 async def _safe_edit(msg, text):
