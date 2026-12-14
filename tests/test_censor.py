@@ -31,7 +31,8 @@ def test_migration_once(tmp_path, monkeypatch):
     (tmp_path / "settings.json").write_text(json.dumps({"1": {"censor": "off"}, "2": {"censor": "on"}, "3": {}}))
     B._migrate_censor()
     d = json.loads((tmp_path / "settings.json").read_text())
-    assert d["1"]["censor"] == "games" and d["2"]["censor"] == "on" and d["3"]["censor"] == "games"
+    assert d["1"]["censor"] == d["2"]["censor"] == d["3"]["censor"] == "games"
+    assert "censor_games_v1" not in B.get_settings(1)
     B.set_setting(1, "censor", "off")   # потом выключил сам — повторно не включаем
     B._migrate_censor()
     assert B.get_settings(1)["censor"] == "off"

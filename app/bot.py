@@ -1689,15 +1689,15 @@ async def selftest_cmd(m: Message, bot: Bot):
 
 
 def _migrate_censor():
-    """Один раз: запикивание мата — для игр и стримов (фильмы без него). Кто раньше стоял на «выкл»
-    по умолчанию — переводим; дальше выбор в ⚙️ «Оформление» не трогаем."""
+    """Один раз: запикивание мата — для игр и стримов (фильмы без него), как решил владелец. Старые «выкл»
+    и «вкл» переводим; дальше выбор в ⚙️ «Оформление» не трогаем."""
     data = load_all()
-    if data.get("_global", {}).get("censor_games_v1"):
+    if data.get("_migrations", {}).get("censor_games_v1"):   # не в _global: тот подмешивается в настройки
         return
-    for k, v in data.items():
-        if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("censor", "off") == "off":
+    for k, v in data.items():   # старое «вкл» включало писк и в фильмах — владелец решил: только игры
+        if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("censor", "off") in ("off", "on"):
             v["censor"] = "games"
-    data.setdefault("_global", {})["censor_games_v1"] = True
+    data.setdefault("_migrations", {})["censor_games_v1"] = True
     store.write_json(SETTINGS_FILE, data)
 
 
