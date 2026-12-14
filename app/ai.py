@@ -131,6 +131,17 @@ def llm_name() -> str:
     return " + ".join(names)
 
 
+def _anthropic(blocks, max_tokens: int) -> str:
+    import anthropic
+    client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2,
+                                 base_url=cfg.ANTHROPIC_BASE_URL or None,
+                                 default_headers={"Authorization": f"Bearer {cfg.ANTHROPIC_API_KEY}"}
+                                 if cfg.ANTHROPIC_BASE_URL else None)
+    msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
+                                 messages=[{"role": "user", "content": blocks}])
+    return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+
+
 def llm(blocks, max_tokens: int = 4000) -> str:
     """Запрос к ИИ. blocks — строка или список блоков в формате Claude
     ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}})."""
@@ -138,14 +149,7 @@ def llm(blocks, max_tokens: int = 4000) -> str:
         blocks = [{"type": "text", "text": blocks}]
     if cfg.ANTHROPIC_API_KEY:   # основной — Claude; упал (лимит, сеть, баланс) — тот же запрос в Gemini
         try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2,
-                                         base_url=cfg.ANTHROPIC_BASE_URL or None,
-                                         default_headers={"Authorization": f"Bearer {cfg.ANTHROPIC_API_KEY}"}
-                                         if cfg.ANTHROPIC_BASE_URL else None)
-            msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
-                                         messages=[{"role": "user", "content": blocks}])
-            return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+            return _anthropic(blocks, max_tokens)
         except Exception as e:
             if not cfg.GEMINI_API_KEY:
                 raise
@@ -226,7 +230,13 @@ def _gemini(blocks: list, max_tokens: int) -> str:
             parts.append({"inline_data": {"mime_type": src.get("media_type", "image/jpeg"), "data": src["data"]}})
     body = {"contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"maxOutputTokens": max(max_tokens * 2, 8192), "temperature": 0.4}}
-    models = [_gem_model] if _gem_model else _gemini_candidates()
+    cached = _gem_model
+
+    def _models():   # сначала рабочая модель; список остальных запрашиваем, только если она не ответила
+        if cached:
+            yield cached
+        yield from (m for m in _gemini_candidates() if m != cached)
+    models = _models()
     last = None
     for model in models:
         for attempt in range(3):
@@ -273,9 +283,16 @@ def _gemini(blocks: list, max_tokens: int) -> str:
 def check_key() -> str:
     """Быстрая проверка ключа: Claude — коротким запросом, Gemini — списком моделей (секунды,
     не зависит от загрузки моделей). Возвращает название ИИ или бросает ошибку."""
-    if cfg.ANTHROPIC_API_KEY:
-        llm("Ответь одним словом: да", 20)
-        return "Claude"
+    if cfg.ANTHROPIC_API_KEY:   # напрямую, без запасного Gemini — иначе «Claude работает», когда он упал
+        try:
+            _anthropic([{"type": "text", "text": "Ответь одним словом: да"}], 20)
+            return "Claude"
+        except Exception as e:
+            if not cfg.GEMINI_API_KEY:
+                raise
+            log.warning("check_key: Claude не отвечает (%s), проверяю Gemini", str(e)[:200])
+            _gem_req("models?pageSize=5", timeout=30)
+            return "Gemini (Claude не отвечает)"
     _gem_req("models?pageSize=5", timeout=30)
     return "Gemini"
 
@@ -1269,14 +1286,19 @@ def campaign_rules(text: str) -> dict:
               '"platforms":["youtube","tiktok","instagram"] куда разрешено (пусто — куда угодно),'
               '"other":"остальные условия коротко одной строкой (то, что бот сам не проверит)"}'
               "\nНичего не выдумывай: чего нет в тексте — false/0/пусто.\n\nОбъявление:\n" + text[:4000])
+    def _int(v) -> int:
+        m = re.search(r"\d+", str(v or ""))
+        return int(m.group()) if m else 0
     try:
         d = _json(llm(prompt, 700)) or {}
     except Exception as e:
         log.warning("campaign_rules: %s", e)
         return {}
+    if not isinstance(d, dict):
+        return {}
     plats = [p for p in (d.get("platforms") or []) if p in ("youtube", "tiktok", "instagram")]
     return {"nick": str(d.get("nick") or "").strip().lstrip("@")[:30],
-            "min_len": int(d.get("min_len") or 0), "max_len": int(d.get("max_len") or 0),
+            "min_len": _int(d.get("min_len")), "max_len": _int(d.get("max_len")),
             "nick_in_title": bool(d.get("nick_in_title")), "tags_in_title": bool(d.get("tags_in_title")),
             "desc_line": str(d.get("desc_line") or "").strip()[:300], "no_swear": bool(d.get("no_swear")),
             "watermark": bool(d.get("watermark")), "platforms": plats,

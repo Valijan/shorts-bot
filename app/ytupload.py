@@ -523,59 +523,65 @@ def login_window(chan: str = "game", timeout: int = 900) -> tuple[bool, str]:
     _seed_profile(chan)
     with sync_playwright() as p:
         ctx = _context(p, headless=False, chan=chan)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        # если аккаунт уже вошёл, Studio сама переключится на канал по ссылке (у владельца есть к нему доступ)
-        page.goto(f"{STUDIO}/channel/{want['id']}", wait_until="domcontentloaded")
-        if cfg.YT_EMAIL and not _logged_in(page):
-            # почта уже подставлена — печатать почти ничего не нужно: «Далее» и подтверждение на телефоне
-            from urllib.parse import quote
-            page.goto("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&hl=ru"
-                      f"&Email={quote(cfg.YT_EMAIL)}&login_hint={quote(cfg.YT_EMAIL)}"
-                      f"&continue={quote(STUDIO + '/channel/' + want['id'])}", wait_until="domcontentloaded")
-        if needs_verify(chan):   # Google просил подтвердить личность — открываем загрузку, там всплывёт окно
-            page.goto(UPLOAD, wait_until="domcontentloaded")
-            t0, seen = time.time(), False
-            while time.time() - t0 < timeout and ctx.pages:
-                vis = _verify_visible(page) or "accounts.google.com" in page.url
-                seen = seen or vis
-                # окно проверки было и пропало — пройдена; не появилось за 2 минуты, а страница загрузки
-                # открыта (вход есть, файл выбрать можно) — Google проверку больше не просит
-                if (seen and not vis and "upload" in page.url) or \
-                        (not seen and time.time() - t0 > 120 and _logged_in(page)
-                         and page.locator("input[type=file]").count() > 0):
-                    _verify_flag(chan).unlink(missing_ok=True)
-                    time.sleep(3)
+        try:   # при любой ошибке (тайм-аут страницы) закрываем окно — иначе профиль заблокирован до перезапуска
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            # если аккаунт уже вошёл, Studio сама переключится на канал по ссылке (у владельца есть к нему доступ)
+            page.goto(f"{STUDIO}/channel/{want['id']}", wait_until="domcontentloaded")
+            if cfg.YT_EMAIL and not _logged_in(page):
+                # почта уже подставлена — печатать почти ничего не нужно: «Далее» и подтверждение на телефоне
+                from urllib.parse import quote
+                page.goto("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&hl=ru"
+                          f"&Email={quote(cfg.YT_EMAIL)}&login_hint={quote(cfg.YT_EMAIL)}"
+                          f"&continue={quote(STUDIO + '/channel/' + want['id'])}", wait_until="domcontentloaded")
+            if needs_verify(chan):   # Google просил подтвердить личность — открываем загрузку, там всплывёт окно
+                page.goto(UPLOAD, wait_until="domcontentloaded")
+                t0, seen = time.time(), False
+                while time.time() - t0 < timeout and ctx.pages:
+                    vis = _verify_visible(page) or "accounts.google.com" in page.url
+                    seen = seen or vis
+                    # окно проверки было и пропало — пройдена; не появилось за 2 минуты, а страница загрузки
+                    # открыта (вход есть, файл выбрать можно) — Google проверку больше не просит
+                    if (seen and not vis and "upload" in page.url) or \
+                            (not seen and time.time() - t0 > 120 and _logged_in(page)
+                             and page.locator("input[type=file]").count() > 0):
+                        _verify_flag(chan).unlink(missing_ok=True)
+                        time.sleep(3)
+                        ctx.close()
+                        return True, f"{want['name']}: личность подтверждена, загрузки продолжатся"
+                    time.sleep(2)
+                try:
                     ctx.close()
-                    return True, f"{want['name']}: личность подтверждена, загрузки продолжатся"
+                except Exception:
+                    pass
+                return False, "не дождался подтверждения личности (15 минут)"
+            t0 = time.time()
+            checked = 0.0
+            while time.time() - t0 < timeout:
+                try:
+                    if not ctx.pages:   # окно закрыли руками
+                        break
+                    # раз в 20 с: вход есть → какой канал Studio открывает по умолчанию? Нужный — готово.
+                    # Не тот — ждём дальше: владелец переключает канал через аватар.
+                    if time.time() - checked > 20 and _has_cookies(ctx):
+                        checked = time.time()
+                        # Studio нужного канала уже открыта в окне — загрузка пойдёт по прямой ссылке на канал
+                        if any(_page_channel(pg) == want["id"] for pg in ctx.pages) or _can_open(ctx, want["id"]):
+                            _remember(ctx, chan)
+                            ctx.close()
+                            return True, want["name"]
+                except Exception as e:
+                    log.warning("login_window: %s", str(e)[:200])
                 time.sleep(2)
             try:
                 ctx.close()
             except Exception:
                 pass
-            return False, "не дождался подтверждения личности (15 минут)"
-        t0 = time.time()
-        checked = 0.0
-        while time.time() - t0 < timeout:
+            return False, f"не дождался, пока откроется Studio канала «{want['name']}» (15 минут)"
+        finally:
             try:
-                if not ctx.pages:   # окно закрыли руками
-                    break
-                # раз в 20 с: вход есть → какой канал Studio открывает по умолчанию? Нужный — готово.
-                # Не тот — ждём дальше: владелец переключает канал через аватар.
-                if time.time() - checked > 20 and _has_cookies(ctx):
-                    checked = time.time()
-                    # Studio нужного канала уже открыта в окне — загрузка пойдёт по прямой ссылке на канал
-                    if any(_page_channel(pg) == want["id"] for pg in ctx.pages) or _can_open(ctx, want["id"]):
-                        _remember(ctx, chan)
-                        ctx.close()
-                        return True, want["name"]
-            except Exception as e:
-                log.warning("login_window: %s", str(e)[:200])
-            time.sleep(2)
-        try:
-            ctx.close()
-        except Exception:
-            pass
-        return False, f"не дождался, пока откроется Studio канала «{want['name']}» (15 минут)"
+                ctx.close()
+            except Exception:
+                pass
 
 
 def _channel_id(ctx) -> str:

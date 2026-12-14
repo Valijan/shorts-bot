@@ -437,10 +437,12 @@ class Recorder(threading.Thread):
             except Exception as e:
                 log.warning("record %s: %s", self.name_, e)
                 got, found = False, False
-            if self.live:
+            self.fails = 0 if got or not found else self.fails + 1
+            # обрыв записи при живом эфире (сеть, streamlink) — не «эфир закончился»: детектор не сбрасываем.
+            # Конец — когда эфира нет или запись трижды подряд не пошла
+            if self.live and (not found or self.fails >= 3 or self.src_cmd):
                 self.live = False
                 self.on_state(False)
-            self.fails = 0 if got or not found else self.fails + 1
             # эфир есть, но запись не пошла — пробуем снова быстро; эфира нет — проверяем раз в 30 с
             if self.stop.wait(5 if got or found else 30):
                 break
@@ -475,8 +477,10 @@ class Recorder(threading.Thread):
                 while not self.stop.is_set() and p2.poll() is None:
                     pos, new = self._scan(d, pos)
                     if new and not got:
-                        got, self.live = True, True
-                        self.on_state(True)
+                        got = True
+                        if not self.live:
+                            self.live = True
+                            self.on_state(True)
                     self._prune()
                     time.sleep(0.5)
             finally:

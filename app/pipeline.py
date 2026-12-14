@@ -589,6 +589,7 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
     if st.get("ranges"):  # ручные таймкоды
         clips = [{"start": max(0.0, a), "end": min(dur, b), "title": "", "score": 0, "type": ""}
                  for a, b in st["ranges"] if b - a >= 3 and a < dur]
+        clips = [c for c in clips if not _overlaps(c, used)]   # после перезапуска — без уже отправленных
         return _attach(clips, A)
     if st.get("pick") == "seq":
         clips = ai.split_sequential(dur, segments, cuts, lmin, lmax)
@@ -667,13 +668,16 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
             on_clip(r)
 
     cb = deliver if on_clip else None   # без on_clip файлы клипов должны остаться на диске
+    plan: dict = {}
     try:
-        res = _render(src, workdir, st, A, clips, progress, cb, cancel)
+        res = _render(src, workdir, st, A, clips, progress, cb, cancel, plan)
         return done if on_clip else res
     except Exception as e:
         if not any(m in str(e) or m in type(e).__name__ for m in OOM_MARKS) or st.get("quality") == "fast":
             raise
-        rest = clips[len(done):]
+        # фильм уже разбит на части и урезан по лимиту — продолжаем ровно с той части, где упали
+        rest = plan.get("clips", clips)[len(done):]
+        st = {**st, "_presplit": bool(plan.get("clips"))}
         log.warning("мало памяти — доделываю %d клип(ов) в быстром качестве", len(rest))
         progress("⚠️ Компьютеру не хватило памяти — доделываю в быстром качестве…")
         res = _render(src, workdir, {**st, "quality": "fast"}, A, rest, progress, cb, cancel)
@@ -681,7 +685,7 @@ def render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progr
 
 
 def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], progress,
-            on_clip=None, cancel=lambda: False) -> list[dict]:
+            on_clip=None, cancel=lambda: False, plan: dict | None = None) -> list[dict]:
     st = _with_detected(st, A)
     content = st.get("content", "auto")
     movie = content == "movie"
@@ -696,8 +700,11 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         # с эдитом про героя сцена идёт целиком: зритель видит, кто есть кто, а в конце — эдит про героя
         # шапка и настроение музыки нужны и целой сцене — раньше с эдитом их не было вовсе
         split = st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on"
-        clips = movie_parts(clips, A, st, split=split)
-        clips = cap_film(clips, st)
+        if not st.get("_presplit"):
+            clips = movie_parts(clips, A, st, split=split)
+            clips = cap_film(clips, st)
+    if plan is not None:
+        plan["clips"] = clips
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
     lb = A.get("letterbox") if movie else None
     if lb:   # дальше работаем с картинкой без чёрных полос
@@ -801,7 +808,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             mixed = d / "mixed.mp4"
             review.mix(out, inserts, mixed)
             out = mixed
-        out = _finish(out, d, c, st, info, progress, i, len(clips))
+        # запикивание — до эффектов: замедление на киле сдвигает время, и писк ушёл бы мимо слова
         if st.get("censor") == "on" and info["audio"]:
             bad = [(w["s"] - c["start"], w["e"] - c["start"]) for sg in seg_in for w in sg.get("words", [])
                    if subs.SWEAR.search(w["w"])] if word_level else []
@@ -812,6 +819,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                     out = bp
                 except Exception as e:
                     log.warning("beep failed: %s", e)
+        out = _finish(out, d, c, st, info, progress, i, len(clips))
         pre = out
         out = _teaser(out, d, c, st, info)
         shift = 0.0
@@ -1164,10 +1172,10 @@ def _loud_filter(out) -> str:
     Громкость выравнивается там же, где кодируется картинка, — звук пережимается один раз."""
     try:
         r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
-                            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                            f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                            capture_output=True, text=True)
         m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
-        return (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+        return (f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
                 f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
                 f"offset={m['target_offset']}:linear=true")
     except Exception as e:
@@ -1182,12 +1190,12 @@ def _loudnorm(out, d):
         if not media.probe(out).get("audio"):
             return out
         r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
-                            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                            f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                            capture_output=True, text=True)
         m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
-        if abs(float(m["input_i"]) + 14) < 1.0:   # и так в норме
+        if abs(float(m["input_i"]) - float(enc.LOUDNESS)) < 1.0:   # и так в норме
             return out
-        af = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+        af = (f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
               f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:offset={m['target_offset']}"
               ":linear=true")
         dst = d / "loud.mp4"

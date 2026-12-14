@@ -184,17 +184,19 @@ def import_music(url: str = DEFAULT_MUSIC_URL, minutes: int = 12, chunk: int = 4
             "download_ranges": download_range_func([], [(0, minutes * 60)]), "force_keyframes_at_cuts": False}
     if getattr(cfg, "YTDLP_COOKIES", "") and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
-    with YoutubeDL(opts) as y:
-        y.download([url])
-    src = next(iter(sorted(tmp.iterdir())), None)
-    if not src:
-        return 0
-    vid = url.rstrip("/").split("/")[-1].split("=")[-1][:11]
-    media.run(["ffmpeg", "-y", "-v", "error", "-ss", "3", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100",
-               "-c:a", "libmp3lame", "-b:a", "192k", "-f", "segment", "-segment_time", str(chunk),
-               str(EDIT_DIR / f"{vid}_%02d.mp3")])
     import shutil
-    shutil.rmtree(tmp, ignore_errors=True)
+    vid = url.rstrip("/").split("/")[-1].split("=")[-1][:11]
+    try:   # временная папка убирается и при ошибке скачивания
+        with YoutubeDL(opts) as y:
+            y.download([url])
+        src = next(iter(sorted(tmp.iterdir())), None)
+        if not src:
+            return 0
+        media.run(["ffmpeg", "-y", "-v", "error", "-ss", "3", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100",
+                   "-c:a", "libmp3lame", "-b:a", "192k", "-f", "segment", "-segment_time", str(chunk),
+                   str(EDIT_DIR / f"{vid}_%02d.mp3")])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     for f in EDIT_DIR.glob(f"{vid}_*.mp3"):   # хвостик короче 15 с не нужен
         if _adur(f) < 15:
             f.unlink(missing_ok=True)
@@ -316,15 +318,22 @@ def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
         with open(log_f, "w", encoding="utf-8", errors="ignore") as lf:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf)
             size = W * H * 3
-            while True:
-                buf = proc.stdout.read(size)
-                if len(buf) < size:
-                    break
-                frames.append(len(frames))
-                fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
-                if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
-                    out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
-            proc.wait()
+            try:
+                while True:
+                    buf = proc.stdout.read(size)
+                    if len(buf) < size:
+                        break
+                    frames.append(len(frames))
+                    fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
+                    if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
+                        out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
+                proc.wait()
+            except BaseException:   # не оставляем ffmpeg и лог рядом с исходником
+                proc.kill()
+                proc.wait()
+                lf.close()
+                log_f.unlink(missing_ok=True)
+                raise
         if frames:
             break
         err = log_f.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[-3:]

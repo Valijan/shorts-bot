@@ -145,7 +145,8 @@ def detect_camp(i: dict, camps: dict, own: dict | None) -> str:
         sc = sum(_has(t, i["title"]) + _has(t, i["desc"]) for t in tags)
         if sc > score:
             best, score = cid, sc
-    return best or (own or {}).get("camp", "")
+    o = (own or {}).get("camp", "")
+    return best or (o if o in camps else "")   # кампанию могли удалить — её роликов в отчёте нет
 
 
 def camp_req(c: dict) -> dict:

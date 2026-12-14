@@ -54,12 +54,13 @@ def main(pid: int, beat: Path):
             age = 0
         if age > STALE:
             note(beat, f"бот завис ({int(age)} с без отметки) — перезапуск")
-            try:
-                os.kill(pid, signal.SIGTERM)   # на Windows это TerminateProcess
-            except OSError as e:
-                note(beat, f"не смог убить: {e}")
-            if os.name == "nt" and alive(pid):
+            if os.name == "nt":   # вместе с дочерними: Chrome, драйвер Playwright, ffmpeg — иначе профиль браузера занят
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            if alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError as e:
+                    note(beat, f"не смог убить: {e}")
             return
     note(beat, "бот завершился — сторож выходит")
 

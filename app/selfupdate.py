@@ -21,11 +21,19 @@ def _rotate_log():
     log = ROOT / "bot.log"
     if log.exists() and log.stat().st_size > 5_000_000:
         old = ROOT / "bot.old.log"
-        try:   # лог может держать открытым другой процесс (старый бот, блокнот) — тогда просто не трогаем
+        try:
             old.unlink(missing_ok=True)
             log.rename(old)
-        except OSError as e:
-            print("лог не переименован (занят):", e)
+        except OSError:
+            # на Windows bot.log держит открытым start_bot.bat (вывод «>>» в него) — переименовать нельзя.
+            # Копируем и обрезаем: cmd дописывает в конец файла, так что дальше лог пишется с нуля
+            try:
+                import shutil
+                shutil.copyfile(log, old)
+                with open(log, "r+b") as f:
+                    f.truncate(0)
+            except OSError as e:
+                print("лог не обрезан (занят):", e)
 
 
 HOLD = ROOT / "data" / "hold_update"   # есть файл — не обновляемся (локальные правки ещё не на GitHub)
