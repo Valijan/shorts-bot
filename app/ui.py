@@ -374,7 +374,10 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     await bot.send_message(chat, text, reply_markup=kbd)
             except Exception as e:   # без сообщения клип молча застрял бы — шлём хотя бы текст
                 log.warning("qa msg: %s", e)
-                await bot.send_message(chat, text, reply_markup=kbd)
+                try:
+                    await bot.send_message(chat, text[:4000], reply_markup=kbd)
+                except Exception as e2:
+                    log.warning("qa msg fallback: %s", e2)
             return
         meta["qa_ok"] = True
         if not qr.get("ai"):
