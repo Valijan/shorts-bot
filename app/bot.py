@@ -240,9 +240,12 @@ def settings_text(uid: int) -> str:
             f"Субтитры: {_label('subs', st['subs'])} {_label('sub_color', st['sub_color'])} "
             f"{st['sub_size'].upper()} · Кадр: {_label('mode', st['mode'])}\n"
             f"Эффекты: {_label('fx', st['fx'])} · Музыка: {_label('music', st['music'])}\n"
-            f"Ник на видео: {html.escape(st['mark']) or 'нет (/watermark)'}"
+            f"Ник на играх: {html.escape(st['mark']) or 'название канала'} · "
+            f"знак на фильмах: {html.escape(st.get('mark_kino') or '') or 'название канала'}"
             + ("\n<i>Это твои настройки — на настройки владельца они не влияют.</i>" if is_guest(uid) else
-               f" · Автостоп: {stop}\n💰 Кампания: {html.escape(st['camp_label']) or 'нет (/campaigns)'}"))
+               f" · Автостоп: {stop}\n💰 Стримеры: "
+               + (", ".join(html.escape(c["name"]) for c in get_camps(uid).values()) or "нет (/campaigns)")
+               + " — ник и теги ставятся по видео автоматически"))
 
 
 # ---------- Кампании (клиппинг у разных блогеров) ----------
@@ -750,6 +753,9 @@ async def watermark(m: Message):
                               "Пример: <code>/watermark @mychannel</code> · <code>/watermark kino @мойканал</code>\n"
                               "Убрать: <code>/watermark off</code> · <code>/watermark kino off</code>\n"
                               "Ник стримера на фильмы не ставится никогда.")
+    if key == "mark" and (who := streamer_of(val, m.from_user.id)):
+        return await m.answer(f"⚠️ «{html.escape(val)}» — это стример {html.escape(who)}. Его ник бот ставит сам, "
+                              "только на его стримы. Сюда — твой ник или канал (или /watermark off).")
     set_setting(m.from_user.id, key, val)
     await m.answer(f"✅ {what}: {html.escape(val) or 'убран'}")
 
@@ -2057,6 +2063,32 @@ def _migrate_censor():
 
 
 KINO_PREFIX = re.compile(r"^\s*(kino|кино)\b[\s:—-]*", re.I)
+
+
+def streamer_of(text: str, uid: int) -> str:
+    """Ник совпадает со стримером из кампаний? → имя стримера. Свой ник не должен быть ником стримера:
+    иначе он ставится на любой нераспознанный стрим, в том числе чужого стримера."""
+    n = re.sub(r"[\W_]+", "", (text or "").lower().replace("twitch", ""))
+    if len(n) < 3:
+        return ""
+    for c in get_camps(uid).values():
+        cn = pipeline._camp_nick(c)
+        cn = re.sub(r"[\W_]+", "", cn.replace("twitch", ""))
+        if cn and (cn in n or n in cn):
+            return c.get("name") or cn
+    return ""
+
+
+def _migrate_streamer_mark():
+    """Свой ник = ник стримера (так было: «Smetanduck») — убираем: на видео без стримера будет название канала."""
+    data, changed = load_all(), False
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("mark") and streamer_of(v["mark"], int(k)):
+            log.info("ник для игр «%s» — это стример из кампаний, убираю", v["mark"])
+            v["mark"] = ""
+            changed = True
+    if changed:
+        store.write_json(SETTINGS_FILE, data)
 
 
 def split_mark(text: str) -> tuple[str, str]:
@@ -4167,6 +4199,7 @@ async def main():
     _migrate_camps()
     _migrate_censor()
     _migrate_kino_mark()
+    _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
