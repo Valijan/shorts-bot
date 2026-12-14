@@ -418,11 +418,56 @@ def _delete_video(page, vid: str) -> bool:
                                "button:has-text('Удалить навсегда')", "button:has-text('Delete forever')"], 6000):
         return False
     page.wait_for_timeout(5000)
-    page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
-    page.wait_for_timeout(5000)
-    gone = not page.locator("#title-textarea #textbox").first.is_visible()   # страницы видео больше нет
-    log.info("черновик %s удалён: %s", vid, gone)
-    return gone
+    gone = video_gone(page, vid)
+    if gone is None:   # Studio явно не сказала — спрашиваем YouTube снаружи
+        gone = public_gone(vid)
+    log.info("видео %s удалено: %s", vid, gone)
+    return bool(gone)
+
+
+def video_gone(page, vid: str, wait_s: int = 30):
+    """Удалено ли видео по странице Studio: True — явный признак (Studio увела со страницы видео),
+    False — поле названия на месте (видео живо), None — не понять (долгая загрузка, слетел вход, ошибка
+    страницы). Текст страницы не читаем: слово «удалено» бывает и в описании живого ролика."""
+    try:
+        page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
+    except Exception as e:
+        log.warning("проверка удаления %s: %s", vid, str(e)[:150])
+        return None
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        if "accounts.google.com" in page.url:
+            return None
+        try:
+            if page.locator("#title-textarea #textbox").first.is_visible():
+                return False
+            if page.locator("ytcp-app").count() and f"/video/{vid}" not in page.url:
+                return True   # Studio сама увела со страницы несуществующего видео
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    return None
+
+
+def public_gone(vid: str, tries: int = 4, pause: int = 10) -> bool:
+    """Снаружи (yt-dlp): YouTube отвечает «видео недоступно/удалено». «Приватное», «войдите» и сетевые
+    ошибки удалением не считаем."""
+    from yt_dlp import YoutubeDL
+    for k in range(tries):
+        try:
+            with YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+                            "ignore_no_formats_error": True, "socket_timeout": 30}) as y:
+                y.extract_info(f"https://www.youtube.com/shorts/{vid}", download=False)
+        except Exception as e:
+            msg = str(e)
+            if re.search(r"private|sign in|войд|приват|timed out|connection|network", msg, re.I):
+                pass
+            elif re.search(r"video unavailable|has been removed|no longer available|does not exist|"
+                           r"недоступно|удален", msg, re.I):
+                return True
+        if k < tries - 1:
+            time.sleep(pause)
+    return False
 
 
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
@@ -480,7 +525,7 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
     return out
 
 
-def delete_videos(video_ids: list[str], chan: str = "game", progress=None) -> dict:
+def delete_videos(video_ids: list[str], chan: str = "game", progress=None, why: str = "campfix: не по теме") -> dict:
     """Удалить ролики канала навсегда через Studio. {'done': [...], 'failed': {id: причина}}.
     Вызывать только после явного подтверждения владельца: вернуть нельзя."""
     from playwright.sync_api import sync_playwright
@@ -505,7 +550,7 @@ def delete_videos(video_ids: list[str], chan: str = "game", progress=None) -> di
             ctx.close()
     with (cfg.DATA_DIR / "deleted.jsonl").open("a", encoding="utf-8") as f:
         for vid in out["done"]:
-            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": "campfix: не по теме"}) + "\n")
+            f.write(json.dumps({"ts": time.time(), "id": vid, "chan": chan, "why": why}, ensure_ascii=False) + "\n")
     return out
 
 
