@@ -1162,6 +1162,10 @@ async def awaited_text(m: Message):
         await show(m, await asyncio.to_thread(stats_view_sync), edit=False)
     elif kind == "mark":
         key, val = B.split_mark("" if t in ("-", "нет") else t)   # «kino @канал» — знак кино, не ник для игр
+        if key == "mark" and (who := B.streamer_of(val, uid)):
+            AWAIT[uid] = "mark"
+            return await m.answer(f"⚠️ «{html.escape(val)}» — это стример {html.escape(who)}. Его ник бот ставит сам, "
+                                  "только на его стримы. Пришли свой ник или канал (или «нет»).")
         B.set_setting(uid, key, val)
         await show(m, set_view(uid), edit=False)
 
