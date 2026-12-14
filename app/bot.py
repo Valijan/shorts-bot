@@ -2514,6 +2514,11 @@ def note_published(key: str, url: str):
     store.update_json(PUB_KEYS, add, {}, ensure_ascii=False)
 
 
+def _qa_norm(x: str) -> str:
+    from . import qa
+    return qa._norm(x) or "\0"
+
+
 def qa_expect(st: dict, camps: dict) -> dict:
     """Требования к картинке ролика: надпись стримера (или своего канала), без чужих надписей, теги."""
     game = st.get("content") in pipeline.GAMES
@@ -2523,7 +2528,8 @@ def qa_expect(st: dict, camps: dict) -> dict:
         forbid = [st.get("mark_kino") or "", pipeline.own_label("kino")] + others
     else:
         forbid = [c.get("label") or "" for c in camps.values()] + [pipeline.own_label("game")]
-    return {"content": st.get("content", ""), "label": label, "forbid": [f for f in forbid if f and f != label],
+    return {"content": st.get("content", ""), "label": label, "forbid": [f for f in forbid if f and _qa_norm(f) != _qa_norm(label)
+                                                       and _qa_norm(f) not in _qa_norm(label) and _qa_norm(label) not in _qa_norm(f)],
             "tags": st.get("camp_tags", "") if game and st.get("camp_id") else ""}
 
 

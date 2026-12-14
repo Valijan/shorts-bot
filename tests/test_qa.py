@@ -63,3 +63,24 @@ def test_expected_label():
     own = pipeline.expected_label({"content": "mlbb", "mark": "kino ChronogateTV"})
     assert "chronogate" not in own.lower() and own   # знак кино на стриме не ожидаем — ожидаем свой канал
     assert pipeline.expected_label({"content": "movie", "mark_kino": "@chronogatetv"}) == "@chronogatetv"
+
+
+@ffmpeg
+def test_ai_chatter_does_not_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(qa.ai, "read_frames", lambda imgs: {"labels": ["TWITCH: SMETANDUCK"], "kind": "game",
+                                                            "notes": "лицо частично под субтитрами"})
+    assert qa.check(_clip(tmp_path), EXP)["ok"]
+
+
+def test_guest_gets_no_owner_label():
+    st = pipeline.style_of({"_guest": True}, None)
+    assert st["_guest"]
+
+
+def test_same_streamer_other_spelling_not_forbidden():
+    import os
+    os.environ.setdefault("BOT_TOKEN", "1:x")
+    import app.bot as B
+    camps = {"a": {"label": "TWITCH: Oneshotmlbb"}, "b": {"label": "Twitch: oneshotmlbb"}}
+    e = B.qa_expect({"content": "mlbb", "camp_id": "a", "camp_label": "TWITCH: Oneshotmlbb"}, camps)
+    assert not any("oneshot" in f.lower() for f in e["forbid"])

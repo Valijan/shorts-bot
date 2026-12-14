@@ -82,8 +82,11 @@ def check(path: Path, expect: dict) -> dict:
             probs.append("похоже на фильм, а нарезано как игра")
         if expect.get("content") == "movie" and kind == "game":
             probs.append("похоже на игру, а нарезано как фильм")
-        if seen.get("notes"):
-            probs.append("монтаж: " + seen["notes"])
+        # свободный текст ИИ («проблем нет», «лицо под субтитрами») не повод держать ролик — только
+        # подсказка к уже найденным замечаниям
+        note = (seen.get("notes") or "").strip()
+        if probs and note and not re.fullmatch(r"(?i)[\s.\-—]*(нет|ok|ок|пусто|норм\w*|проблем нет|всё хорошо)?[\s.]*", note):
+            probs.append("ИИ заметил: " + note)
     return {"ok": not probs, "problems": probs, "labels": labels, "ai": bool(seen),
             "shot": imgs[len(imgs) // 2] if imgs else None}
 

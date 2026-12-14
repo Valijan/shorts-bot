@@ -283,7 +283,8 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
     t = st.get("title", "hook")
     style = {"color": st.get("sub_color", "yellow"), "size": st.get("sub_size", "m"),
              "pos": st.get("sub_pos", "bottom"), "title": t if t in ("on", "off", "hook") else "hook",
-             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "own_chan": own_label("game"),
+             "mark": st.get("mark", ""), "mark_kino": st.get("mark_kino", ""), "_guest": st.get("_guest", False),
+             "own_chan": own_label("game"),
              "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
              "camp": st.get("camp_label", "")}
@@ -849,7 +850,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
             style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
                          part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
-                         mark=st.get("mark_kino") or own_label("kino"), camp="")
+                         mark=st.get("mark_kino") or ("" if st.get("_guest") else own_label("kino")), camp="")
         subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
                        style=style, labels=c.get("labels"))
