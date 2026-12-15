@@ -983,12 +983,14 @@ async def igclean_cmd(m: Message, command: CommandObject):
         return await note.edit_text(f"❌ Не получилось: {html.escape(r['error'])}")
     z = r["zero"]
     head = (f"📸 Instagram @{html.escape(r['user'])}: проверил {r['total']} роликов, "
-            f"без просмотров (старше 12 ч) — <b>{len(z)}</b>.")
+            f"без просмотров (старше 12 ч) — <b>{len(z)}</b>."
+            + ("\n<i>Instagram не отдал данные напрямую, посчитал по цифрам на плитках профиля.</i>"
+               if r.get("how") == "grid" else ""))
     if not z:
         return await note.edit_text(head)
     tok = uuid.uuid4().hex[:8]
     IGCLEAN[tok] = {"chan": chan, "codes": [i["code"] for i in z]}
-    lines = [f"• {time.strftime('%d.%m', time.localtime(i['ts']))} "
+    lines = [f"• {time.strftime('%d.%m', time.localtime(i['ts'])) if i['ts'] else ''} "
              f"<a href=\"https://www.instagram.com/reel/{i['code']}/\">{html.escape(i['title'] or i['code'])}</a>"
              for i in z[:40]]
     more = f"\n…и ещё {len(z) - 40}" if len(z) > 40 else ""

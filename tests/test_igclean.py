@@ -21,3 +21,15 @@ def test_only_old_zero_videos():
 
 def test_empty():
     assert pick_zero([], NOW) == [] and pick_zero(None, NOW) == []
+
+
+def test_parse_count():
+    from app.social import parse_count
+    assert parse_count("0") == 0 and parse_count("1 234") == 1234 and parse_count("12,5 тыс.") == 12500
+    assert parse_count("1.2M") == 1200000 and parse_count("") is None and parse_count("Reels") is None
+
+
+def test_grid_zero_skips_two_newest():
+    from app.social import grid_zero
+    tiles = [("n1", "0"), ("n2", "0"), ("a", "0\n♥ 2"), ("a", "0"), ("b", "15"), ("c", ""), ("d", "0")]
+    assert [i["code"] for i in grid_zero(tiles)] == ["a", "d"]

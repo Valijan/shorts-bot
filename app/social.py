@@ -226,23 +226,120 @@ def pick_zero(items: list, now: float | None = None, min_age_h: float = 12) -> l
     return out
 
 
-def _ig_api(page, path: str) -> dict:
-    """GET к внутреннему API Instagram из открытой вкладки (куки и вход — из профиля браузера)."""
-    r = page.evaluate("""async ([path, app]) => {
-        const r = await fetch(path, {credentials: 'include', headers: {'X-IG-App-ID': app,
-                                     'X-Requested-With': 'XMLHttpRequest'}});
+def _ig_api(page, path: str, form: dict | None = None) -> dict:
+    """GET (или POST с form) к внутреннему API Instagram из открытой вкладки — куки и вход из профиля."""
+    r = page.evaluate("""async ([path, app, form]) => {
+        const csrf = (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
+        const opt = {credentials: 'include', headers: {'X-IG-App-ID': app, 'X-CSRFToken': csrf,
+                     'X-Requested-With': 'XMLHttpRequest'}};
+        if (form) { opt.method = 'POST'; opt.body = new URLSearchParams(form);
+                    opt.headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+        const r = await fetch(path, opt);
         return {status: r.status, text: await r.text()};
-    }""", [path, IG_APP_ID])
+    }""", [path, IG_APP_ID, form])
     if r["status"] != 200:
         raise RuntimeError(f"Instagram ответил {r['status']} на {path.split('?')[0]}")
     import json
     return json.loads(r["text"])
 
 
+def parse_count(txt: str) -> int | None:
+    """«0» → 0, «1 234» → 1234, «12,5 тыс.» → 12500, «1.2M» → 1200000; не число → None."""
+    t = (txt or "").strip().lower().replace(" ", " ").replace(" ", " ")
+    m = re.match(r"^(\d[\d ]*(?:[.,]\d+)?)\s*(тыс|млн|k|m)?", t)
+    if not m:
+        return None
+    num, unit = m.group(1).replace(" ", ""), m.group(2) or ""
+    if not unit:
+        return int(num.replace(",", "").replace(".", ""))
+    return int(float(num.replace(",", ".")) * {"тыс": 1e3, "k": 1e3, "млн": 1e6, "m": 1e6}[unit])
+
+
+def _ig_username(page, uid: str) -> str:
+    """Ник своего аккаунта: ссылка «Профиль» в боковом меню, иначе API users/<id>/info."""
+    name = page.evaluate("""() => {
+        for (const a of document.querySelectorAll('a[href^="/"]')) {
+            const t = (a.innerText || '').trim();
+            if (t === 'Профиль' || t === 'Profile') return a.getAttribute('href').split('/')[1];
+        }
+        return '';
+    }""")
+    if name:
+        return name
+    try:
+        return (_ig_api(page, f"/api/v1/users/{uid}/info/").get("user") or {}).get("username") or ""
+    except Exception as e:
+        log.info("ig username api: %s", e)
+        return ""
+
+
+def _ig_items(page, uid: str, user: str, pages: int) -> list:
+    """Посты аккаунта через API. Instagram меняет адреса, поэтому пробуем два."""
+    errs = []
+    if user:
+        try:
+            items, max_id = [], ""
+            for _ in range(pages):
+                d = _ig_api(page, f"/api/v1/feed/user/{user}/username/?count=12"
+                                  + (f"&max_id={max_id}" if max_id else ""))
+                items += d.get("items") or []
+                max_id = d.get("next_max_id") or ""
+                if not d.get("more_available") or not max_id:
+                    break
+                page.wait_for_timeout(1500)
+            return items
+        except Exception as e:
+            errs.append(str(e))
+    try:
+        items, cur = [], ""
+        for _ in range(pages):
+            form = {"target_user_id": uid, "page_size": "12", "include_feed_video": "true"}
+            if cur:
+                form["max_id"] = cur
+            d = _ig_api(page, "/api/v1/clips/user/", form)
+            items += [x.get("media") or {} for x in d.get("items") or []]
+            pi = d.get("paging_info") or {}
+            cur = pi.get("max_id") or ""
+            if not pi.get("more_available") or not cur:
+                break
+            page.wait_for_timeout(1500)
+        return items
+    except Exception as e:
+        errs.append(str(e))
+    raise RuntimeError("; ".join(errs))
+
+
+def grid_zero(tiles: list) -> list[dict]:
+    """Плитки вкладки Reels [(код, текст)] сверху вниз → ролики с 0 просмотров.
+    Даты на плитках нет, поэтому две самые свежие не трогаем: могли выйти только что."""
+    seen = {}
+    for code, txt in tiles:
+        if code not in seen:
+            seen[code] = parse_count((txt or "").split("\n")[0])
+    return [{"id": "", "code": c, "ts": 0, "title": ""} for c in list(seen)[2:] if seen[c] == 0]
+
+
+def _ig_grid(page, user: str, scrolls: int = 8) -> tuple[list, int]:
+    """Запасной путь без API: вкладка «Reels» профиля, просмотры — цифра на плитке."""
+    page.goto(f"https://www.instagram.com/{user}/reels/", wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(5000)
+    _dismiss_ig(page, 2)
+    tiles = []
+    for _ in range(scrolls):
+        for href, txt in page.evaluate("""() => [...document.querySelectorAll('a[href*="/reel/"]')]
+                .map(a => [a.getAttribute('href') || '', a.innerText || ''])"""):
+            m = re.search(r"/reel/([\w-]+)", href)
+            if m:
+                tiles.append((m.group(1), txt))
+        page.mouse.wheel(0, 3000)
+        page.wait_for_timeout(2000)
+    return grid_zero(tiles), len({c for c, _ in tiles})
+
+
 def zero_reels(chan: str = "game", pages: int = 6) -> dict:
-    """{'ok', 'user', 'total', 'zero': [...], 'error'} — Reels без просмотров на аккаунте канала."""
+    """{'ok', 'user', 'total', 'zero': [...], 'error', 'how'} — Reels без просмотров на аккаунте канала."""
     from playwright.sync_api import sync_playwright
-    res = {"ok": False, "user": "", "total": 0, "zero": [], "error": ""}
+    res = {"ok": False, "user": "", "total": 0, "zero": [], "error": "", "how": "api"}
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
@@ -253,17 +350,18 @@ def zero_reels(chan: str = "game", pages: int = 6) -> dict:
                         and "instagram.com" in c["domain"]), "")
             if "login" in page.url or not uid:
                 raise RuntimeError("не выполнен вход в Instagram — нажми «🔑» в меню публикации")
-            items, max_id = [], ""
-            for _ in range(pages):   # по 33 поста за запрос, до ~200 последних
-                d = _ig_api(page, f"/api/v1/feed/user/{uid}/?count=33" + (f"&max_id={max_id}" if max_id else ""))
-                items += d.get("items") or []
-                res["user"] = res["user"] or ((d.get("user") or {}).get("username") or "")
-                max_id = d.get("next_max_id") or ""
-                if not d.get("more_available") or not max_id:
-                    break
-                page.wait_for_timeout(1500)
-            res["total"] = sum(1 for i in items if i.get("media_type") == 2)
-            res["zero"] = pick_zero(items)
+            _dismiss_ig(page, 2)
+            res["user"] = _ig_username(page, uid)
+            try:
+                items = _ig_items(page, uid, res["user"], pages)
+                res["total"] = sum(1 for i in items if i.get("media_type") == 2)
+                res["zero"] = pick_zero(items)
+            except Exception as e:
+                if not res["user"]:
+                    raise
+                log.warning("ig api не ответил (%s) — читаю плитки профиля", e)
+                res["how"] = "grid"
+                res["zero"], res["total"] = _ig_grid(page, res["user"])
             res["ok"] = True
         except Exception as e:
             _fail(page, res, e, "ig_list")
