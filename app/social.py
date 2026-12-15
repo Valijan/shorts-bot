@@ -329,11 +329,58 @@ def grid_zero(tiles: list) -> list[dict]:
     return [{"id": "", "code": c, "ts": 0, "title": ""} for c in list(seen)[2:] if seen[c] == 0]
 
 
-def _ig_grid(page, user: str, scrolls: int = 8) -> tuple[list, int]:
-    """Запасной путь без API: вкладка «Reels» профиля, просмотры — цифра на плитке."""
+VIEW_KEYS = ("play_count", "ig_play_count", "view_count", "video_play_count", "video_view_count")
+
+
+def items_from_json(obj, out: dict | None = None) -> dict:
+    """Из любого JSON, который грузит страница профиля (API, GraphQL), достаёт ролики:
+    {code: item в формате feed/user — code, pk, media_type=2, taken_at, play_count, caption}."""
+    out = {} if out is None else out
+    if isinstance(obj, dict):
+        code = obj.get("code") or obj.get("shortcode")
+        views = next((obj[k] for k in VIEW_KEYS if isinstance(obj.get(k), int)), None)
+        if isinstance(code, str) and views is not None:
+            cap = obj.get("caption")
+            if not isinstance(cap, dict):   # в GraphQL подпись лежит в edge_media_to_caption
+                edges = ((obj.get("edge_media_to_caption") or {}).get("edges") or [{}])
+                cap = {"text": ((edges[0] or {}).get("node") or {}).get("text", "")}
+            old = out.get(code) or {}
+            out[code] = {"code": code, "pk": obj.get("pk") or obj.get("id") or old.get("pk", ""),
+                         "media_type": 2, "play_count": max(views, old.get("play_count", 0)),
+                         "taken_at": obj.get("taken_at") or obj.get("taken_at_timestamp") or old.get("taken_at", 0),
+                         "caption": cap if cap.get("text") else old.get("caption", cap)}
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                items_from_json(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                items_from_json(v, out)
+    return out
+
+
+def _ig_grid(page, user: str, scrolls: int = 10) -> dict:
+    """Вкладка «Reels» профиля. Просмотры берём из данных, которые грузит сама страница
+    (их же Instagram рисует на плитках); если не вышло — из цифр на плитках.
+    {'items': [...] в формате feed/user, 'tiles': [(код, текст)], 'shot': None}"""
+    import json
+    seen: dict = {}
+
+    def on_resp(r):
+        try:
+            if "json" in (r.headers.get("content-type") or "") or "/graphql" in r.url or "/api/v1/" in r.url:
+                txt = r.text()
+                if '"code"' in txt or '"shortcode"' in txt:
+                    items_from_json(json.loads(txt.removeprefix("for (;;);")), seen)
+        except Exception:
+            pass
+
+    page.on("response", on_resp)
     page.goto(f"https://www.instagram.com/{user}/reels/", wait_until="domcontentloaded", timeout=90000)
-    page.wait_for_timeout(5000)
+    page.wait_for_timeout(6000)
     _dismiss_ig(page, 2)
+    if "/accounts/login" in page.url:
+        raise RuntimeError("не выполнен вход в Instagram — нажми «🔑» в меню публикации")
     tiles = []
     for _ in range(scrolls):
         for href, txt in page.evaluate("""() => [...document.querySelectorAll('a[href*="/reel/"]')]
@@ -342,14 +389,21 @@ def _ig_grid(page, user: str, scrolls: int = 8) -> tuple[list, int]:
             if m:
                 tiles.append((m.group(1), txt))
         page.mouse.wheel(0, 3000)
-        page.wait_for_timeout(2000)
-    return grid_zero(tiles), len({c for c, _ in tiles})
+        page.wait_for_timeout(2500)
+    page.remove_listener("response", on_resp)
+    try:   # встроенные в саму страницу данные (первые ролики приходят прямо в HTML)
+        for blob in page.evaluate("""() => [...document.querySelectorAll('script[type="application/json"]')]
+                .map(s => s.textContent).filter(t => t.includes('play_count') || t.includes('view_count'))"""):
+            items_from_json(json.loads(blob), seen)
+    except Exception as e:
+        log.info("ig inline json: %s", e)
+    return {"items": list(seen.values()), "tiles": tiles}
 
 
 def zero_reels(chan: str = "game", pages: int = 6, user: str = "") -> dict:
-    """{'ok', 'user', 'total', 'zero': [...], 'error', 'how'} — Reels без просмотров на аккаунте канала."""
+    """{'ok', 'user', 'total', 'zero': [...], 'error', 'how', 'suspicious'} — Reels без просмотров."""
     from playwright.sync_api import sync_playwright
-    res = {"ok": False, "user": "", "total": 0, "zero": [], "error": "", "how": "api"}
+    res = {"ok": False, "user": "", "total": 0, "zero": [], "error": "", "how": "", "suspicious": False}
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
@@ -362,17 +416,29 @@ def zero_reels(chan: str = "game", pages: int = 6, user: str = "") -> dict:
                 raise RuntimeError("не выполнен вход в Instagram — нажми «🔑» в меню публикации")
             _dismiss_ig(page, 2)
             res["user"] = user.lstrip("@") or _ig_username(page, uid)
-            try:
-                items = _ig_items(page, uid, res["user"], pages)
+            items = []
+            if res["user"]:
+                g = _ig_grid(page, res["user"])
+                items, tiles = g["items"], g["tiles"]
+                res["how"] = "page"
+                if not items and tiles:
+                    res["how"] = "tiles"
+                    res["zero"], res["total"] = grid_zero(tiles), len({c for c, _ in tiles})
+            if res["how"] != "tiles":
+                if not items:
+                    res["how"] = "api"
+                    try:
+                        items = _ig_items(page, uid, res["user"], pages)
+                    except Exception as e:
+                        if not res["user"]:
+                            raise RuntimeError(f"{e}. Не нашёл ник аккаунта — пришли /igclean и ник, "
+                                               "например /igclean narezchik.xray")
+                        raise RuntimeError(f"на странице профиля @{res['user']} нет роликов, "
+                                           f"а API Instagram не отвечает ({e})")
                 res["total"] = sum(1 for i in items if i.get("media_type") == 2)
                 res["zero"] = pick_zero(items)
-            except Exception as e:
-                if not res["user"]:
-                    raise RuntimeError(f"{e}. Не нашёл ник аккаунта — пришли /igclean и ник, "
-                                       "например /igclean narezchik.xray")
-                log.warning("ig api не ответил (%s) — читаю плитки профиля", e)
-                res["how"] = "grid"
-                res["zero"], res["total"] = _ig_grid(page, res["user"])
+            # все ролики «с нулём» — почти наверняка не прочитались цифры, а не правда ноль
+            res["suspicious"] = res["total"] >= 4 and len(res["zero"]) >= res["total"] - 2
             res["ok"] = True
         except Exception as e:
             _fail(page, res, e, "ig_list")

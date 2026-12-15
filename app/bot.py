@@ -144,7 +144,7 @@ MENUS = {
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
-GLOBAL_KEYS = {"platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
+GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
                "rate_game", "rate_kino", "quiet", "pause_game", "pause_kino"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
@@ -648,7 +648,7 @@ HELP = (
     "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
     "/settings — настройки · /watermark @ник — ник на видео\n"
     "/rights — проверка прав на фильмы · /banstudio — свой список студий · /banfilm — запрет фильма\n"
-    "/igclean — убрать из Instagram ролики без просмотров (/igclean game — игровой аккаунт; можно с ником)\n"
+    "/igclean — ролики Instagram без просмотров (/igclean game — игровой) · /igauto — чистка раз в сутки\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /limits — лимит загрузок YouTube · /cancel — отмена\n"
     "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID"
@@ -967,41 +967,103 @@ async def on_rights_ok(c: CallbackQuery):
 
 
 IGCLEAN: dict = {}   # найденные ролики без просмотров: токен → {"chan", "codes"} (до перезапуска бота)
+IG_AUTO_MAX = 30     # за один проход автоудаления — не больше стольких роликов
+
+
+async def _ig_clean(bot: Bot, chat: int, chan: str, nick: str = "", auto: bool = False) -> str:
+    """Найти ролики Instagram с 0 просмотров. auto=True — удалить сразу (автоудаление включено),
+    иначе прислать список с кнопкой. Возвращает короткий итог для лога."""
+    from . import social
+    g = get_global()
+    nick = nick or g.get(f"ig_nick_{chan}", "")
+    r = await asyncio.to_thread(social.zero_reels, chan, 6, nick)
+    acc = "игровой" if chan == "game" else "кино"
+    if not r["ok"]:
+        if auto and "вход" in r["error"]:
+            return "нет входа"   # аккаунт не подключён — каждый день об этом не пишем
+        await bot.send_message(chat, f"❌ Instagram ({acc}-аккаунт): не смог проверить ролики — "
+                                     f"{html.escape(r['error'])}")
+        if r.get("shot"):
+            await bot.send_photo(chat, FSInputFile(r["shot"]), caption="Так выглядела страница")
+        return "ошибка"
+    if r["user"] and r["user"] != g.get(f"ig_nick_{chan}"):
+        set_setting(0, f"ig_nick_{chan}", r["user"])   # запомнили ник — в следующий раз не ищем
+    z = r["zero"]
+    head = (f"📸 Instagram @{html.escape(r['user'])}: проверил {r['total']} роликов, "
+            f"без просмотров — <b>{len(z)}</b>.")
+    if r["suspicious"]:
+        await bot.send_message(chat, head + "\nПочти у всех роликов 0 — похоже, бот не прочитал цифры. "
+                                            "Ничего не удаляю, пришли этот отчёт Claude.")
+        return "подозрительно"
+    if not z:
+        if not auto:
+            await bot.send_message(chat, head)
+        return "чисто"
+    lines = [f"• {time.strftime('%d.%m', time.localtime(i['ts'])) + ' ' if i['ts'] else ''}"
+             f"<a href=\"https://www.instagram.com/reel/{i['code']}/\">{html.escape(i['title'] or i['code'])}</a>"
+             for i in z[:40]]
+    more = f"\n…и ещё {len(z) - 40}" if len(z) > 40 else ""
+    if auto and g.get("ig_autoclean") == "on":
+        todo = z[:IG_AUTO_MAX]
+        res = await asyncio.to_thread(social.delete_reels, chan, [i["code"] for i in todo])
+        txt = f"🗑 Instagram @{html.escape(r['user'])}: удалил {len(res['done'])} роликов без просмотров."
+        if res["failed"]:
+            txt += f"\n❌ Не вышло {len(res['failed'])}: {html.escape(next(iter(res['failed'].values())))}"
+        await bot.send_message(chat, txt + "\nВыключить автоудаление: /igauto off", disable_notification=True)
+        if res.get("shot") and not res["done"]:
+            await bot.send_photo(chat, FSInputFile(res["shot"]), caption="Где остановилось удаление")
+        return f"удалено {len(res['done'])}"
+    tok = uuid.uuid4().hex[:8]
+    IGCLEAN[tok] = {"chan": chan, "codes": [i["code"] for i in z]}
+    await bot.send_message(chat, head + "\n\n" + "\n".join(lines) + more +
+                           "\n\nУдаление насовсем, вернуть нельзя. Удалять сам каждый день: /igauto on",
+                           disable_web_page_preview=True,
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                               [InlineKeyboardButton(text=f"🗑 Удалить {len(z)}", callback_data=f"igdel:{tok}")],
+                               [InlineKeyboardButton(text="Не удалять", callback_data=f"igdel:{tok}:no")]]))
+    return f"найдено {len(z)}"
 
 
 @router.message(Command("igclean"))
 async def igclean_cmd(m: Message, command: CommandObject):
-    """Ролики Instagram с 0 просмотров: показать список, удалить — только по кнопке."""
-    from . import social
+    """Ролики Instagram с 0 просмотров: показать список, удалить — по кнопке."""
     args = (command.args or "").split()
     chan = "game" if any(a.lower() in ("game", "игры") for a in args) else "kino"
     nick = next((a.lstrip("@") for a in args if a.lower() not in ("game", "игры", "kino", "кино")), "")
     note = await m.answer(f"🔎 Ищу ролики без просмотров в Instagram "
                           f"({'игровой' if chan == 'game' else 'кино'}-аккаунт)… Это пара минут.")
-    r = await asyncio.to_thread(social.zero_reels, chan, 6, nick)
-    if not r["ok"]:
-        if r.get("shot"):
-            await m.answer_photo(FSInputFile(r["shot"]), caption="Так выглядела страница")
-        return await note.edit_text(f"❌ Не получилось: {html.escape(r['error'])}")
-    z = r["zero"]
-    head = (f"📸 Instagram @{html.escape(r['user'])}: проверил {r['total']} роликов, "
-            f"без просмотров (старше 12 ч) — <b>{len(z)}</b>."
-            + ("\n<i>Instagram не отдал данные напрямую, посчитал по цифрам на плитках профиля.</i>"
-               if r.get("how") == "grid" else ""))
-    if not z:
-        return await note.edit_text(head)
-    tok = uuid.uuid4().hex[:8]
-    IGCLEAN[tok] = {"chan": chan, "codes": [i["code"] for i in z]}
-    lines = [f"• {time.strftime('%d.%m', time.localtime(i['ts'])) if i['ts'] else ''} "
-             f"<a href=\"https://www.instagram.com/reel/{i['code']}/\">{html.escape(i['title'] or i['code'])}</a>"
-             for i in z[:40]]
-    more = f"\n…и ещё {len(z) - 40}" if len(z) > 40 else ""
-    await note.edit_text(head + "\n\n" + "\n".join(lines) + more +
-                         "\n\nУдаление насовсем, вернуть нельзя. Удаляю по одному, с паузами.",
-                         disable_web_page_preview=True,
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                             [InlineKeyboardButton(text=f"🗑 Удалить {len(z)}", callback_data=f"igdel:{tok}")],
-                             [InlineKeyboardButton(text="Не удалять", callback_data=f"igdel:{tok}:no")]]))
+    await _ig_clean(m.bot, m.chat.id, chan, nick)
+    try:
+        await note.delete()
+    except Exception:
+        pass
+
+
+@router.message(Command("igauto"))
+async def igauto_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip().lower()
+    if arg in ("on", "off"):
+        set_setting(m.from_user.id, "ig_autoclean", arg)
+    on = get_global().get("ig_autoclean") == "on"
+    await m.answer("📸 <b>Чистка Instagram раз в сутки</b>\n"
+                   + ("Сейчас: <b>удаляю сам</b> ролики старше 12 часов с 0 просмотров (до 30 за раз) и присылаю итог."
+                      if on else "Сейчас: <b>только отчёт</b> — присылаю список с кнопкой «Удалить».")
+                   + "\n\n<code>/igauto on</code> — удалять самому · <code>/igauto off</code> — только отчёт\n"
+                     "Проверить сейчас: /igclean (кино) · /igclean game")
+
+
+async def ig_auto(bot: Bot):
+    """Раз в сутки (и через 20 минут после запуска): чистка Instagram на обоих аккаунтах."""
+    await asyncio.sleep(1200)
+    while True:
+        owner = next(iter(cfg.ALLOWED_USERS), 0)
+        for chan in ("kino", "game"):
+            try:
+                if owner:
+                    log.info("ig auto %s: %s", chan, await _ig_clean(bot, owner, chan, auto=True))
+            except Exception:
+                log.exception("ig auto %s", chan)
+        await asyncio.sleep(86400)
 
 
 @router.callback_query(F.data.startswith("igdel:"))
@@ -4353,6 +4415,7 @@ async def main():
     asyncio.create_task(auto_selftest(bot))
     asyncio.create_task(views_snapshots())
     asyncio.create_task(campfix_auto(bot))
+    asyncio.create_task(ig_auto(bot))
     _migrate_camps()
     _migrate_censor()
     _migrate_kino_mark()

@@ -33,3 +33,20 @@ def test_grid_zero_skips_two_newest():
     from app.social import grid_zero
     tiles = [("n1", "0"), ("n2", "0"), ("a", "0\n♥ 2"), ("a", "0"), ("b", "15"), ("c", ""), ("d", "0")]
     assert [i["code"] for i in grid_zero(tiles)] == ["a", "d"]
+
+
+def test_items_from_json_api_and_graphql():
+    from app.social import items_from_json, pick_zero
+    api = {"data": {"xdt_api__v1__clips__user__connection_v2": {"edges": [
+        {"node": {"media": {"code": "A1", "pk": "11", "play_count": 0, "taken_at": NOW - 86400,
+                            "caption": {"text": "Фильм"}}}},
+        {"node": {"media": {"code": "B2", "pk": "22", "play_count": 140, "taken_at": NOW - 86400}}}]}}}
+    gql = {"user": {"edge_owner_to_timeline_media": {"edges": [
+        {"node": {"shortcode": "C3", "id": "33", "video_view_count": 0, "taken_at_timestamp": NOW - 3600 * 30,
+                  "edge_media_to_caption": {"edges": [{"node": {"text": "Сцена"}}]}}},
+        {"node": {"shortcode": "D4", "id": "44", "like_count": 3}}]}}}
+    got = items_from_json(gql, items_from_json(api))
+    assert set(got) == {"A1", "B2", "C3"}
+    zero = pick_zero(list(got.values()), NOW)
+    assert sorted(i["code"] for i in zero) == ["A1", "C3"]
+    assert {i["code"]: i["title"] for i in zero} == {"A1": "Фильм", "C3": "Сцена"}
