@@ -257,10 +257,20 @@ def parse_count(txt: str) -> int | None:
 
 def _ig_username(page, uid: str) -> str:
     """Ник своего аккаунта: ссылка «Профиль» в боковом меню, иначе API users/<id>/info."""
+    # меню бывает свёрнуто до значков (узкое окно) — тогда у ссылки нет текста, ищем по аватарке
     name = page.evaluate("""() => {
+        const nick = h => ((h || '').split('/')[1] || '');
         for (const a of document.querySelectorAll('a[href^="/"]')) {
             const t = (a.innerText || '').trim();
-            if (t === 'Профиль' || t === 'Profile') return a.getAttribute('href').split('/')[1];
+            if (t === 'Профиль' || t === 'Profile') return nick(a.getAttribute('href'));
+        }
+        for (const img of document.querySelectorAll('img[alt]')) {
+            const alt = img.getAttribute('alt').toLowerCase();
+            const a = img.closest('a[href^="/"]');
+            if (a && (alt.includes('фото профиля') || alt.includes('profile picture'))) {
+                const n = nick(a.getAttribute('href'));
+                if (n && alt.includes(n.toLowerCase())) return n;
+            }
         }
         return '';
     }""")
@@ -336,7 +346,7 @@ def _ig_grid(page, user: str, scrolls: int = 8) -> tuple[list, int]:
     return grid_zero(tiles), len({c for c, _ in tiles})
 
 
-def zero_reels(chan: str = "game", pages: int = 6) -> dict:
+def zero_reels(chan: str = "game", pages: int = 6, user: str = "") -> dict:
     """{'ok', 'user', 'total', 'zero': [...], 'error', 'how'} — Reels без просмотров на аккаунте канала."""
     from playwright.sync_api import sync_playwright
     res = {"ok": False, "user": "", "total": 0, "zero": [], "error": "", "how": "api"}
@@ -351,14 +361,15 @@ def zero_reels(chan: str = "game", pages: int = 6) -> dict:
             if "login" in page.url or not uid:
                 raise RuntimeError("не выполнен вход в Instagram — нажми «🔑» в меню публикации")
             _dismiss_ig(page, 2)
-            res["user"] = _ig_username(page, uid)
+            res["user"] = user.lstrip("@") or _ig_username(page, uid)
             try:
                 items = _ig_items(page, uid, res["user"], pages)
                 res["total"] = sum(1 for i in items if i.get("media_type") == 2)
                 res["zero"] = pick_zero(items)
             except Exception as e:
                 if not res["user"]:
-                    raise
+                    raise RuntimeError(f"{e}. Не нашёл ник аккаунта — пришли /igclean и ник, "
+                                       "например /igclean narezchik.xray")
                 log.warning("ig api не ответил (%s) — читаю плитки профиля", e)
                 res["how"] = "grid"
                 res["zero"], res["total"] = _ig_grid(page, res["user"])

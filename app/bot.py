@@ -648,7 +648,7 @@ HELP = (
     "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
     "/settings — настройки · /watermark @ник — ник на видео\n"
     "/rights — проверка прав на фильмы · /banstudio — свой список студий · /banfilm — запрет фильма\n"
-    "/igclean — убрать из Instagram ролики без просмотров (/igclean game — игровой аккаунт)\n"
+    "/igclean — убрать из Instagram ролики без просмотров (/igclean game — игровой аккаунт; можно с ником)\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /limits — лимит загрузок YouTube · /cancel — отмена\n"
     "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID"
@@ -973,10 +973,12 @@ IGCLEAN: dict = {}   # найденные ролики без просмотро
 async def igclean_cmd(m: Message, command: CommandObject):
     """Ролики Instagram с 0 просмотров: показать список, удалить — только по кнопке."""
     from . import social
-    chan = "game" if (command.args or "").strip().lower() in ("game", "игры") else "kino"
+    args = (command.args or "").split()
+    chan = "game" if any(a.lower() in ("game", "игры") for a in args) else "kino"
+    nick = next((a.lstrip("@") for a in args if a.lower() not in ("game", "игры", "kino", "кино")), "")
     note = await m.answer(f"🔎 Ищу ролики без просмотров в Instagram "
                           f"({'игровой' if chan == 'game' else 'кино'}-аккаунт)… Это пара минут.")
-    r = await asyncio.to_thread(social.zero_reels, chan)
+    r = await asyncio.to_thread(social.zero_reels, chan, 6, nick)
     if not r["ok"]:
         if r.get("shot"):
             await m.answer_photo(FSInputFile(r["shot"]), caption="Так выглядела страница")
