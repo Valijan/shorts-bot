@@ -117,21 +117,51 @@ def campaign_videos(cid: str) -> list[dict]:
     return [{"id": v, **o} for v, o in owners().items() if o["camp"] == cid]
 
 
+def views_at(points: list, t_end: float, now_views: int | None = None) -> tuple[int | None, str]:
+    """Просмотры на конец окна учёта по замерам [[время, просмотры], …].
+    → (просмотры, точность): exact — замер в пределах суток от конца окна или между двумя замерами;
+    low — последний замер раньше (на конец окна было не меньше); high — замеров в окне нет, есть только
+    поздние (на конец окна было не больше); None — данных нет."""
+    pts = sorted((t, v) for t, v in points if v is not None)
+    before = [p for p in pts if p[0] <= t_end]
+    after = [p for p in pts if p[0] > t_end]
+    if before and after:
+        (t0, v0), (t1, v1) = before[-1], after[0]
+        if t_end - t0 <= 6 * 3600:
+            return v0, "exact"
+        return int(v0 + (v1 - v0) * (t_end - t0) / max(1.0, t1 - t0)), "exact"
+    if before:
+        return before[-1][1], ("exact" if t_end - before[-1][0] <= 86400 else "low")
+    if after:
+        return after[0][1], "high"
+    return now_views, "high" if now_views is not None else ""
+
+
 def snapshot(camps: dict, progress=None) -> int:
-    """Записать сегодняшние просмотры роликов, чьё окно ещё не закрылось. Возвращает число замеров."""
-    snap, n = _load_snap(), 0
-    for cid, c in camps.items():
-        win = window_days(c) * 86400
-        for v in campaign_videos(cid):
-            if time.time() - v["ts"] > win + 86400:
-                continue
-            try:
-                i = _info(v["id"])
-                snap.setdefault(v["id"], []).append([time.time(), i["views"]])
-                n += 1
-                progress and progress(f"📈 Просмотры: {n}…")
-            except Exception as e:
-                log.warning("views %s: %s", v["id"], e)
+    """Раз в сутки записать просмотры всех Shorts кампаний, чьё окно ещё не закрылось (и сутки после —
+    чтобы был замер ровно на конец окна). Ролики берём и из журнала, и с канала по тегам."""
+    snap, n, own = _load_snap(), 0, owners()
+    ids = {v: o.get("camp", "") for v, o in own.items()}
+    try:
+        for vid in channel_shorts(limit=200):
+            ids.setdefault(vid, "")
+    except Exception as e:
+        log.warning("snapshot: список канала: %s", e)
+    for vid in ids:
+        try:
+            i = _info(vid)
+        except Exception as e:
+            log.warning("views %s: %s", vid, e)
+            continue
+        cid = detect_camp(i, camps, own.get(vid))
+        if not cid:
+            continue
+        pub = i.get("ts") or own.get(vid, {}).get("ts") or time.time()
+        if time.time() - pub > (window_days(camps[cid]) + 2) * 86400:
+            continue
+        snap.setdefault(vid, []).append([time.time(), i["views"]])
+        n += 1
+        progress and progress(f"📈 Просмотры: {n}…")
     SNAP.write_text(json.dumps(snap), encoding="utf-8")
     return n
 
@@ -228,7 +258,9 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             ids.append(v)
     groups: dict[str, list] = {cid: [] for cid in camps}
     groups[""] = []
-    sums = {cid: 0 for cid in groups}
+    sums = {cid: 0 for cid in groups}      # окно закрыто — засчитано
+    pending = {cid: 0 for cid in groups}   # окно идёт — по сегодняшним просмотрам, может вырасти
+    unsure = 0
     views_all, gone, seen_t, dups = 0, [], {}, {}
     for k, vid in enumerate(ids, 1):
         progress and progress(f"💵 Ролик {k}/{len(ids)}…")
@@ -255,19 +287,28 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         win = window_days(c)
         pub = i["ts"] or own.get(vid, {}).get("ts", time.time())
         age = (time.time() - pub) / 86400
-        views = i["views"]
-        if age > win:   # окно закрыто — платят по просмотрам на N-й день (последний замер внутри окна)
-            inside = [vv for t, vv in snap.get(vid, []) if t <= pub + win * 86400]
-            views = max(inside) if inside else None
         chk = check(i, cid, camps, own.get(vid), dup=seen_t[key] > 1 and "дубль" in link)
         fails = chk["fix"] + chk["manual"]
-        if views is None:
-            money, vtxt = 0, f"{_n(i['views'])} просм., окно {win} дн закрыто — замеров в нём нет"
-        else:
+        low_tier = min((need for need, _ in rates), default=0)
+        if age <= win:   # окно учёта идёт: сколько уже набрано и сколько дней осталось
+            views = i["views"]
             money = 0 if fails else payout(views, rates)
-            vtxt = f"{_n(views)} просм." + (f" (на {win}-й день)" if age > win else
-                                             f", ещё {max(0, win - age):.0f} дн учёта")
-        sums[cid] += money
+            pending[cid] += money
+            left = max(0.0, win - age)
+            vtxt = (f"{_n(views)} просм., идёт учёт — ещё {left:.0f} дн"
+                    + (f", до выплаты не хватает {_n(low_tier - views)}" if low_tier and views < low_tier else ""))
+        else:   # окно закрыто: платят по просмотрам на конец {win}-го дня
+            views, how = views_at(snap.get(vid, []), pub + win * 86400, i["views"])
+            if how == "high" and low_tier and views is not None and views < low_tier:
+                how = "exact"   # и сейчас меньше порога — значит и на {win}-й день было меньше: точно 0
+            money = 0 if fails or views is None else payout(views, rates)
+            if how == "high" and money:   # замера на конец окна нет — знаем только «не больше»
+                unsure += money
+                vtxt = f"≤ {_n(views)} просм. на {win}-й день (замера в окне нет — сумма не точная)"
+                money = 0
+            else:
+                vtxt = f"{_n(views or 0)} просм. на {win}-й день" + (" (не меньше)" if how == "low" else "")
+            sums[cid] += money
         line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
         if fails:
             line += "\n    ⚠️ " + html.escape("; ".join(fails))
@@ -278,13 +319,19 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         SNAP.write_text(json.dumps(snap), encoding="utf-8")
     except OSError:
         pass
-    total = sum(sums.values())
-    out = [f"💵 <b>Заработок: {_n(total)} ₽</b> · Shorts на канале: {len(ids)}, просмотров всего {_n(views_all)}"]
+    total, wait = sum(sums.values()), sum(pending.values())
+    out = [f"💵 <b>Заработано: {_n(total)} ₽</b> — окно учёта закрыто, по условиям стримеров"
+           + (f"\n⏳ Идёт учёт: <b>{_n(wait)} ₽</b> по сегодняшним просмотрам — может вырасти" if wait else "")
+           + (f"\n❔ Без точных данных: до {_n(unsure)} ₽ (не было замера на конец окна)" if unsure else "")
+           + f"\nShorts на канале: {len(ids)}, просмотров всего {_n(views_all)}"]
     for cid, c in camps.items():
         if groups[cid]:
-            nxt = min((need for need, _ in parse_rates(c.get("rates") or c.get("raw") or "")), default=0)
-            out.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽ · роликов {len(groups[cid])}"
-                       + (f" (выплата от {_n(nxt)} просм.)" if nxt else "") + "\n" + "\n".join(groups[cid]))
+            rs = parse_rates(c.get("rates") or c.get("raw") or "")
+            tiers = ", ".join(f"{_n(need)}→{_n(pay)} ₽" for need, pay in sorted(rs))
+            out.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽"
+                       + (f" + идёт учёт {_n(pending[cid])} ₽" if pending[cid] else "")
+                       + f" · роликов {len(groups[cid])}\n<i>За {window_days(c)} дн: {tiers}</i>\n"
+                       + "\n".join(groups[cid]))
     if groups[""]:
         out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
                    + "\n".join(groups[""]))
