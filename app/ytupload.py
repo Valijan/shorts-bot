@@ -476,6 +476,36 @@ def public_gone(vid: str, tries: int = 4, pause: int = 10) -> bool:
     return False
 
 
+def cookies_file(chan: str = "game", max_age: int = 6 * 3600) -> Path | None:
+    """Куки YouTube из профиля браузера канала (там уже выполнен вход) → cookies.txt для yt-dlp.
+    Без них YouTube на скачивание отвечает «Sign in to confirm you're not a bot». Обновляем раз в 6 часов."""
+    from playwright.sync_api import sync_playwright
+    out = cfg.DATA_DIR / f"yt_cookies_{chan}.txt"
+    if out.exists() and time.time() - out.stat().st_mtime < max_age:
+        return out
+    try:
+        with sync_playwright() as p:
+            ctx = _context(p, headless=True, chan=chan)
+            try:
+                cks = [c for c in ctx.cookies() if any(d in c.get("domain", "") for d in ("youtube.com", "google.com"))]
+            finally:
+                ctx.close()
+    except Exception as e:
+        log.warning("куки профиля не взялись: %s", e)
+        return out if out.exists() else None
+    if not any(c["name"] in ("SID", "__Secure-3PSID", "LOGIN_INFO") for c in cks):
+        log.warning("в профиле канала %s нет входа в YouTube — куки не годятся", chan)
+        return None
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cks:
+        dom = c["domain"]
+        lines.append("\t".join([dom, "TRUE" if dom.startswith(".") else "FALSE", c.get("path", "/"),
+                                "TRUE" if c.get("secure") else "FALSE", str(int(c.get("expires") or 0) if
+                                (c.get("expires") or 0) > 0 else 0), c["name"], c["value"]]))
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
 def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
                       progress=None, nick: str = "", line: str = "") -> dict:
     """Через YouTube API (если вход в API сделан), что не вышло — через Studio в браузере."""

@@ -84,3 +84,15 @@ def test_same_streamer_other_spelling_not_forbidden():
     camps = {"a": {"label": "TWITCH: Oneshotmlbb"}, "b": {"label": "Twitch: oneshotmlbb"}}
     e = B.qa_expect({"content": "mlbb", "camp_id": "a", "camp_label": "TWITCH: Oneshotmlbb"}, camps)
     assert not any("oneshot" in f.lower() for f in e["forbid"])
+
+
+def test_audit_download_fail_one_line(monkeypatch):
+    from app import earn, ytupload
+    monkeypatch.setattr(earn, "channel_shorts", lambda: ["a", "b"])
+    monkeypatch.setattr(earn, "owners", lambda: {})
+    monkeypatch.setattr(earn, "_info", lambda v: {"title": "x #SmetanaMlbb", "desc": "#SmetanaMlbb", "views": 1})
+    monkeypatch.setattr(earn, "detect_camp", lambda i, c, o: "s")
+    monkeypatch.setattr(ytupload, "cookies_file", lambda ch: None)
+    monkeypatch.setattr(qa, "_download", lambda *a: (_ for _ in ()).throw(RuntimeError("Sign in to confirm")))
+    txt = qa.audit_channel({"s": {"name": "S", "label": "TWITCH: S", "tags": "#SmetanaMlbb"}}, 30, None, "@x")
+    assert "не проверены у 2" in txt and "Sign in" not in txt and "✅ В порядке: 0" in txt

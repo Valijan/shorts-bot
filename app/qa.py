@@ -91,7 +91,7 @@ def check(path: Path, expect: dict) -> dict:
             "shot": imgs[len(imgs) // 2] if imgs else None}
 
 
-def _download(vid: str, d: Path) -> Path | None:
+def _download(vid: str, d: Path, cookies: Path | None = None) -> Path | None:
     """Ролик с канала в низком качестве — только чтобы прочитать надписи на кадрах."""
     from yt_dlp import YoutubeDL
     from . import config as cfg
@@ -99,6 +99,8 @@ def _download(vid: str, d: Path) -> Path | None:
             "format": "best[height<=720][ext=mp4]/best[height<=720]/best", "socket_timeout": 30}
     if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
+    elif cookies:   # вход из профиля браузера канала — иначе YouTube требует «подтвердить, что не бот»
+        opts["cookiefile"] = str(cookies)
     with YoutubeDL(opts) as y:
         y.download([f"https://www.youtube.com/shorts/{vid}"])
     return next(iter(d.glob(f"{vid}.*")), None)
@@ -117,7 +119,13 @@ def audit_channel(camps: dict, limit: int | None = 30, progress=None, own: str =
     own_label = own or pipeline.own_label("game")
     own = earn.owners()
     tmp = Path(tempfile.mkdtemp(prefix="qa_"))
-    good, bad, skipped = 0, [], 0
+    good, bad, skipped, nodl = 0, [], 0, 0
+    from . import ytupload
+    try:
+        cookies = ytupload.cookies_file("game")
+    except Exception as e:
+        log.warning("cookies: %s", e)
+        cookies = None
     try:
         for k, vid in enumerate(ids, 1):
             progress and progress(f"🔎 Ролик {k}/{len(ids)}…")
@@ -137,27 +145,34 @@ def audit_channel(camps: dict, limit: int | None = 30, progress=None, own: str =
                     probs.append(f"нет {t} в названии")
                 if not earn._has(t, i["desc"]):
                     probs.append(f"нет {t} в описании")
+            seen = False
             try:
-                f = _download(vid, tmp)
+                f = _download(vid, tmp, cookies)
                 if f:
                     r = check(f, {**exp, "tags": ""})   # теги уже проверили выше — и в описании тоже
                     probs += [p for p in r["problems"] if not p.startswith("нет тега")]
+                    seen = True
                     f.unlink(missing_ok=True)
                 else:
-                    probs.append("видео не скачалось — надпись не проверена")
+                    nodl += 1
             except Exception as e:
-                probs.append(f"видео не скачалось ({str(e)[:60]}) — надпись не проверена")
+                log.warning("audit download %s: %s", vid, str(e)[:120])
+                nodl += 1   # одной строкой в итоге, а не у каждого ролика
             link = f"<a href='https://youtube.com/shorts/{vid}'>{html.escape(i['title'][:45])}</a>"
             who = f" [{html.escape(c.get('name', ''))}]" if c else ""
             if probs:
                 bad.append(f"⚠️ {link}{who}\n   " + "; ".join(html.escape(p) for p in probs))
-            else:
+            elif seen:   # в порядке — только если и надпись на видео проверена
                 good += 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     head = f"🔎 <b>Проверка канала</b> — {len(ids)} последних Shorts\n✅ В порядке: {good}"
     if skipped:
         head += f"\n❔ Не открылись: {skipped}"
+    if nodl:
+        head += (f"\n⚠️ Надписи на видео не проверены у {nodl} (теги у них проверены): YouTube не дал скачать"
+                 + (" (вход в профиле браузера канала не найден — нажми «🔑 YouTube: Игры» в 🔑 Аккаунтах)"
+                    if not cookies else ""))
     if not bad:
         return head
     return (head + f"\n⚠️ С замечаниями: {len(bad)}\n\n" + "\n".join(bad)
