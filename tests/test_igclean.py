@@ -50,3 +50,29 @@ def test_items_from_json_api_and_graphql():
     zero = pick_zero(list(got.values()), NOW)
     assert sorted(i["code"] for i in zero) == ["A1", "C3"]
     assert {i["code"]: i["title"] for i in zero} == {"A1": "Фильм", "C3": "Сцена"}
+
+
+def test_shortcode_ts():
+    from app.social import shortcode_ts
+    import datetime
+    t = datetime.datetime.fromtimestamp(shortcode_ts("Dg3EY0BtTzp"), datetime.timezone.utc)
+    assert (t.year, t.month, t.day, t.hour, t.minute) == (2026, 12, 12, 19, 35)
+    assert shortcode_ts("") == 0 and shortcode_ts("!!") == 0
+
+
+def test_ig_views_preferred_over_play_count():
+    from app.social import items_from_json
+    got = items_from_json({"media": {"code": "X", "play_count": 57, "ig_play_count": 0, "taken_at": 1}})
+    assert got["X"]["play_count"] == 0
+
+
+def test_tiles_override_page_data():
+    """Случай 16.12: страница отдала play_count с Facebook (>0), а на плитке — 0, как в приложении."""
+    from app.social import merge_views, pick_zero, shortcode_ts
+    now = shortcode_ts("Dg3EY0BtTzp") + 3 * 86400
+    items = [{"code": "Dg3EY0BtTzp", "pk": "1", "media_type": 2, "play_count": 40, "taken_at": now - 3 * 86400,
+              "caption": {"text": "Часть 1"}},
+             {"code": "Dg28fqMNfWQ", "pk": "2", "media_type": 2, "play_count": 9, "taken_at": now - 3 * 86400}]
+    tiles = [("Dg3EY0BtTzp", "0"), ("Dg28fqMNfWQ", "145"), ("Dg28WfONlKd", "0\n♥ 1"), ("Dg2_eKMNuvo", "")]
+    got = sorted(i["code"] for i in pick_zero(merge_views(items, tiles), now))
+    assert got == ["Dg28WfONlKd", "Dg3EY0BtTzp"]   # плиточный без данных страницы тоже, дата — из кода

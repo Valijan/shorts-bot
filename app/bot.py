@@ -990,7 +990,8 @@ async def _ig_clean(bot: Bot, chat: int, chan: str, nick: str = "", auto: bool =
         set_setting(0, f"ig_nick_{chan}", r["user"])   # запомнили ник — в следующий раз не ищем
     z = r["zero"]
     head = (f"📸 Instagram @{html.escape(r['user'])}: проверил {r['total']} роликов, "
-            f"без просмотров — <b>{len(z)}</b>.")
+            f"без просмотров — <b>{len(z)}</b>."
+            + (f"\n<i>Просмотры: {html.escape(r['how'])}</i>" if r.get("how") else ""))
     if r["suspicious"]:
         await bot.send_message(chat, head + "\nПочти у всех роликов 0 — похоже, бот не прочитал цифры. "
                                             "Ничего не удаляю, пришли этот отчёт Claude.")

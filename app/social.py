@@ -329,7 +329,37 @@ def grid_zero(tiles: list) -> list[dict]:
     return [{"id": "", "code": c, "ts": 0, "title": ""} for c in list(seen)[2:] if seen[c] == 0]
 
 
-VIEW_KEYS = ("play_count", "ig_play_count", "view_count", "video_play_count", "video_view_count")
+# сначала просмотры именно в Instagram: play_count у Reels — сумма с Facebook (кросспостинг),
+# поэтому в приложении у ролика «0», а в play_count уже есть просмотры
+VIEW_KEYS = ("ig_play_count", "view_count", "play_count", "video_play_count", "video_view_count")
+_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def shortcode_ts(code: str) -> float:
+    """Время публикации из кода ролика (в коде зашит id, а в id — миллисекунды). 0 — код не разобрать."""
+    n = 0
+    for ch in (code or "")[:11]:
+        if ch not in _B64:
+            return 0
+        n = n * 64 + _B64.index(ch)
+    ts = ((n >> 23) + 1314220021721) / 1000
+    return ts if code and 1.4e9 < ts < 3e9 else 0
+
+
+def merge_views(items: list, tiles: list) -> list:
+    """Цифра на плитке — то же, что видишь в приложении, она главнее данных страницы.
+    Ролики, которые есть только на плитках, тоже берём; дату восстанавливаем из кода."""
+    by = {i["code"]: dict(i) for i in items if i.get("code")}
+    for code, txt in tiles:
+        n = parse_count((txt or "").split("\n")[0])
+        if n is None:
+            continue
+        it = by.setdefault(code, {"code": code, "pk": "", "media_type": 2, "caption": {"text": ""}})
+        it["play_count"] = n
+        it["src"] = "tile"
+        if not it.get("taken_at"):
+            it["taken_at"] = shortcode_ts(code)
+    return list(by.values())
 
 
 def items_from_json(obj, out: dict | None = None) -> dict:
@@ -419,24 +449,21 @@ def zero_reels(chan: str = "game", pages: int = 6, user: str = "") -> dict:
             items = []
             if res["user"]:
                 g = _ig_grid(page, res["user"])
-                items, tiles = g["items"], g["tiles"]
-                res["how"] = "page"
-                if not items and tiles:
-                    res["how"] = "tiles"
-                    res["zero"], res["total"] = grid_zero(tiles), len({c for c, _ in tiles})
-            if res["how"] != "tiles":
-                if not items:
-                    res["how"] = "api"
-                    try:
-                        items = _ig_items(page, uid, res["user"], pages)
-                    except Exception as e:
-                        if not res["user"]:
-                            raise RuntimeError(f"{e}. Не нашёл ник аккаунта — пришли /igclean и ник, "
-                                               "например /igclean narezchik.xray")
-                        raise RuntimeError(f"на странице профиля @{res['user']} нет роликов, "
-                                           f"а API Instagram не отвечает ({e})")
-                res["total"] = sum(1 for i in items if i.get("media_type") == 2)
-                res["zero"] = pick_zero(items)
+                items = merge_views(g["items"], g["tiles"])
+                n_tile = sum(1 for i in items if i.get("src") == "tile")
+                res["how"] = f"плитки {n_tile}, данные страницы {len(items) - n_tile}"
+            if not items:
+                res["how"] = "api"
+                try:
+                    items = _ig_items(page, uid, res["user"], pages)
+                except Exception as e:
+                    if not res["user"]:
+                        raise RuntimeError(f"{e}. Не нашёл ник аккаунта — пришли /igclean и ник, "
+                                           "например /igclean narezchik.xray")
+                    raise RuntimeError(f"на странице профиля @{res['user']} нет роликов, "
+                                       f"а API Instagram не отвечает ({e})")
+            res["total"] = sum(1 for i in items if i.get("media_type") == 2)
+            res["zero"] = pick_zero(items)
             # все ролики «с нулём» — почти наверняка не прочитались цифры, а не правда ноль
             res["suspicious"] = res["total"] >= 4 and len(res["zero"]) >= res["total"] - 2
             res["ok"] = True
