@@ -198,3 +198,123 @@ def upload(key: str, path: Path, caption: str, chan: str = "game") -> dict:
         finally:
             ctx.close()
     return res
+
+
+# ── Чистка Instagram: ролики без просмотров ───────────────────────────────────────────────────
+# Instagram не даёт рекомендаций аккаунтам, которые за 30 дней выложили 10+ чужих роликов без своей
+# переработки (фильмы, нарезки), и пишет в «Статусе аккаунта», что контент не оригинальный.
+# Ролики с 0 просмотров ничего не дают, а «тянут» аккаунт вниз — их можно убрать одной командой.
+
+IG_APP_ID = "936619743392459"   # публичный id веб-версии Instagram, без него внутренний API отвечает 400
+
+
+def pick_zero(items: list, now: float | None = None, min_age_h: float = 12) -> list[dict]:
+    """Из ответа feed/user — Reels старше min_age_h часов, у которых 0 просмотров.
+    Если Instagram не прислал число просмотров — ролик не трогаем: «нет данных» ≠ «ноль»."""
+    now = now or time.time()
+    out = []
+    for it in items or []:
+        if it.get("media_type") != 2:   # 2 — видео; фото и карусели не трогаем
+            continue
+        views = next((it[k] for k in ("play_count", "ig_play_count", "view_count") if it.get(k) is not None), None)
+        ts = float(it.get("taken_at") or 0)
+        if views is None or views != 0 or not ts or now - ts < min_age_h * 3600:
+            continue
+        cap = ((it.get("caption") or {}).get("text") or "").strip().splitlines()
+        out.append({"id": str(it.get("pk") or it.get("id", "")).split("_")[0], "code": it.get("code", ""),
+                    "ts": ts, "title": (cap[0] if cap else "")[:70]})
+    return out
+
+
+def _ig_api(page, path: str) -> dict:
+    """GET к внутреннему API Instagram из открытой вкладки (куки и вход — из профиля браузера)."""
+    r = page.evaluate("""async ([path, app]) => {
+        const r = await fetch(path, {credentials: 'include', headers: {'X-IG-App-ID': app,
+                                     'X-Requested-With': 'XMLHttpRequest'}});
+        return {status: r.status, text: await r.text()};
+    }""", [path, IG_APP_ID])
+    if r["status"] != 200:
+        raise RuntimeError(f"Instagram ответил {r['status']} на {path.split('?')[0]}")
+    import json
+    return json.loads(r["text"])
+
+
+def zero_reels(chan: str = "game", pages: int = 6) -> dict:
+    """{'ok', 'user', 'total', 'zero': [...], 'error'} — Reels без просмотров на аккаунте канала."""
+    from playwright.sync_api import sync_playwright
+    res = {"ok": False, "user": "", "total": 0, "zero": [], "error": ""}
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            page.goto(SITES["ig"]["home"], wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(4000)
+            uid = next((c["value"] for c in ctx.cookies() if c["name"] == "ds_user_id"
+                        and "instagram.com" in c["domain"]), "")
+            if "login" in page.url or not uid:
+                raise RuntimeError("не выполнен вход в Instagram — нажми «🔑» в меню публикации")
+            items, max_id = [], ""
+            for _ in range(pages):   # по 33 поста за запрос, до ~200 последних
+                d = _ig_api(page, f"/api/v1/feed/user/{uid}/?count=33" + (f"&max_id={max_id}" if max_id else ""))
+                items += d.get("items") or []
+                res["user"] = res["user"] or ((d.get("user") or {}).get("username") or "")
+                max_id = d.get("next_max_id") or ""
+                if not d.get("more_available") or not max_id:
+                    break
+                page.wait_for_timeout(1500)
+            res["total"] = sum(1 for i in items if i.get("media_type") == 2)
+            res["zero"] = pick_zero(items)
+            res["ok"] = True
+        except Exception as e:
+            _fail(page, res, e, "ig_list")
+        finally:
+            ctx.close()
+    return res
+
+
+def _ig_delete_one(page, code: str):
+    page.goto(f"https://www.instagram.com/reel/{code}/", wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(3500)
+    _dismiss_ig(page, 2)
+    if not _click_first(page, ["svg[aria-label='Ещё']", "svg[aria-label='Другие параметры']",
+                               "svg[aria-label='More options']", "svg[aria-label='More']"], 10000):
+        raise RuntimeError("не нашёл меню «…» у ролика")
+    page.wait_for_timeout(1000)
+    if not _click_first(page, ["div[role='dialog'] button:text-is('Удалить')",
+                               "div[role='dialog'] button:text-is('Delete')",
+                               "div[role='dialog'] [role='button']:text-is('Удалить')",
+                               "div[role='dialog'] [role='button']:text-is('Delete')"], 6000):
+        raise RuntimeError("в меню нет «Удалить» (ролик не этого аккаунта?)")
+    page.wait_for_timeout(1200)
+    # второе окно «Удалить публикацию?» — снова «Удалить»
+    if not _click_first(page, ["div[role='dialog'] button:text-is('Удалить')",
+                               "div[role='dialog'] button:text-is('Delete')"], 6000):
+        raise RuntimeError("не подтвердилось удаление")
+    page.wait_for_timeout(3000)
+
+
+def delete_reels(chan: str, codes: list[str]) -> dict:
+    """{'done': [...], 'failed': {code: ошибка}, 'shot'} — удаляет по одному, с паузами, как человек."""
+    import random
+    from playwright.sync_api import sync_playwright
+    res = {"done": [], "failed": {}, "shot": None}
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            for code in codes:
+                try:
+                    _ig_delete_one(page, code)
+                    res["done"].append(code)
+                except Exception as e:
+                    res["failed"][code] = str(e)[:150]
+                    if res["shot"] is None:
+                        tmp = {}
+                        _fail(page, tmp, e, "ig_delete")
+                        res["shot"] = tmp.get("shot")
+                    if len(res["failed"]) >= 3 and not res["done"]:   # вёрстка поменялась — не мучаем аккаунт
+                        break
+                page.wait_for_timeout(random.randint(6000, 12000))
+        finally:
+            ctx.close()
+    return res

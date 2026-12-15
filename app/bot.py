@@ -648,6 +648,7 @@ HELP = (
     "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
     "/settings — настройки · /watermark @ник — ник на видео\n"
     "/rights — проверка прав на фильмы · /banstudio — свой список студий · /banfilm — запрет фильма\n"
+    "/igclean — убрать из Instagram ролики без просмотров (/igclean game — игровой аккаунт)\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /limits — лимит загрузок YouTube · /cancel — отмена\n"
     "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID"
@@ -963,6 +964,62 @@ async def on_rights_ok(c: CallbackQuery):
     job.pop("sent", None)
     await queue.put(job)
     jobs_sync()
+
+
+IGCLEAN: dict = {}   # найденные ролики без просмотров: токен → {"chan", "codes"} (до перезапуска бота)
+
+
+@router.message(Command("igclean"))
+async def igclean_cmd(m: Message, command: CommandObject):
+    """Ролики Instagram с 0 просмотров: показать список, удалить — только по кнопке."""
+    from . import social
+    chan = "game" if (command.args or "").strip().lower() in ("game", "игры") else "kino"
+    note = await m.answer(f"🔎 Ищу ролики без просмотров в Instagram "
+                          f"({'игровой' if chan == 'game' else 'кино'}-аккаунт)… Это пара минут.")
+    r = await asyncio.to_thread(social.zero_reels, chan)
+    if not r["ok"]:
+        if r.get("shot"):
+            await m.answer_photo(FSInputFile(r["shot"]), caption="Так выглядела страница")
+        return await note.edit_text(f"❌ Не получилось: {html.escape(r['error'])}")
+    z = r["zero"]
+    head = (f"📸 Instagram @{html.escape(r['user'])}: проверил {r['total']} роликов, "
+            f"без просмотров (старше 12 ч) — <b>{len(z)}</b>.")
+    if not z:
+        return await note.edit_text(head)
+    tok = uuid.uuid4().hex[:8]
+    IGCLEAN[tok] = {"chan": chan, "codes": [i["code"] for i in z]}
+    lines = [f"• {time.strftime('%d.%m', time.localtime(i['ts']))} "
+             f"<a href=\"https://www.instagram.com/reel/{i['code']}/\">{html.escape(i['title'] or i['code'])}</a>"
+             for i in z[:40]]
+    more = f"\n…и ещё {len(z) - 40}" if len(z) > 40 else ""
+    await note.edit_text(head + "\n\n" + "\n".join(lines) + more +
+                         "\n\nУдаление насовсем, вернуть нельзя. Удаляю по одному, с паузами.",
+                         disable_web_page_preview=True,
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                             [InlineKeyboardButton(text=f"🗑 Удалить {len(z)}", callback_data=f"igdel:{tok}")],
+                             [InlineKeyboardButton(text="Не удалять", callback_data=f"igdel:{tok}:no")]]))
+
+
+@router.callback_query(F.data.startswith("igdel:"))
+async def on_igdel(c: CallbackQuery):
+    from . import social
+    parts = c.data.split(":")
+    job = IGCLEAN.pop(parts[1], None)
+    if len(parts) > 2:
+        await c.answer("Оставил как есть")
+        return await c.message.edit_reply_markup(reply_markup=None)
+    if not job:
+        return await c.answer("Список устарел (бот перезапускался) — пришли /igclean ещё раз.", show_alert=True)
+    await c.answer()
+    await c.message.edit_reply_markup(reply_markup=None)
+    st = await c.message.answer(f"🗑 Удаляю {len(job['codes'])} роликов…")
+    r = await asyncio.to_thread(social.delete_reels, job["chan"], job["codes"])
+    txt = f"✅ Удалено: {len(r['done'])} из {len(job['codes'])}."
+    if r["failed"]:
+        txt += "\n❌ Не вышло: " + "; ".join(f"{k}: {html.escape(v)}" for k, v in list(r["failed"].items())[:5])
+    await st.edit_text(txt)
+    if r.get("shot"):
+        await c.message.answer_photo(FSInputFile(r["shot"]), caption="Где остановилось удаление")
 
 
 @router.message(Command("cancel"))
