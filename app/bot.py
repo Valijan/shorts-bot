@@ -2119,7 +2119,8 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
         return await bot.send_message(chat, "🧪 Бот сейчас режет видео — самопроверку запущу, когда освободится. "
                                             "Или дождись конца и повтори /selftest.")
     status = await bot.send_message(chat, "🧪 Самопроверка" + (" после обновления" if auto else "") +
-                                    ": прогоняю монтаж на тестовом видео, ~3–6 минут…")
+                                    ": прогоняю монтаж на тестовом видео, ~3–6 минут…",
+                                    disable_notification=auto)
     loop = asyncio.get_running_loop()
     last = {"t": 0.0}
 
@@ -2134,6 +2135,12 @@ async def run_selftest(bot: Bot, chat: int, uid: int, auto: bool = False):
         steps, files, d = await asyncio.to_thread(selftest.run, get_settings(uid), progress)
     finally:
         STATE["busy"] = False
+    if auto and steps and all(ok for _, ok, _ in steps):
+        # после обновления и всё в порядке — одна тихая строка, без отчёта, тестового клипа и обложки
+        shutil.rmtree(d, ignore_errors=True)
+        SELFTEST_STAMP.write_text(_code_stamp())
+        return await _safe_edit(status, f"🧪 После обновления всё работает ({len(steps)}/{len(steps)}). "
+                                        "Полный отчёт с тестовым клипом — /selftest")
     text = selftest.report([(n, ok, html.escape(det)) for n, ok, det in steps])
     await bot.send_message(chat, text)
     for f in files:   # отправка — тоже проверка: так ловится «Telegram не принял обложку»

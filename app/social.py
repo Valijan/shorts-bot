@@ -524,13 +524,19 @@ def _ig_delete_one(page, code: str):
         raise RuntimeError("не нашёл кнопку «…» у ролика")
     page.locator("[data-sb-more]").first.click()
     words = ["Удалить", "Delete"]
-    seen = []
+    # у своих роликов «Удалить» бывает спрятано в «Управление публикацией» (Instagram, декабрь 2026)
+    manage = ["Управление публикацией", "Управлять публикацией", "Manage post", "Manage"]
+    seen, opened = [], False
     for step in ("меню", "подтверждение"):
         for _ in range(8):
             page.wait_for_timeout(800)
             seen = _mark_button(page, words)
             if not seen and page.locator("[data-sb-btn]").count():
                 break
+            if step == "меню" and not opened and any(w in seen for w in manage):
+                _mark_button(page, manage)
+                page.locator("[data-sb-btn]").first.click()
+                opened = True
         else:
             raise RuntimeError(f"нет «Удалить» ({step}); в окне: {', '.join(seen) or 'пусто'}")
         page.locator("[data-sb-btn]").first.click()

@@ -76,3 +76,66 @@ def test_tiles_override_page_data():
     tiles = [("Dg3EY0BtTzp", "0"), ("Dg28fqMNfWQ", "145"), ("Dg28WfONlKd", "0\n♥ 1"), ("Dg2_eKMNuvo", "")]
     got = sorted(i["code"] for i in pick_zero(merge_views(items, tiles), now))
     assert got == ["Dg28WfONlKd", "Dg3EY0BtTzp"]   # плиточный без данных страницы тоже, дата — из кода
+
+
+class _FakeIG:
+    """Страница ролика: «…» → меню (как в декабре 2026: «Удалить» внутри «Управление публикацией») →
+    подтверждение → ролик пропал."""
+    MENU = ["Управление публикацией", "Поделиться…", "Копировать ссылку", "Вставить на сайт", "Об аккаунте"]
+    MANAGE = ["Удалить", "Изменить", "Скрыть число отметок «Нравится»", "Отмена"]
+    CONFIRM = ["Удалить", "Отмена"]
+
+    def __init__(self, nested=True):
+        self.state, self.deleted, self.marked, self.clicks = "page", False, None, []
+        self.menu = self.MENU if nested else ["Удалить"] + self.MENU[1:]
+
+    def goto(self, url, **k):
+        self.state = "gone" if self.deleted else "page"
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def evaluate(self, js, arg=None):
+        if "data-sb-more" in js:
+            self.marked = "more" if self.state == "page" else None
+            return self.state == "page"
+        btns = {"menu": self.menu, "manage": self.MANAGE, "confirm": self.CONFIRM}.get(self.state, [])
+        hit = next((b for b in btns if b in arg), None)
+        self.marked = hit
+        return [] if hit else btns
+
+    def locator(self, sel):
+        page = self
+
+        class L:
+            first = property(lambda s: s)
+
+            def count(s):
+                return 1 if page.marked else 0
+
+            def click(s):
+                page.clicks.append(page.marked)
+                m, page.marked = page.marked, None
+                if m == "more":
+                    page.state = "menu"
+                elif m == "Управление публикацией":
+                    page.state = "manage"
+                elif m == "Удалить" and page.state in ("menu", "manage"):
+                    page.state = "confirm"
+                elif m == "Удалить" and page.state == "confirm":
+                    page.deleted, page.state = True, "closed"
+
+            def is_visible(s, timeout=0):
+                return page.state == "gone"
+        return L()
+
+
+def test_delete_through_manage_menu(monkeypatch):
+    from app import social
+    monkeypatch.setattr(social, "_dismiss_ig", lambda page, n=3: None)
+    for nested in (True, False):
+        p = _FakeIG(nested)
+        social._ig_delete_one(p, "Dg3EY0BtTzp")
+        assert p.deleted
+        assert p.clicks == (["more", "Управление публикацией", "Удалить", "Удалить"] if nested
+                            else ["more", "Удалить", "Удалить"])
