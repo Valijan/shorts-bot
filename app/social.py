@@ -447,25 +447,79 @@ def zero_reels(chan: str = "game", pages: int = 6, user: str = "") -> dict:
     return res
 
 
+_MORE_LABELS = ["Другие параметры", "More options", "Ещё", "More", "Дополнительно"]
+
+
+def _mark_more(page) -> bool:
+    """Помечает кнопку «…» у самого ролика. В боковом меню Instagram тоже есть «Ещё» (настройки) —
+    её отсекаем: она в nav или у левого края страницы."""
+    return page.evaluate("""(labels) => {
+        document.querySelectorAll('[data-sb-more]').forEach(e => e.removeAttribute('data-sb-more'));
+        const c = [];
+        for (const svg of document.querySelectorAll('svg[aria-label]')) {
+            const i = labels.indexOf(svg.getAttribute('aria-label'));
+            if (i < 0 || svg.closest('nav')) continue;
+            const r = svg.getBoundingClientRect();
+            if (!r.width || r.left < 260) continue;          // левое меню
+            c.push([i, r.top, svg]);
+        }
+        c.sort((a, b) => a[0] - b[0] || a[1] - b[1]);       // «Другие параметры» важнее «Ещё», выше — важнее
+        if (!c.length) return false;
+        const el = c[0][2].closest('[role="button"], button') || c[0][2];
+        el.setAttribute('data-sb-more', '1');
+        return true;
+    }""", _MORE_LABELS)
+
+
+def _mark_button(page, words) -> list:
+    """Помечает видимую кнопку с текстом из words (в окне, если оно открыто). [] — нашёл;
+    иначе — тексты кнопок окна, чтобы в ошибке было видно, что там на самом деле."""
+    return page.evaluate("""(words) => {
+        document.querySelectorAll('[data-sb-btn]').forEach(e => e.removeAttribute('data-sb-btn'));
+        const dlg = [...document.querySelectorAll('div[role="dialog"]')].pop() || document;
+        const btns = [...dlg.querySelectorAll('button, [role="button"]')].filter(b => b.getClientRects().length);
+        const hit = btns.find(b => words.includes((b.innerText || '').trim()));
+        if (hit) { hit.setAttribute('data-sb-btn', '1'); return []; }
+        return btns.map(b => (b.innerText || '').trim()).filter(Boolean).slice(0, 8);
+    }""", words) or []
+
+
 def _ig_delete_one(page, code: str):
-    page.goto(f"https://www.instagram.com/reel/{code}/", wait_until="domcontentloaded", timeout=90000)
+    url = f"https://www.instagram.com/reel/{code}/"
+    page.goto(url, wait_until="domcontentloaded", timeout=90000)
     page.wait_for_timeout(3500)
     _dismiss_ig(page, 2)
-    if not _click_first(page, ["svg[aria-label='Ещё']", "svg[aria-label='Другие параметры']",
-                               "svg[aria-label='More options']", "svg[aria-label='More']"], 10000):
-        raise RuntimeError("не нашёл меню «…» у ролика")
-    page.wait_for_timeout(1000)
-    if not _click_first(page, ["div[role='dialog'] button:text-is('Удалить')",
-                               "div[role='dialog'] button:text-is('Delete')",
-                               "div[role='dialog'] [role='button']:text-is('Удалить')",
-                               "div[role='dialog'] [role='button']:text-is('Delete')"], 6000):
-        raise RuntimeError("в меню нет «Удалить» (ролик не этого аккаунта?)")
-    page.wait_for_timeout(1200)
-    # второе окно «Удалить публикацию?» — снова «Удалить»
-    if not _click_first(page, ["div[role='dialog'] button:text-is('Удалить')",
-                               "div[role='dialog'] button:text-is('Delete')"], 6000):
-        raise RuntimeError("не подтвердилось удаление")
+    for _ in range(10):
+        if _mark_more(page):
+            break
+        page.wait_for_timeout(1000)
+    else:
+        raise RuntimeError("не нашёл кнопку «…» у ролика")
+    page.locator("[data-sb-more]").first.click()
+    words = ["Удалить", "Delete"]
+    seen = []
+    for step in ("меню", "подтверждение"):
+        for _ in range(8):
+            page.wait_for_timeout(800)
+            seen = _mark_button(page, words)
+            if not seen and page.locator("[data-sb-btn]").count():
+                break
+        else:
+            raise RuntimeError(f"нет «Удалить» ({step}); в окне: {', '.join(seen) or 'пусто'}")
+        page.locator("[data-sb-btn]").first.click()
+        page.wait_for_timeout(1500)
+    page.wait_for_timeout(2500)
+    # проверка: страница ролика должна стать «недоступна»
+    page.goto(url, wait_until="domcontentloaded", timeout=90000)
     page.wait_for_timeout(3000)
+    gone = page.locator("text=/недоступна|isn't available|не найдена|not available|удалена/i").first
+    try:
+        if gone.is_visible(timeout=4000):
+            return
+    except Exception:
+        pass
+    if _mark_more(page):
+        raise RuntimeError("нажал «Удалить», но ролик всё ещё на месте")
 
 
 def delete_reels(chan: str, codes: list[str]) -> dict:
