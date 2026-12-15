@@ -58,3 +58,20 @@ def test_below_threshold_is_exact_zero(monkeypatch, tmp_path):
 def test_no_snapshot_above_threshold_is_unsure(monkeypatch, tmp_path):
     text, total = _run(monkeypatch, tmp_path, 30, 120000, lambda now: [])
     assert total == 0 and "Без точных данных: до" in text
+
+
+def test_views_are_summed(monkeypatch, tmp_path):
+    # два закрытых ролика по 30к: по отдельности 0 ₽, в сумме 60к → 1 000 ₽
+    now = time.time()
+    monkeypatch.setattr(earn, "SNAP", tmp_path / "snap.json")
+    (tmp_path / "snap.json").write_text(__import__("json").dumps(
+        {"a": [[now - 16.1 * D, 30000]], "b": [[now - 16.1 * D, 30000]]}))
+    monkeypatch.setattr(earn, "channel_shorts", lambda *a, **k: ["a", "b"])
+    monkeypatch.setattr(earn, "owners", lambda: {})
+    monkeypatch.setattr(earn.cfg, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(earn, "_info", lambda vid: {"title": f"Клип {vid} #SmetanaMlbb #СметанаМлбб #shorts",
+                                                    "desc": "#SmetanaMlbb #СметанаМлбб", "views": 30000,
+                                                    "dur": 30.0, "ts": now - 30 * D})
+    camps = {"s": {"name": "Smetanduck", "tags": "#SmetanaMlbb #СметанаМлбб", "rates": RATES, "window": "14 дней"}}
+    text, total = earn.report(camps)
+    assert total == 1000 and "суммируются" in text

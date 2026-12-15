@@ -244,6 +244,36 @@ def check(i: dict, cid: str, camps: dict, own: dict | None = None, dup: bool = F
             "closed": (time.time() - pub) / 86400 > window_days(c), "age": (time.time() - pub) / 86400}
 
 
+def _other_platforms(camps: dict, progress=None) -> dict:
+    """Клипы кампаний в TikTok/Instagram из журнала публикаций: просмотры через yt-dlp по ссылке.
+    → {camp: (окно закрыто — сегодняшние просмотры, без замера на конец окна; идёт учёт; строки)}. Без ссылки (бот не смог её узнать) — пропускаем."""
+    import html
+    out = {}
+    try:
+        rows = [json.loads(ln) for ln in (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()]
+    except (OSError, ValueError):
+        return out
+    rows = [r for r in rows if r.get("plat") in ("tt", "ig") and r.get("ok") and r.get("url") and r.get("camp") in camps]
+    for r in rows:
+        progress and progress("💵 TikTok/Instagram…")
+        try:
+            from yt_dlp import YoutubeDL
+            with YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as y:
+                views = int(y.extract_info(r["url"], download=False).get("view_count") or 0)
+        except Exception as e:
+            log.warning("views %s: %s", r["url"], e)
+            continue
+        win = window_days(camps[r["camp"]])
+        age = (time.time() - r["ts"]) / 86400
+        closed, opened, lines = out.setdefault(r["camp"], (0, 0, []))
+        name = "TikTok" if r["plat"] == "tt" else "Instagram"
+        lines.append(f"📱 <a href='{html.escape(r['url'])}'>{name}: {html.escape(r['title'][:35])}</a> — {_n(views)} просм."
+                     + ("" if age > win else ", идёт учёт"))
+        out[r["camp"]] = (closed + views, opened, lines) if age > win else (closed, opened + views, lines)
+    return out
+
+
 def report(camps: dict, progress=None) -> tuple[str, int]:
     """Все Shorts игрового канала: просмотры каждого, чей ролик, выполнены ли условия, сколько он принёс.
     Возвращает (текст HTML, итого ₽)."""
@@ -261,6 +291,9 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     sums = {cid: 0 for cid in groups}      # окно закрыто — засчитано
     pending = {cid: 0 for cid in groups}   # окно идёт — по сегодняшним просмотрам, может вырасти
     unsure = 0
+    # просмотры суммируются: все ролики стримера (и его клипы в TikTok/Instagram) → ставка по сумме
+    vsum = {cid: {"closed": 0, "open": 0, "maybe": 0} for cid in groups}
+    summed = {cid: c.get("sum_views", True) is not False for cid, c in camps.items()}
     views_all, gone, seen_t, dups = 0, [], {}, {}
     for k, vid in enumerate(ids, 1):
         progress and progress(f"💵 Ролик {k}/{len(ids)}…")
@@ -294,6 +327,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             views = i["views"]
             money = 0 if fails else payout(views, rates)
             pending[cid] += money
+            if not fails:
+                vsum[cid]["open"] += views
             left = max(0.0, win - age)
             vtxt = (f"{_n(views)} просм., идёт учёт — ещё {left:.0f} дн"
                     + (f", до выплаты не хватает {_n(low_tier - views)}" if low_tier and views < low_tier else ""))
@@ -302,6 +337,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             if how == "high" and low_tier and views is not None and views < low_tier:
                 how = "exact"   # и сейчас меньше порога — значит и на {win}-й день было меньше: точно 0
             money = 0 if fails or views is None else payout(views, rates)
+            if not fails and views:
+                vsum[cid]["maybe" if how == "high" and views >= (low_tier or 1) else "closed"] += views
             if how == "high" and money:   # замера на конец окна нет — знаем только «не больше»
                 unsure += money
                 vtxt = f"≤ {_n(views)} просм. на {win}-й день (замера в окне нет — сумма не точная)"
@@ -309,7 +346,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             else:
                 vtxt = f"{_n(views or 0)} просм. на {win}-й день" + (" (не меньше)" if how == "low" else "")
             sums[cid] += money
-        line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
+        line = (f"{'✅' if not fails else '❌'} {link}\n    {vtxt}"
+                + ("" if summed[cid] and not fails else f" → <b>{_n(money)} ₽</b>"))
         if fails:
             line += "\n    ⚠️ " + html.escape("; ".join(fails))
         if chk["hand"]:
@@ -319,6 +357,22 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         SNAP.write_text(json.dumps(snap), encoding="utf-8")
     except OSError:
         pass
+    other = _other_platforms(camps, progress)   # клипы стримеров в TikTok/Instagram — их просмотры тоже в сумму
+    for cid, (closed, opened, lines) in other.items():
+        vsum[cid]["maybe"] += closed   # замеров на 14-й день у TikTok/Instagram нет — сумма не точная
+        vsum[cid]["open"] += opened
+        groups[cid] += lines
+    for cid, c in camps.items():   # ставка по СУММЕ просмотров, а не по каждому ролику отдельно
+        if not summed[cid]:
+            continue
+        rs = parse_rates(c.get("rates") or c.get("raw") or "")
+        v = vsum[cid]
+        sums[cid] = payout(v["closed"], rs)
+        pending[cid] = max(0, payout(v["closed"] + v["open"], rs) - sums[cid])
+    unsure = sum(max(0, payout(vsum[cid]["closed"] + vsum[cid]["maybe"],
+                               parse_rates(c.get("rates") or c.get("raw") or "")) - sums[cid])
+                 for cid, c in camps.items() if summed[cid]) + \
+        (unsure if not all(summed.values()) else 0)
     total, wait = sum(sums.values()), sum(pending.values())
     out = [f"💵 <b>Заработано: {_n(total)} ₽</b> — окно учёта закрыто, по условиям стримеров"
            + (f"\n⏳ Идёт учёт: <b>{_n(wait)} ₽</b> по сегодняшним просмотрам — может вырасти" if wait else "")
@@ -328,9 +382,13 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         if groups[cid]:
             rs = parse_rates(c.get("rates") or c.get("raw") or "")
             tiers = ", ".join(f"{_n(need)}→{_n(pay)} ₽" for need, pay in sorted(rs))
+            v = vsum[cid]
+            sm = (f"\nПросмотры суммируются: засчитано {_n(v['closed'])}"
+                  + (f" + идёт учёт {_n(v['open'])}" if v["open"] else "")
+                  + (f" (+ без точных данных {_n(v['maybe'])})" if v["maybe"] else "")) if summed[cid] else ""
             out.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽"
                        + (f" + идёт учёт {_n(pending[cid])} ₽" if pending[cid] else "")
-                       + f" · роликов {len(groups[cid])}\n<i>За {window_days(c)} дн: {tiers}</i>\n"
+                       + f" · роликов {len(groups[cid])}{sm}\n<i>За {window_days(c)} дн: {tiers}</i>\n"
                        + "\n".join(groups[cid]))
     if groups[""]:
         out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
@@ -340,8 +398,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
                    "за повторы. Оставь копию с бо́льшими просмотрами, лишние удали в Studio.")
     if gone:
         out.append(f"🗑 Удалены или недоступны: {len(gone)}")
-    out.append("❌ — условие заказчика не выполнено, за ролик не заплатят (исправь: /campfix).\n"
-               "Считаю только YouTube; TikTok/Instagram — смотри в приложении.")
+    out.append("❌ — условие заказчика не выполнено, ролик в сумму не идёт (исправь: /campfix).\n"
+               "Сумма по всем роликам стримера: YouTube + TikTok/Instagram (те, где бот сохранил ссылку).")
     return "\n\n".join(out), total
 
 
