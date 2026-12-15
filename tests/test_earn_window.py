@@ -42,22 +42,22 @@ def _run(monkeypatch, tmp_path, age_days, views, snaps):
 def test_closed_window_uses_day14_views(monkeypatch, tmp_path):
     # сейчас 300к, но на 14-й день было 60к → платят 1000, а не 8000
     text, total = _run(monkeypatch, tmp_path, 30, 300000, lambda now: [[now - 16.2 * D, 60000]])
-    assert total == 1000 and "на 14-й день" in text
+    assert total == 1000   # на 14-й день было 60к, хоть сейчас и 300к
 
 
-def test_open_window_not_in_total(monkeypatch, tmp_path):
+def test_open_window_counted(monkeypatch, tmp_path):   # всё считается: и ролики, у которых учёт идёт
     text, total = _run(monkeypatch, tmp_path, 5, 120000, lambda now: [])
-    assert total == 0 and "Идёт учёт: <b>3 000 ₽" in text.replace(" ", " ").replace(" ", " ")
+    assert total == 3000 and "⏳" in text
 
 
 def test_below_threshold_is_exact_zero(monkeypatch, tmp_path):
     text, total = _run(monkeypatch, tmp_path, 30, 20000, lambda now: [])
-    assert total == 0 and "Без точных данных" not in text
+    assert total == 0
 
 
-def test_no_snapshot_above_threshold_is_unsure(monkeypatch, tmp_path):
+def test_no_snapshot_counts_current_views(monkeypatch, tmp_path):
     text, total = _run(monkeypatch, tmp_path, 30, 120000, lambda now: [])
-    assert total == 0 and "Без точных данных: до" in text
+    assert total == 3000 and "без замера" in text
 
 
 def test_views_are_summed(monkeypatch, tmp_path):
@@ -74,4 +74,4 @@ def test_views_are_summed(monkeypatch, tmp_path):
                                                     "dur": 30.0, "ts": now - 30 * D})
     camps = {"s": {"name": "Smetanduck", "tags": "#SmetanaMlbb #СметанаМлбб", "rates": RATES, "window": "14 дней"}}
     text, total = earn.report(camps)
-    assert total == 1000 and "суммируются" in text
+    assert total == 1000 and "60 000 просм. → 1 000 ₽" in text

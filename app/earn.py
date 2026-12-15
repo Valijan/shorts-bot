@@ -292,7 +292,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     pending = {cid: 0 for cid in groups}   # окно идёт — по сегодняшним просмотрам, может вырасти
     unsure = 0
     # просмотры суммируются: все ролики стримера (и его клипы в TikTok/Instagram) → ставка по сумме
-    vsum = {cid: {"closed": 0, "open": 0, "maybe": 0} for cid in groups}
+    vsum = {cid: {"closed": 0, "open": 0, "maybe": 0, "bad": 0, "n": 0} for cid in groups}
     summed = {cid: c.get("sum_views", True) is not False for cid, c in camps.items()}
     views_all, gone, seen_t, dups = 0, [], {}, {}
     for k, vid in enumerate(ids, 1):
@@ -327,8 +327,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             views = i["views"]
             money = 0 if fails else payout(views, rates)
             pending[cid] += money
-            if not fails:
-                vsum[cid]["open"] += views
+            vsum[cid]["bad" if fails else "open"] += views
+            vsum[cid]["n"] += 1
             left = max(0.0, win - age)
             vtxt = (f"{_n(views)} просм., идёт учёт — ещё {left:.0f} дн"
                     + (f", до выплаты не хватает {_n(low_tier - views)}" if low_tier and views < low_tier else ""))
@@ -337,8 +337,9 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             if how == "high" and low_tier and views is not None and views < low_tier:
                 how = "exact"   # и сейчас меньше порога — значит и на {win}-й день было меньше: точно 0
             money = 0 if fails or views is None else payout(views, rates)
-            if not fails and views:
-                vsum[cid]["maybe" if how == "high" and views >= (low_tier or 1) else "closed"] += views
+            if views:
+                vsum[cid]["bad" if fails else ("maybe" if how == "high" else "closed")] += views
+            vsum[cid]["n"] += 1
             if how == "high" and money:   # замера на конец окна нет — знаем только «не больше»
                 unsure += money
                 vtxt = f"≤ {_n(views)} просм. на {win}-й день (замера в окне нет — сумма не точная)"
@@ -346,11 +347,13 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             else:
                 vtxt = f"{_n(views or 0)} просм. на {win}-й день" + (" (не меньше)" if how == "low" else "")
             sums[cid] += money
-        line = (f"{'✅' if not fails else '❌'} {link}\n    {vtxt}"
-                + ("" if summed[cid] and not fails else f" → <b>{_n(money)} ₽</b>"))
+        if summed[cid]:   # при суммировании — коротко: ролик и его просмотры
+            line = f"{'✅' if not fails else '❌'} {link} — {_n(views or 0)}" + ("" if age > win else " ⏳")
+        else:
+            line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
         if fails:
             line += "\n    ⚠️ " + html.escape("; ".join(fails))
-        if chk["hand"]:
+        if chk["hand"] and not summed[cid]:
             line += "\n    ✋ проверь сам: " + ", ".join(chk["hand"])
         groups[cid].append(line)
     try:
@@ -362,34 +365,43 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         vsum[cid]["maybe"] += closed   # замеров на 14-й день у TikTok/Instagram нет — сумма не точная
         vsum[cid]["open"] += opened
         groups[cid] += lines
-    for cid, c in camps.items():   # ставка по СУММЕ просмотров, а не по каждому ролику отдельно
+    fixable = 0
+    for cid, c in camps.items():   # СУММА просмотров всех роликов стримера → одна ставка
         if not summed[cid]:
             continue
         rs = parse_rates(c.get("rates") or c.get("raw") or "")
         v = vsum[cid]
-        sums[cid] = payout(v["closed"], rs)
-        pending[cid] = max(0, payout(v["closed"] + v["open"], rs) - sums[cid])
-    unsure = sum(max(0, payout(vsum[cid]["closed"] + vsum[cid]["maybe"],
-                               parse_rates(c.get("rates") or c.get("raw") or "")) - sums[cid])
-                 for cid, c in camps.items() if summed[cid]) + \
-        (unsure if not all(summed.values()) else 0)
-    total, wait = sum(sums.values()), sum(pending.values())
-    out = [f"💵 <b>Заработано: {_n(total)} ₽</b> — окно учёта закрыто, по условиям стримеров"
-           + (f"\n⏳ Идёт учёт: <b>{_n(wait)} ₽</b> по сегодняшним просмотрам — может вырасти" if wait else "")
-           + (f"\n❔ Без точных данных: до {_n(unsure)} ₽ (не было замера на конец окна)" if unsure else "")
+        good = v["closed"] + v["maybe"] + v["open"]   # всё, что засчитывается (без нарушений)
+        sums[cid] = payout(good, rs)
+        pending[cid] = 0
+        fixable += max(0, payout(good + v["bad"], rs) - sums[cid])
+    total = sum(sums.values())
+    sum_views = sum(v["closed"] + v["maybe"] + v["open"] for v in vsum.values())
+    out = [f"💵 <b>Заработок: {_n(total)} ₽</b> — сумма просмотров роликов стримеров: {_n(sum_views)}"
+           + (f"\n➕ Если исправить нарушения (/campfix): ещё {_n(fixable)} ₽" if fixable else "")
            + f"\nShorts на канале: {len(ids)}, просмотров всего {_n(views_all)}"]
     for cid, c in camps.items():
-        if groups[cid]:
-            rs = parse_rates(c.get("rates") or c.get("raw") or "")
-            tiers = ", ".join(f"{_n(need)}→{_n(pay)} ₽" for need, pay in sorted(rs))
+        if not groups[cid]:
+            continue
+        rs = parse_rates(c.get("rates") or c.get("raw") or "")
+        tiers = ", ".join(f"{_n(need)}→{_n(pay)} ₽" for need, pay in sorted(rs))
+        if summed[cid]:
             v = vsum[cid]
-            sm = (f"\nПросмотры суммируются: засчитано {_n(v['closed'])}"
-                  + (f" + идёт учёт {_n(v['open'])}" if v["open"] else "")
-                  + (f" (+ без точных данных {_n(v['maybe'])})" if v["maybe"] else "")) if summed[cid] else ""
-            out.append(f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽"
-                       + (f" + идёт учёт {_n(pending[cid])} ₽" if pending[cid] else "")
-                       + f" · роликов {len(groups[cid])}{sm}\n<i>За {window_days(c)} дн: {tiers}</i>\n"
-                       + "\n".join(groups[cid]))
+            good = v["closed"] + v["maybe"] + v["open"]
+            nxt = min((need for need, _ in rs if need > good), default=0)
+            head = (f"💰 <b>{html.escape(c['name'])}: {_n(good)} просм. → {_n(sums[cid])} ₽</b>"
+                    + (f"\nдо следующей ставки ({_n(nxt)}) не хватает {_n(nxt - good)}" if nxt else "")
+                    + f"\n<i>роликов {v['n']}; засчитано: окно закрыто {_n(v['closed'] + v['maybe'])}"
+                    + (f", идёт учёт ⏳ {_n(v['open'])}" if v["open"] else "")
+                    + (f"; с нарушениями (не считаются) {_n(v['bad'])}" if v["bad"] else "")
+                    + (f"\nбез замера на {window_days(c)}-й день — по сегодняшним просмотрам: {_n(v['maybe'])}"
+                       if v["maybe"] else "")
+                    + f"\nставки за {window_days(c)} дн: {tiers}</i>")
+        else:
+            head = (f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽"
+                    + (f" + идёт учёт {_n(pending[cid])} ₽" if pending[cid] else "")
+                    + f" · роликов {len(groups[cid])}\n<i>За {window_days(c)} дн: {tiers}</i>")
+        out.append(head + "\n" + "\n".join(groups[cid]))
     if groups[""]:
         out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
                    + "\n".join(groups[""]))
