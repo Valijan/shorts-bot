@@ -27,6 +27,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
 
 from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, outro
 from . import testrun
+from . import rights
 from . import config as cfg
 from . import store
 
@@ -86,7 +87,7 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "mark_kino": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "games", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_review": "off", "kino_outro": "on", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_rights": "smart", "kino_review": "off", "kino_outro": "on", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
@@ -646,6 +647,7 @@ HELP = (
     "🌙 <code>/night ник1 ник2 ник3</code> — на ночь: записи эфиров нескольких стримеров по очереди\n"
     "🎞 <code>/digest</code> — подборка лучших клипов за неделю (длинное видео 16:9 для YouTube)\n"
     "/settings — настройки · /watermark @ник — ник на видео\n"
+    "/rights — проверка прав на фильмы · /banstudio — свой список студий · /banfilm — запрет фильма\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /limits — лимит загрузок YouTube · /cancel — отмена\n"
     "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID"
@@ -906,6 +908,61 @@ async def banfilm_cmd(m: Message, command: CommandObject):
                    + ("\n".join(f"• {html.escape(b)}" for b in bans) or "пусто")
                    + "\n\nДобавить: <code>/banfilm Siberia</code> (как в названии видео или заявке)\n"
                      "Убрать: <code>/banfilm -Siberia</code>")
+
+
+RIGHTS_HOLD: dict = {}   # фильмы, которые проверка прав остановила: ключ → задание (до перезапуска бота)
+RIGHTS_MODES = {"smart": "🔴 студии с блокировками не режу, об остальных предупреждаю",
+                "warn": "только предупреждаю, режу всё", "off": "проверка выключена"}
+
+
+@router.message(Command("rights"))
+async def rights_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip().lower()
+    if arg in RIGHTS_MODES:
+        set_setting(m.from_user.id, "kino_rights", arg)
+    elif arg:
+        v = await asyncio.to_thread(rights.check, arg)   # /rights Название фильма — проверить вручную
+        return await m.answer(rights.text(v) if v["level"] != "notfilm" else "Это не похоже на фильм.")
+    cur = get_settings(m.from_user.id).get("kino_rights", "smart")
+    await m.answer("⚖️ <b>Проверка прав на фильмы</b> (перед нарезкой: студия по базе Wikidata + твой список)\n"
+                   f"Сейчас: <b>{cur}</b> — {RIGHTS_MODES.get(cur, '')}\n\n"
+                   "<code>/rights smart</code> · <code>/rights warn</code> · <code>/rights off</code>\n"
+                   "Проверить фильм: <code>/rights Klara and the Sun 2021</code>\n"
+                   "Свой список студий: /banstudio")
+
+
+@router.message(Command("banstudio"))
+async def banstudio_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    if arg.startswith("-"):
+        rights.set_studio(arg[1:], "")
+    elif arg:
+        lvl = "high"
+        for k in ("medium", "ok"):
+            if arg.lower().endswith(" " + k):
+                lvl, arg = k, arg[: -len(k) - 1]
+        rights.set_studio(arg, lvl)
+    own = rights.own_studios()
+    await m.answer("🏢 <b>Твой список студий</b> (важнее встроенного):\n"
+                   + ("\n".join(f"• {html.escape(k)} — {v}" for k, v in own.items()) or "пусто")
+                   + "\n\nНе резать: <code>/banstudio Lionsgate</code>\n"
+                     "Только предупреждать: <code>/banstudio CJ ENM medium</code>\n"
+                     "Считать безопасной: <code>/banstudio Blender ok</code>\n"
+                     "Убрать: <code>/banstudio -Lionsgate</code>")
+
+
+@router.callback_query(F.data.startswith("rightsok:"))
+async def on_rights_ok(c: CallbackQuery):
+    job = RIGHTS_HOLD.pop(c.data.split(":", 1)[1], None)
+    if not job:
+        return await c.answer("Задание не сохранилось (бот перезапускался) — пришли видео заново.", show_alert=True)
+    await c.answer()
+    status = await c.message.answer("⏳ Режу, несмотря на риск блокировки.")
+    job = {**job, "over": {**(job.get("over") or {}), "rights_ok": 1}, "status_id": status.message_id,
+           "qid": uuid.uuid4().hex[:8], "added": time.time()}
+    job.pop("sent", None)
+    await queue.put(job)
+    jobs_sync()
 
 
 @router.message(Command("cancel"))
@@ -3915,6 +3972,22 @@ async def worker(bot: Bot):
                 if low < 700 and not job.get("lowq_ok"):
                     await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
                                                  "Если есть версия 720p/1080p, лучше пришли её.")
+                mode = st.get("kino_rights", "smart")
+                if (not test and mode != "off" and not is_guest(job["uid"]) and not job.get("sent")
+                        and pipeline._with_detected(st, A).get("content") == "movie"):
+                    title = A.get("src_title") or job.get("file_name") or job.get("label", "")
+                    v = await asyncio.to_thread(rights.check, title)
+                    if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
+                        key = uuid.uuid4().hex[:8]
+                        RIGHTS_HOLD[key] = {k: x for k, x in job.items() if k != "status_id"}
+                        await bot.send_message(chat, rights.text(v) + "\n\n⏸ Не режу, чтобы канал не ловил блокировки. "
+                                               "Режим меняется командой /rights.",
+                                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                                                   text="Всё равно резать", callback_data=f"rightsok:{key}")]]))
+                        await set_status("⏸ Остановил: у фильма высокий риск блокировки.", force=True)
+                        continue
+                    if v["level"] != "notfilm":
+                        await bot.send_message(chat, rights.text(v))
                 if test:
                     clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
                     if not clips:
