@@ -57,3 +57,11 @@ def test_strike_line_ignores_help_cards():
 
 def test_strike_banner_with_more_link():
     assert ytupload.strike_line(["Вы получили предупреждение о нарушении авторских прав. Подробнее"])
+
+
+def test_digest_never_mixes_movies_and_games():
+    from app import digest
+    items = [{"content": "movie"}] * 2 + [{"content": "mlbb"}] * 3
+    assert {i["content"] for i in digest.one_kind(items)} == {"mlbb"}
+    items = [{"content": "movie"}] * 4 + [{"content": "mlbb"}] * 1
+    assert {i["content"] for i in digest.one_kind(items)} == {"movie"}

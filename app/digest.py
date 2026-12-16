@@ -82,10 +82,23 @@ def archive(r: dict, adult: bool = False):
         log.warning("архив клипа не сохранился: %s", e)
 
 
+# до этого момента (14.12.2026 23:00 по Ташкенту, PR #30) знак на клипах мог быть чужим: «KINO CHRONOGATETV» на
+# играх, «TWITCH: ONESHOTMLBB» на фильмах. Такие клипы из архива в подборки и соцсети больше не берём —
+# через 14 дней архив очистится от них сам.
+MARKS_OK_SINCE = datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc).timestamp()
+
+
 def pending(days: int = 7, game: str = "") -> list[dict]:
-    cutoff = time.time() - days * 86400
+    cutoff = max(time.time() - days * 86400, MARKS_OK_SINCE)
     return [i for i in _load() if not i["used"] and i["ts"] >= cutoff
             and (not game or i["content"] == game) and (ARCHIVE / i["file"]).exists()]
+
+
+def one_kind(items: list[dict]) -> list[dict]:
+    """Фильмы и игры в одну подборку не смешиваем: берём ту часть, где клипов больше."""
+    movies = [i for i in items if i["content"] == "movie"]
+    games = [i for i in items if i["content"] != "movie"]
+    return movies if len(movies) > len(games) else games
 
 
 def stats(days: int = 7) -> str:
@@ -130,7 +143,7 @@ def _fmt(t: float) -> str:
 
 def build(days: int = 7, game: str = "", progress=None) -> dict:
     """{'path', 'dur', 'count', 'title', 'desc', 'adult', 'ids'} — или ошибка, если клипов мало."""
-    items = pending(days, game)
+    items = one_kind(pending(days, game))
     if len(items) < 3:
         raise RuntimeError(f"Для подборки нужно хотя бы 3 новых клипа за {days} дн., а есть {len(items)}. "
                            "Нарежь ещё стримов — каждый готовый клип сам попадает в архив.")

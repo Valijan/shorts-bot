@@ -151,8 +151,8 @@ PRESETS = {   # оформление игр/фильмов — общее с а�
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
     # как у топовых кино-каналов: сцена до 51 с + эдит, весь ролик короче минуты (заявки Content ID)
-    # + эдит про героя в конце и тихая музыка под сценой (один трек: тихо под сценой, в полный голос на эдите)
-    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "on"}),
+    # + эдит про героя в конце с музыкой; под самой сценой музыки нет (владелец: с ней падали просмотры)
+    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "off"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -2270,6 +2270,19 @@ def _migrate_censor():
         if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("censor", "off") in ("off", "on"):
             v["censor"] = "games"
     data.setdefault("_migrations", {})["censor_games_v1"] = True
+    store.write_json(SETTINGS_FILE, data)
+
+
+def _migrate_movie_music():
+    """Один раз: фоновая музыка под сценой фильма выключена у всех (владелец: с ней падают просмотры).
+    Музыка остаётся только в эдите в конце ролика. Включить обратно можно в настройках."""
+    data = load_all()
+    if data.get("_migrations", {}).get("movie_music_off_v1"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict):
+            v["movie_music"] = "off"
+    data.setdefault("_migrations", {})["movie_music_off_v1"] = True
     store.write_json(SETTINGS_FILE, data)
 
 
@@ -4431,6 +4444,7 @@ async def main():
     asyncio.create_task(ig_auto(bot))
     _migrate_camps()
     _migrate_censor()
+    _migrate_movie_music()
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
