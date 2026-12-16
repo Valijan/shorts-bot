@@ -3689,8 +3689,9 @@ def stop_pod():
     if key:
         import urllib.request
         q = json.dumps({"query": f'mutation {{ podStop(input: {{podId: "{pod}"}}) {{ id }} }}'})
-        req = urllib.request.Request(f"https://api.runpod.io/graphql?api_key={key}", data=q.encode(),
-                                     headers={"Content-Type": "application/json"})
+        # ключ в заголовке, а не в адресе: адреса попадают в логи и ошибки
+        req = urllib.request.Request("https://api.runpod.io/graphql", data=q.encode(),
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         try:
             urllib.request.urlopen(req, timeout=20).read()
             return True, ""

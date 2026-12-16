@@ -5,6 +5,7 @@
 Если поменялся requirements.txt — доустанавливает библиотеки.
 """
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-REPO_ZIP = "https://codeload.github.com/Valijan/shorts-bot/zip/refs/heads/main"
+REPO_ZIP = "https://codeload.github.com/Valijan/shorts-bot/zip/{sha}"
+API = "https://api.github.com/repos/Valijan/shorts-bot"
 ROOT = Path(__file__).resolve().parent.parent
 KEEP = {".env", "data", "venv", "ffmpeg", "fonts", "bot.log", ".git"}
 
@@ -39,16 +41,44 @@ def _rotate_log():
 HOLD = ROOT / "data" / "hold_update"   # есть файл — не обновляемся (локальные правки ещё не на GitHub)
 
 
+def _get(url: str):
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "shorts-bot"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def green_sha() -> str:
+    """Свежий коммит main, у которого проверки GitHub (тесты) прошли. Ставим только его:
+    сломанный или непроверенный код до домашнего ПК не доезжает."""
+    for c in _get(f"{API}/commits?sha=main&per_page=10"):
+        runs = _get(f"{API}/commits/{c['sha']}/check-runs").get("check_runs", [])
+        if runs and all(r["status"] == "completed" and r["conclusion"] in ("success", "skipped", "neutral")
+                        for r in runs):
+            return c["sha"]
+    return ""
+
+
 def update() -> bool:
     if HOLD.exists():
         print("обновление с GitHub на паузе (data/hold_update) — работаю на локальном коде")
         return False
+    try:
+        sha = green_sha()
+    except Exception as e:
+        print("обновление пропущено (нет связи с GitHub):", e)
+        return False
+    if not sha:
+        print("обновление пропущено: у последних коммитов проверки не прошли или ещё идут")
+        return False
     if (ROOT / ".git").exists() and shutil.which("git"):
-        r = subprocess.run(["git", "-C", str(ROOT), "pull", "-q"], capture_output=True, text=True, timeout=300)
-        print("git pull:", r.returncode, r.stderr.strip()[:200])
+        git = ["git", "-C", str(ROOT)]
+        r = subprocess.run(git + ["fetch", "-q", "origin", "main"], capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            r = subprocess.run(git + ["merge", "-q", "--ff-only", sha], capture_output=True, text=True, timeout=300)
+        print("git обновление до", sha[:7], ":", r.returncode, r.stderr.strip()[:200])
         return r.returncode == 0
     try:
-        data = urllib.request.urlopen(REPO_ZIP, timeout=60).read()
+        data = urllib.request.urlopen(REPO_ZIP.format(sha=sha), timeout=60).read()
     except Exception as e:
         print("обновление пропущено (нет связи с GitHub):", e)
         return False
@@ -59,7 +89,9 @@ def update() -> bool:
             rel = name[len(top) + 1:]
             if not rel or rel.split("/")[0] in KEEP:
                 continue
-            dst = ROOT / rel
+            dst = (ROOT / rel).resolve()
+            if not dst.is_relative_to(ROOT):   # «../» в архиве не должен писать за пределы папки бота
+                continue
             if name.endswith("/"):
                 dst.mkdir(parents=True, exist_ok=True)
             else:
@@ -71,7 +103,7 @@ def update() -> bool:
                            timeout=1800)
         if r.returncode != 0:
             print("⚠️ pip не доустановил библиотеки (код", r.returncode, ") — бот может не запуститься, см. лог выше")
-    print("обновлено с GitHub")
+    print("обновлено с GitHub до", sha[:7])
     return True
 
 
