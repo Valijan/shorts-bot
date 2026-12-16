@@ -205,8 +205,9 @@ async def copyright_watch(bot: Bot, chat: int = 0) -> str:
         last[chan] = r["claims"]
         if r["strike"]:
             ytupload.set_pause(chan, "в Studio найдено предупреждение за авторские права")
-            lines.append(f"🛑 {ch['name']}: похоже на СТРАЙК. Загрузки на этот канал остановлены. Открой Studio → "
-                         "«Авторские права» и посмотри, какое видео и от кого. Не загружай этот фильм снова.")
+            lines.append(f"🛑 {ch['name']}: похоже на СТРАЙК («{html.escape(r.get('strike_text', '')[:120])}»). "
+                         "Загрузки на этот канал остановлены. Открой Studio → «Авторские права» и посмотри, какое "
+                         "видео и от кого. Не загружай этот фильм снова.")
         elif new > 0:
             lines.append(f"⚠️ {ch['name']}: новых заявок Content ID: {new} (всего {r['claims']}). Это ещё не страйк: "
                          "обычно правообладатель просто забирает доход с ролика. Но этот фильм лучше больше не резать.")
@@ -319,6 +320,84 @@ def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""
         f.write(json.dumps(x, ensure_ascii=False) + "\n")
 
 
+LEGACY = cfg.DATA_DIR / "qa_legacy.json"   # старые клипы, не прошедшие проверку: {"cids": [...], "msg": {chat: id}}
+
+
+def _legacy_expect(meta: dict) -> dict:
+    """Требования к старому клипу (без meta["expect"]) по текущим настройкам и кампаниям того, кто нарезал."""
+    main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
+    owner = meta.get("uid") or main
+    st = {**(B.get_settings(owner) if owner else B.DEFAULTS), "content": meta.get("content", "")}
+    camps = B.get_camps(owner) if owner else {}
+    c = camps.get(meta.get("camp") or "")
+    if c and meta.get("content") in B.pipeline.GAMES:
+        st.update(camp_id=meta["camp"], camp_label=c.get("label") or "", camp_tags=c.get("tags") or "")
+    exp = B.qa_expect(st, camps)
+    if meta.get("content") == "movie":   # у старых фильмов знак кино-канала старого вида (KINO CHRONOGATETV) —
+        exp["label"] = ""                # это свой знак, не ошибка; проверяем только чужие надписи
+    return exp
+
+
+def _legacy_text(n: int, meta: dict) -> str:
+    probs = "; ".join(meta.get("qa") or [])[:200]
+    return (f"🛑 <b>Старые клипы не прошли проверку: {n}</b>\n"
+            "Их нарезали до исправления знака — на части неправильная надпись (например, «KINO CHRONOGATETV» "
+            "на играх). Не выкладываю их, остальная очередь идёт дальше.\n\n"
+            f"Последний: «{html.escape(meta.get('title', '')[:60])}» — {html.escape(probs)}\n\n"
+            "🔁 <b>Перерезать все</b> — нарежу те же куски заново, с правильной надписью, и они встанут в очередь.\n"
+            "🗑 <b>Удалить все</b> — просто убрать их.")
+
+
+def _legacy_kb(n: int):
+    return kb([Btn(text=f"🔁 Перерезать все ({n})", callback_data="ui:legacy:recut"),
+               Btn(text="🗑 Удалить все", callback_data="ui:legacy:del")])
+
+
+async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
+    d = store.read_json(LEGACY, {}) or {}
+    cids = [x for x in d.get("cids", []) if (B.OUTBOX / f"{x}.mp4").exists() and x != cid] + [cid]
+    d["cids"] = cids
+    text, mid = _legacy_text(len(cids), meta), (d.get("msg") or {}).get(str(chat))
+    try:   # одно сообщение на все: правим его, а не шлём новое
+        if not mid:
+            raise ValueError
+        await bot.edit_message_text(text, chat_id=chat, message_id=mid, reply_markup=_legacy_kb(len(cids)))
+    except Exception as e:
+        if "not modified" in str(e):   # тот же текст — сообщение уже актуально
+            store.write_json(LEGACY, d)
+            return
+        try:
+            m = await bot.send_message(chat, text, reply_markup=_legacy_kb(len(cids)))
+            d.setdefault("msg", {})[str(chat)] = m.message_id
+        except Exception as e:
+            log.warning("legacy msg: %s", e)
+    store.write_json(LEGACY, d)
+
+
+def _legacy_drop(cids: list[str]):
+    _q_save([x for x in _q() if x[0] not in cids])
+    for c in cids:
+        for ext in ("mp4", "json", "jpg"):
+            (B.OUTBOX / f"{c}.{ext}").unlink(missing_ok=True)
+
+
+def legacy_groups(metas: dict) -> tuple[dict, list]:
+    """Старые клипы → по одной перерезке на исходник: {(src, content): [метаданные, куски]}; без ссылки — отдельно."""
+    groups, bad = {}, []
+    for cid, m in metas.items():
+        km = re.search(r"\|(\d+(?:\.\d+)?)\|(\d+(?:\.\d+)?)$", m.get("key") or "")
+        src = m.get("src_url") or m.get("src_tg")
+        if not (src and km and m.get("content") and float(km.group(2)) > float(km.group(1))):
+            bad.append(cid)
+            continue
+        g = groups.setdefault((src, m["content"]), {"meta": m, "ranges": [], "cids": []})
+        g["ranges"].append([float(km.group(1)), float(km.group(2))])
+        g["cids"].append(cid)
+    for g in groups.values():
+        g["ranges"].sort()
+    return groups, bad
+
+
 async def publish(bot: Bot, cid: str, chat: int):
     PUBLISHING["cid"] = cid
     try:
@@ -354,12 +433,31 @@ async def _publish(bot: Bot, cid: str, chat: int):
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
+    if not meta.get("expect") and not meta.get("qa_ok") and not meta.get("done") and meta.get("content"):
+        # клип нарезан до появления проверки (в очереди их много, на части — старый неправильный знак):
+        # требования берём из текущих настроек того, кто нарезал
+        meta.update(expect=_legacy_expect(meta), legacy=True)
     if meta.get("expect") and not meta.get("qa_ok") and not meta.get("done"):
         # проверка по требованиям перед выкладкой: надпись стримера/канала на видео, теги, длина, монтаж
         exp = {**meta["expect"], "title": meta["title"], "desc": meta.get("desc", "")}
         if meta.get("camp"):   # теги — текущие у стримера (их могли поменять после нарезки)
             exp["tags"] = tags
         qr = await asyncio.to_thread(qa.check, f, exp)
+        if meta.get("legacy") and qr["ok"] and not qr.get("ai"):
+            # надпись старого клипа не прочитана (ИИ недоступен) — вслепую не выпускаем, вернём в конец очереди
+            _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
+            log.info("старый клип %s: ИИ недоступен, надпись не проверена — отложил", cid)
+            return
+        if not qr["ok"] and meta.get("legacy"):
+            # старых клипов с ошибкой может быть сотня: не шлём по сообщению на каждый, а копим в одно
+            # и сразу освобождаем слот канала — следующий клип выйдет без пропуска
+            meta.update(approved=False, qa=qr["problems"])
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
+            nxt = _next_load()
+            nxt[chan] = time.time()
+            store.write_json(SCHED_NEXT, nxt)
+            await _legacy_hold(bot, chat, cid, meta)
+            return
         if not qr["ok"]:
             meta.update(approved=False, qa=qr["problems"])
             mf.write_text(json.dumps(meta, ensure_ascii=False))
@@ -434,7 +532,9 @@ async def _publish(bot: Bot, cid: str, chat: int):
             if res.get("dup"):
                 note += " · уже был на канале (прошлая попытка всё же вышла) — повтор не загружал"
             elif p == "yt":
-                note += " · с обложкой" if res.get("thumb") else " · ⚠️ без обложки (снимок: data/yt-shots/thumb_fail.png)"
+                note += " · с обложкой" if res.get("thumb") else (
+                    f" · ⚠️ без обложки: Studio пишет «{html.escape(res['thumb_why'])}»" if res.get("thumb_why")
+                    else " · ⚠️ без обложки (снимок: data/yt-shots/thumb_fail.png)")
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
         else:
@@ -1284,6 +1384,33 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await c.answer("Запускаю проверку")
         asyncio.create_task(B.channel_audit(c.message.chat.id, uid, bot, None if parts[2] == "all" else int(parts[2])))
         return
+    elif act == "legacy":   # пачка старых клипов, не прошедших проверку: перерезать или удалить
+        d = store.read_json(LEGACY, {}) or {}
+        metas = {x: store.read_json(B.OUTBOX / f"{x}.json", {}) or {} for x in d.get("cids", [])
+                 if (B.OUTBOX / f"{x}.mp4").exists()}
+        if not metas:
+            await c.answer("Таких клипов уже нет", show_alert=True)
+            return await c.message.edit_reply_markup(reply_markup=None)
+        await c.answer()
+        if parts[2] == "del":
+            _legacy_drop(list(metas))
+            store.write_json(LEGACY, {})
+            return await c.message.edit_text(f"🗑 Удалил старых клипов: {len(metas)}.")
+        groups, bad = legacy_groups(metas)
+        for (src, content), g in groups.items():
+            _legacy_drop(g["cids"])   # старые файлы долой, иначе новый клип того же куска сочтётся повтором
+            over = {"content": content, "content_lock": 1, "ranges": g["ranges"], "clips": len(g["ranges"]),
+                    "pick": "best"}
+            who = ("как фильм" if content == "movie" else "как игру (стримера определю сам)") + \
+                f", кусков: {len(g['ranges'])}"
+            await B.queue_recut(bot, c.message.chat.id, g["meta"].get("uid") or uid, g["meta"], over, who)
+        store.write_json(LEGACY, {"cids": bad} if bad else {})
+        done = sum(len(g["cids"]) for g in groups.values())
+        return await c.message.edit_text(
+            f"🔁 Перерезаю старых клипов: {done} (исходников: {len(groups)}). Новые встанут в очередь сами."
+            + (f"\n⚠️ {len(bad)} без ссылки на исходник — их можно только удалить."
+               if bad else ""), reply_markup=kb([Btn(text="🗑 Удалить без исходника", callback_data="ui:legacy:del")])
+            if bad else None)
     elif act == "qa_ok":   # владелец посмотрел и решил: выложить, хоть проверка и нашла замечания
         cid = parts[2]
         mf = B.OUTBOX / f"{cid}.json"

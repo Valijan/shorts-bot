@@ -2982,15 +2982,21 @@ async def on_recut(c: CallbackQuery):
     vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
     if vid or key:
         over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
-    what = url or meta.get("src_name") or "видеофайл"
-    cached = srccache.lookup(src_key(url) if url else srccache.key_for("tg", tg))
     who = ("как фильм" if kind == "movie" else "как игру" +
            (f" ({camps[arg]['name']})" if arg in camps else " (без стримера)"))
-    status = await c.message.answer(f"⏳ Перережу {who}{' (видео уже на ПК, качать не буду)' if cached else ''}"
-                                    f"{' — старый ролик удалю с канала' if vid else ''}: "
-                                    f"{html.escape(what[:60])}", disable_web_page_preview=True)
+    await queue_recut(c.bot, c.message.chat.id, uid, meta, over, who + (" — старый ролик удалю с канала" if vid else ""))
+    await c.answer("В очереди")
+
+
+async def queue_recut(bot: Bot, chat: int, uid: int, meta: dict, over: dict, who: str):
+    """Поставить перерезку исходника в очередь нарезки (кнопка «Перерезать» и пачка старых клипов)."""
+    url, tg = meta.get("src_url"), meta.get("src_tg")
+    what = url or meta.get("src_name") or "видеофайл"
+    cached = srccache.lookup(src_key(url) if url else srccache.key_for("tg", tg))
+    status = await bot.send_message(chat, f"⏳ Перережу {who}{' (видео уже на ПК, качать не буду)' if cached else ''}: "
+                                          f"{html.escape(what[:60])}", disable_web_page_preview=True)
     job = {"type": "new", "label": meta.get("title", what)[:40], "over": over,
-           "chat_id": c.message.chat.id, "uid": uid, "status_id": status.message_id,
+           "chat_id": chat, "uid": uid, "status_id": status.message_id,
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     if url:
         job.update(src="url", url=url)
@@ -2998,7 +3004,6 @@ async def on_recut(c: CallbackQuery):
         job.update(src="file", file_id=tg, file_name=meta.get("src_name", ""))
     await queue.put(job)
     jobs_sync()
-    await c.answer("В очереди")
 
 
 async def yt_worker(bot: Bot):
