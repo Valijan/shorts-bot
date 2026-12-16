@@ -11,7 +11,7 @@ def _setup(monkeypatch, fail_fast):
     def fake(blocks, n, model=""):
         calls.append(model or "smart-m")
         if model == "fast-m" and fail_fast:
-            raise RuntimeError("404 model not found")
+            raise RuntimeError("404 not_found_error")
         return "ok"
     monkeypatch.setattr(ai, "_anthropic", fake)
     return calls

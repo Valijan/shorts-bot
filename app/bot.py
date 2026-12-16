@@ -3986,7 +3986,10 @@ async def wait_selftest(bot: Bot, job: dict) -> bool:
         pass
     while SELFTEST["on"]:
         if STATE.get("cancel"):
-            STATE.update(busy=False, cancel=False, job=None, stage="")
+            # самопроверка ещё идёт — бот остаётся занятым, её finally сам освободит
+            STATE.update(busy=True, cancel=False, job=None, stage="")
+            if job.get("live_key"):   # отменённый клип эфира: его файлы больше не нужны
+                shutil.rmtree(job.get("workdir", ""), ignore_errors=True)
             jobs_sync()
             try:
                 await bot.edit_message_text("🛑 Отменено.", chat_id=job["chat_id"], message_id=job["status_id"])

@@ -157,7 +157,7 @@ def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
         try:
             return _anthropic(blocks, max_tokens, cfg.CLAUDE_MODEL_FAST)
         except Exception as e:
-            if re.search(r"404|not.?found|model", str(e), re.I):
+            if re.search(r"404|not.?found", str(e), re.I):   # нет такой модели; лимиты и сеть — не повод отключать
                 _fast_off = True
             log.warning("claude fast (%s): %s — повтор на %s", cfg.CLAUDE_MODEL_FAST, str(e)[:200], cfg.CLAUDE_MODEL)
     if cfg.ANTHROPIC_API_KEY:   # основной — Claude; упал (лимит, сеть, баланс) — тот же запрос в Gemini
