@@ -133,14 +133,47 @@ def _dismiss_ig(page, rounds: int = 3):
         page.wait_for_timeout(1200)
 
 
+IG_CREATE_JS = """() => {
+  const re = /^(Новая публикация|Создать|New post|Create)$/i;
+  for (const t of document.querySelectorAll('svg title, [aria-label]')) {
+    const s = (t.tagName.toLowerCase() === 'title' ? t.textContent : t.getAttribute('aria-label')) || '';
+    if (!re.test(s.trim())) continue;
+    const el = t.closest('a, [role=button], button') || t.closest('svg') || t;
+    el.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    return true;
+  }
+  return false;
+}"""
+
+
+def _ig_open_create(page) -> bool:
+    """Кнопка «Создать». В новом Instagram боковая панель свёрнута в значки без подписей, а подпись значка
+    бывает не в aria-label у svg, а в <title> внутри него или у ссылки вокруг."""
+    if _click_first(page, ["svg[aria-label='Новая публикация'], svg[aria-label='New post'], "
+                           "svg[aria-label='Создать'], svg[aria-label='Create'], "
+                           "[aria-label='Новая публикация'], [aria-label='Создать'], "
+                           "[aria-label='New post'], [aria-label='Create']"], 8000):
+        return True
+    try:   # подписи панели появляются при наведении на неё
+        page.mouse.move(36, 420)
+        page.wait_for_timeout(1500)
+    except Exception:
+        pass
+    if _click_first(page, ["text=/^(Создать|Новая публикация|Create|New post)$/"], 3000):
+        return True
+    try:
+        return bool(page.evaluate(IG_CREATE_JS))
+    except Exception:
+        return False
+
+
 def _instagram(page, path: Path, caption: str):
     page.goto(SITES["ig"]["home"], wait_until="domcontentloaded", timeout=90000)
     page.wait_for_timeout(5000)
     if "login" in page.url:
         raise RuntimeError("не выполнен вход в Instagram — нажми «Войти» в меню публикации")
     _dismiss_ig(page)   # «Включить уведомления», «Сохранить данные для входа» закрывают кнопку «Создать»
-    if not _click_first(page, ["svg[aria-label='Новая публикация']", "svg[aria-label='New post']",
-                               "svg[aria-label='Создать']", "svg[aria-label='Create']"], 8000):
+    if not _ig_open_create(page):
         raise RuntimeError("не нашёл кнопку «Создать»")
     page.wait_for_timeout(1500)
     _click_first(page, ["text=/^Публикация$/", "text=/^Post$/"], 2500)   # подменю «Публикация / Прямой эфир»

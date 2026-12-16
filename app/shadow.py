@@ -109,7 +109,8 @@ def check(chan: str = "game", tags: str = "", progress=None) -> str:
             out.append(("⚠️ В Studio отметки: " + ", ".join(f"{k} — {v}" for k, v in hit.items())) if hit
                        else "✅ В Studio отметок на видео нет")
             if cr.get("strike"):
-                out.append("🛑 В Studio предупреждение (страйк) — это главная причина просадки")
+                out.append("🛑 В Studio похоже на страйк: «" + html.escape(cr.get("strike_text", "")[:120])
+                           + "». Проверь сам: Studio → Главная → «Авторские права»")
             signs += bool(hit) + 2 * bool(cr.get("strike"))
         else:
             out.append(f"❔ Studio не открылась: {html.escape(cr.get('error', ''))}")

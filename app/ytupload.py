@@ -344,6 +344,23 @@ STRIKE_RE = re.compile(r"предупреждени\w* о нарушении а�
                        r"takedown", re.I)
 
 
+STRIKE_HELP_RE = re.compile(r"как избежать|узна\w*|подробн\w*|что так\w*|советы|справк|правил\w* сообществ|"
+                            r"learn|how to|what is|tips|help|\bнет\b|отсутству\w*|\bnone\b|\bno\b|:\s*0\b", re.I)
+
+
+def strike_line(texts: list[str]) -> str:
+    """Строка Studio о настоящем страйке или пусто. Справочные карточки на главной («Как избежать
+    предупреждений о нарушении авторских прав…», «Подробнее») страйком не считаем — раньше из-за них
+    проверка писала «страйк», хотя его не было."""
+    for tx in texts:
+        for line in tx.splitlines():
+            line = line.strip()
+            core = re.sub(r"(?i)\s*(подробнее|узнать (больше|подробнее)|learn more)\.?\s*$", "", line)
+            if core and len(core) <= 160 and STRIKE_RE.search(core) and not STRIKE_HELP_RE.search(core):
+                return core
+    return ""
+
+
 def copyright_check(chan: str = "game") -> dict:
     """Смотрит Studio канала: сколько роликов с отметкой «Авторские права» (заявки Content ID)
     и нет ли предупреждений (страйков). {'ok', 'claims', 'strike', 'error'}"""
@@ -369,7 +386,8 @@ def copyright_check(chan: str = "game") -> dict:
                              ("kids", r"Для детей|Made for kids"),
                              ("brand", r"Неприемлем\w* для рекламодател\w*|Not advertiser.friendly")):
                 res[name] = sum(len(re.findall(rf"^\s*({rx})\s*$", tx, re.M | re.I)) for tx in texts[:2])
-            res["strike"] = any(STRIKE_RE.search(tx) for tx in texts)
+            hit = strike_line(texts)
+            res["strike"], res["strike_text"] = bool(hit), hit
             res["ok"] = True
         except Exception as e:
             res["error"] = str(e)[:200]
@@ -795,6 +813,23 @@ def _click_first(page, selectors, timeout=4000) -> bool:
     return False
 
 
+def _thumb_hint(page) -> str:
+    """Почему Studio не даёт свою обложку: у плитки загрузки вместо надписи «?», подсказка — при наведении
+    (обычно «подтвердите канал по телефону»). Пусто, если подсказки нет."""
+    try:
+        icon = page.locator("ytcp-thumbnails-compact-editor-uploader [icon*='help'], "
+                            "ytcp-thumbnails-compact-editor-uploader [aria-label*='Справк'], "
+                            "ytcp-thumbnails-compact-editor-uploader [aria-label*='help' i]").first
+        if not icon.count():
+            return ""
+        icon.hover(timeout=3000)
+        page.wait_for_timeout(1200)
+        tip = page.locator("tp-yt-paper-tooltip:visible, ytcp-paper-tooltip:visible, [role=tooltip]:visible").first
+        return re.sub(r"\s+", " ", tip.inner_text(timeout=2000)).strip()[:200] if tip.count() else ""
+    except Exception:
+        return ""
+
+
 def _type_box(page, sel: str, text: str):
     """Вписать текст в поле Studio. Мышью не кликаем: поверх окна загрузки бывает прозрачная
     подложка (подсказки, «Проверки»), она перехватывает клик — поэтому фокус через клавиатуру/JS
@@ -937,6 +972,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                             page.screenshot(path=str(shot_dir / "thumb_fail.png"))
                         except Exception:
                             pass
+                        res["thumb_why"] = _thumb_hint(page)
             else:
                 log.info("обложки нет: %s", thumb)
             _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
