@@ -863,6 +863,54 @@ _INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2
 def humanize(text: str) -> str:
     """Убирает невидимые символы и неразрывные пробелы — машинный «отпечаток» в подписи."""
     return re.sub(r"[\u00a0\u202f\u2007]", " ", _INVISIBLE.sub("", text or ""))
+
+
+# штампы ИИ и пустая просьба о реакции (ig-human): вырезаются из описания
+_STAMPS = re.compile(r"(?<!\w)(погрузитесь|в этом видео|в современном мире|ставь(те)? лайк,? если[^.!?\n]*|"
+                     r"отметь(те)? друга[^.!?\n]*|stop scrolling|follow for more|tag someone[^.!?\n]*)[.!]?\s*", re.I)
+_ASKS = re.compile(r"подпиш|подписыв|пиши(те)? в коммент|напиши(те)?|сохрани|поделись|ставь лайк", re.I)
+
+
+def pack_fix(p: dict) -> dict:
+    """Чинит то, что можно без ИИ: длину названия, лишние хэштеги, штампы."""
+    p = dict(p)
+    if len(p.get("title", "")) > 100:   # жёсткий лимит YouTube; 60+ только помечаем
+        p["title"] = clean_title(p["title"], 60)
+    tags = p.get("tags", "").split()
+    if len(tags) > MAX_TAGS:
+        p["tags"] = " ".join(tags[:MAX_TAGS - 1] + ["#shorts"] * ("#shorts" in tags))
+    p["desc"] = re.sub(r"\s{2,}", " ", _STAMPS.sub("", p.get("desc", ""))).strip()
+    return p
+
+
+def pack_check(p: dict, cover: str = "") -> str:
+    """Строка проверки упаковки для Telegram: ✅ если всё в норме, ⚠️ со списком проблем."""
+    d, tags = p.get("desc", ""), p.get("tags", "").split()
+    t = re.sub(r"\s*#\S+", "", p.get("title", "")).strip()   # теги в названии кино-формата не считаем
+    bad, ok = [], [f"название {len(t)}/60", f"хэштегов {len(tags)}/{MAX_TAGS}"]
+    if len(t) > 60:
+        bad.append(f"название {len(t)}/60 (обрежется)")
+    if len(tags) > MAX_TAGS:
+        bad.append(f"хэштегов {len(tags)}/{MAX_TAGS}")
+    asks = len(_ASKS.findall(d))
+    ok.append(f"призыв {asks}")
+    if asks > 1:
+        bad.append(f"призывов {asks} (нужен 1)")
+    first = d.lstrip()[:1]
+    if first == "#" or (first and _EMO.match(first)):
+        bad.append("описание начинается с хэштега или эмодзи")
+    if cover:
+        cw = len(cover.split())
+        shared = {w for w in re.findall(r"\w{4,}", cover.lower())} & set(re.findall(r"\w{4,}", t.lower()))
+        ok.append(f"обложка {cw} сл.")
+        if cw > 3:
+            bad.append(f"обложка {cw} слов (лучше до 3)")
+        if shared:
+            bad.append("обложка повторяет название")
+    stamps = [m[0].strip(" .!") for m in _STAMPS.finditer(f"{t} {d}")]
+    if stamps:
+        bad.append("штамп: «" + "», «".join(stamps[:2]) + "»")
+    return ("⚠️ Упаковка: " + " · ".join(bad)) if bad else ("✅ Упаковка: " + " · ".join(ok) + " · штампов 0")
 # хэштеги, которые ничего не говорят о ролике (TikTok-мусор и «просьбы о рекомендациях»)
 _JUNK_TAGS = {"#viral", "#fyp", "#foryou", "#foryoupage", "#рек", "#рекомендации", "#врек", "#втоп",
               "#тренды", "#trending", "#топ", "#хочуврек", "#xyzbca", "#like", "#follow", "#subscribe"}
@@ -925,7 +973,7 @@ def clean_tags(raw: str, base: str = "", title: str = "", limit: int = MAX_TAGS,
 def publish_text(clip: dict, segments, content: str, lang: str = "ru", must_tags: str = "") -> dict:
     """Название, описание и хэштеги для YouTube Shorts / TikTok / Reels."""
     res = _publish_text(clip, segments, content, lang)
-    res = {k: humanize(v) if isinstance(v, str) else v for k, v in res.items()}
+    res = pack_fix({k: humanize(v) if isinstance(v, str) else v for k, v in res.items()})
     if must_tags:  # обязательные теги кампании — всегда первыми и не срезаются лимитом
         rest = [t for t in res["tags"].split() if t.lower() not in must_tags.lower().split()]
         res["tags"] = " ".join(must_tags.split() + rest)

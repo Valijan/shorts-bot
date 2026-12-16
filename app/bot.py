@@ -3916,7 +3916,8 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
         p["title"], p["desc"] = camp_dress(p["title"], p["desc"], st)
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
-            f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>")
+            f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>\n"
+            f"{html.escape(ai.pack_check(p, (r.get('cover') or '') if r.get('content') == 'movie' else ''))}")
     camp = get_camps(st["_uid"]).get(st.get("camp_id", "")) if game and st.get("_uid") and st.get("camp_id") else None
     if camp:
         body += (f"\n\n💰 {html.escape(camp['name'])}: просмотры в течение {html.escape(camp.get('window') or '—')}, "
