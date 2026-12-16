@@ -1027,7 +1027,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             res["published"] = True   # дальше видео уже на канале: при любом сбое черновик НЕ удаляем
             # подтверждение от Studio: окно «Видео опубликовано/сохранено» или закрытое окно загрузки
             done_rx = re.compile(r"Видео опубликован|Видео сохранен|Video published|Video saved|"
-                                 r"запланирован|scheduled|ещё обрабатывается|still processing", re.I)
+                                 r"запланирован|scheduled|ещё обрабатывается|still processing|"
+                                 # окно «Обработка видео: …оно будет опубликовано» (декабрь 2026)
+                                 r"будет опубликован|will be published|will be made public", re.I)
             confirmed = False
             for _ in range(15):
                 page.wait_for_timeout(2000)
