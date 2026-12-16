@@ -879,7 +879,10 @@ def pack_fix(p: dict) -> dict:
     tags = p.get("tags", "").split()
     if len(tags) > MAX_TAGS:
         p["tags"] = " ".join(tags[:MAX_TAGS - 1] + ["#shorts"] * ("#shorts" in tags))
-    p["desc"] = re.sub(r"\s{2,}", " ", _STAMPS.sub("", p.get("desc", ""))).strip()
+    # штамп убираем вместе с предложением: вырезка слова ломает фразу («#кино в атмосферу мести.»)
+    desc = re.sub(r"^(\s*#\w+)+\s*", "", p.get("desc", ""))   # хэштеги — в своём поле, не в начале описания
+    parts = [x for x in re.split(r"(?<=[.!?])\s+", desc) if x.strip() and not _STAMPS.search(x)]
+    p["desc"] = " ".join(parts).strip() or "Подписывайся, чтобы не пропустить новые! 🔔"
     return p
 
 
