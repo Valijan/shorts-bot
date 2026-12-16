@@ -27,7 +27,9 @@ BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 # посредник с API в формате Claude (напр. https://api.mwapi.dev) — пусто = официальный api.anthropic.com
 ANTHROPIC_BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")   # «умная»: выбор моментов, кадры событий
+# «быстрая» и дешёвая: заголовки, описания, переводы, тип видео; пустая — всё на CLAUDE_MODEL
+CLAUDE_MODEL_FAST = os.getenv("CLAUDE_MODEL_FAST", "claude-haiku-5-5")
 # вместо Claude можно ключ Gemini (Google AI Studio, есть бесплатный уровень); если заданы оба — берём Claude
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")   # пусто — бот сам выберет свежую модель Flash

@@ -217,7 +217,7 @@ def _director(clip: Path, duration: float, content: str):
 Ответь ТОЛЬКО JSON: {{"frames":[{{"i":0,"x":0.5,"wide":false}}]}}"""})
     try:
         from .ai import _json, llm
-        data = _json(llm(content_blocks, 2000)) or {}
+        data = _json(llm(content_blocks, 2000, "fast")) or {}
         res = []
         for f in data.get("frames", []):
             i = int(f["i"])

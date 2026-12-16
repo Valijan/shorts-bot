@@ -40,6 +40,7 @@ BOT_TOKEN=$T
 ALLOWED_USERS=$U
 ANTHROPIC_API_KEY=$K
 CLAUDE_MODEL=claude-sonnet-5-5
+CLAUDE_MODEL_FAST=claude-haiku-5-5
 # 2 ядра ARM: small — баланс; если клипы монтируются долго — поставь base
 WHISPER_MODEL=small
 WHISPER_DEVICE=cpu

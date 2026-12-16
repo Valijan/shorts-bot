@@ -131,22 +131,35 @@ def llm_name() -> str:
     return " + ".join(names)
 
 
-def _anthropic(blocks, max_tokens: int) -> str:
+def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
     import anthropic
     client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2,
                                  base_url=cfg.ANTHROPIC_BASE_URL or None,
                                  default_headers={"Authorization": f"Bearer {cfg.ANTHROPIC_API_KEY}"}
                                  if cfg.ANTHROPIC_BASE_URL else None)
-    msg = client.messages.create(model=cfg.CLAUDE_MODEL, max_tokens=max_tokens,
+    msg = client.messages.create(model=model or cfg.CLAUDE_MODEL, max_tokens=max_tokens,
                                  messages=[{"role": "user", "content": blocks}])
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
 
-def llm(blocks, max_tokens: int = 4000) -> str:
+_fast_off = False   # быструю модель шлюз не знает — до перезапуска всё идёт на основную
+
+
+def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
     """Запрос к ИИ. blocks — строка или список блоков в формате Claude
-    ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}})."""
+    ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}}).
+    tier="fast" — простая задача (заголовок, перевод, тип видео): дешёвая CLAUDE_MODEL_FAST, при ошибке — основная."""
+    global _fast_off
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
+    if cfg.ANTHROPIC_API_KEY and tier == "fast" and cfg.CLAUDE_MODEL_FAST and not _fast_off \
+            and cfg.CLAUDE_MODEL_FAST != cfg.CLAUDE_MODEL:
+        try:
+            return _anthropic(blocks, max_tokens, cfg.CLAUDE_MODEL_FAST)
+        except Exception as e:
+            if re.search(r"404|not.?found|model", str(e), re.I):
+                _fast_off = True
+            log.warning("claude fast (%s): %s — повтор на %s", cfg.CLAUDE_MODEL_FAST, str(e)[:200], cfg.CLAUDE_MODEL)
     if cfg.ANTHROPIC_API_KEY:   # основной — Claude; упал (лимит, сеть, баланс) — тот же запрос в Gemini
         try:
             return _anthropic(blocks, max_tokens)
@@ -317,8 +330,8 @@ def gemini_error_text(e: Exception) -> str:
     return "Ошибка Gemini: " + t[:250]
 
 
-def _claude(prompt: str, max_tokens: int = 4000) -> str:   # старое имя — для совместимости
-    return llm(prompt, max_tokens)
+def _claude(prompt: str, max_tokens: int = 4000, tier: str = "smart") -> str:   # старое имя — для совместимости
+    return llm(prompt, max_tokens, tier)
 
 
 def _json(text: str):
@@ -571,7 +584,7 @@ def movie_parts_meta(items: list[dict], lang: str = "ru") -> list[dict]:
 Ответь ТОЛЬКО JSON: {{"scenes":[{{"mood":"tension","hooks":["...","..."]}}]}}
 
 {body}"""
-    data = _json(llm(prompt, 1500)) or {}
+    data = _json(llm(prompt, 1500, "fast")) or {}
     out = []
     for s in data.get("scenes", []):
         if isinstance(s, dict):
@@ -591,7 +604,7 @@ def translate(segments, target: str) -> list[dict]:
             f"Сохрани ключи. Ответь ТОЛЬКО JSON-объектом.\n\n"
             + json.dumps(payload, ensure_ascii=False)
         )
-        res = _json(_claude(prompt)) or {}
+        res = _json(_claude(prompt, 4000, "fast")) or {}
         for j, s in enumerate(batch):
             out.append({**s, "t": str(res.get(str(j), s["t"])), "words": []})
     return out
@@ -998,7 +1011,7 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
 без спойлера развязки и без выдуманных деталей"}}
 Описание пиши как живой человек: без «погрузитесь», «не просто X, а Y», «в этом видео», «в современном мире»."""
         try:
-            data = _json(_claude(prompt, 300)) or {}
+            data = _json(_claude(prompt, 300, "fast")) or {}
             film = str(data.get("film") or "").strip()[:40]
             kind = "Сериал" if str(data.get("kind", "")).lower().startswith("сериал") else "Фильм"
             desc = str(data.get("desc") or "").strip()[:300]
@@ -1049,7 +1062,7 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
 Ответь ТОЛЬКО JSON: {{"title":"...","desc":"1–2 предложения о моменте + призыв подписаться",
 "tags":"3–5 хэштегов через пробел по делу: игра, герой или тип момента; без #viral #fyp #рек"}}"""
     try:
-        data = _json(_claude(prompt, 600)) or {}
+        data = _json(_claude(prompt, 600, "fast")) or {}
         title = clean_title(str(data.get("title") or ""), 60) or base["title"]
         return {"title": title,
                 "desc": str(data.get("desc") or base["desc"])[:500],
@@ -1126,7 +1139,7 @@ def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
 Интерфейс игры (миникарта, счёт, кнопки, ник и HP над героем) — это игра, а не фильм.
 Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
     try:
-        c = str((_json(llm(blocks, 200)) or {}).get("content", "auto")).lower()
+        c = str((_json(llm(blocks, 200, "fast")) or {}).get("content", "auto")).lower()
         return c if c in ("mlbb", "pubg", "movie") else "auto"
     except Exception as e:
         log.warning("detect_content failed: %s", e)
