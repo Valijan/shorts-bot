@@ -355,8 +355,9 @@ def strike_line(texts: list[str]) -> str:
     for tx in texts:
         for line in tx.splitlines():
             line = line.strip()
-            if line and len(line) <= 160 and STRIKE_RE.search(line) and not STRIKE_HELP_RE.search(line):
-                return line
+            core = re.sub(r"(?i)\s*(подробнее|узнать (больше|подробнее)|learn more)\.?\s*$", "", line)
+            if core and len(core) <= 160 and STRIKE_RE.search(core) and not STRIKE_HELP_RE.search(core):
+                return core
     return ""
 
 
@@ -817,8 +818,8 @@ def _thumb_hint(page) -> str:
     (обычно «подтвердите канал по телефону»). Пусто, если подсказки нет."""
     try:
         icon = page.locator("ytcp-thumbnails-compact-editor-uploader [icon*='help'], "
-                            "ytcp-thumbnails-compact-editor-uploader tp-yt-iron-icon, "
-                            "ytcp-thumbnails-compact-editor-uploader yt-icon").first
+                            "ytcp-thumbnails-compact-editor-uploader [aria-label*='Справк'], "
+                            "ytcp-thumbnails-compact-editor-uploader [aria-label*='help' i]").first
         if not icon.count():
             return ""
         icon.hover(timeout=3000)

@@ -41,10 +41,10 @@ def test_legacy_groups_one_job_per_source():
         "d": {"content": "mlbb", "title": "без ссылки"},
     }
     groups, bad = ui.legacy_groups(metas)
-    assert bad == ["d"]
+    assert sorted(bad) == ["c", "d"]   # фильм по общему промежутку не перерезаем
     assert groups[("u1", "mlbb")]["ranges"] == [[41.0, 54.0], [1173.0, 1191.0]]
     assert sorted(groups[("u1", "mlbb")]["cids"]) == ["a", "b"]
-    assert groups[("u2", "movie")]["ranges"] == [[10.0, 70.0]]
+    assert ("u2", "movie") not in groups
 
 
 def test_strike_line_ignores_help_cards():
@@ -53,3 +53,7 @@ def test_strike_line_ignores_help_cards():
     assert ytupload.strike_line(["Предупреждения о нарушении авторских прав: нет"]) == ""
     real = ["Ограничения\nПредупреждение о нарушении авторских прав\nИстекает 12 марта"]
     assert ytupload.strike_line(real) == "Предупреждение о нарушении авторских прав"
+
+
+def test_strike_banner_with_more_link():
+    assert ytupload.strike_line(["Вы получили предупреждение о нарушении авторских прав. Подробнее"])
