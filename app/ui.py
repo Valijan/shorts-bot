@@ -876,7 +876,8 @@ async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
     items = digest._load()
     todo = [i for i in items if not i.get("adult")
             and (i["content"] == "movie") == (chan == "kino") and plat not in i.get("posted", [])
-            and (digest.ARCHIVE / i["file"]).exists() and i["ts"] >= time.time() - 14 * 86400]
+            and (digest.ARCHIVE / i["file"]).exists()
+            and i["ts"] >= max(time.time() - 14 * 86400, digest.MARKS_OK_SINCE)]
     todo = sorted(todo, key=lambda i: -float(i.get("score") or 0))[:5]   # по 5 лучших за нажатие: соцсети не любят пачки
     B.OUTBOX.mkdir(parents=True, exist_ok=True)
     for i in todo:
