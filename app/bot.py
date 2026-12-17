@@ -93,7 +93,8 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "even", "yt_channel": "",
-                   "rate_game": 10, "rate_kino": 10, "quiet": "off", "pause_game": "off", "pause_kino": "off"}
+                   "rate_game": 10, "rate_kino": 10, "quiet": "off", "pause_game": "off", "pause_kino": "off",
+                   "vod_auto": "on", "vod_chat": 0}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
@@ -147,7 +148,7 @@ MENUS = {
 }
 GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
-               "rate_game", "rate_kino", "quiet", "pause_game", "pause_kino"}
+               "rate_game", "rate_kino", "quiet", "pause_game", "pause_kino", "vod_auto", "vod_chat"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
@@ -2670,8 +2671,12 @@ async def night_cmd(m: Message, bot: Bot):
         await m.answer("Пропускаю (ночной режим — только Twitch): " + html.escape(", ".join(bad)))
     if not logins:
         return await m.answer(NIGHT_HELP)
+    await start_night(bot, m.chat.id, m.from_user.id, logins, per)
+
+
+async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int, why: str = ""):
+    """Разбор записей последних эфиров (стрим уже закончился) — по очереди, по per клипов на стримера."""
     loop = asyncio.get_running_loop()
-    uid, chat = m.from_user.id, m.chat.id
 
     def on_clip(path, info, login):   # ждём, пока клип встанет в очередь, — иначе папку уберут раньше переноса
         try:
@@ -2686,14 +2691,74 @@ async def night_cmd(m: Message, bot: Bot):
                          lambda: queue._unfinished_tasks)   # в очереди + монтируется сейчас
     NIGHT["run"] = run
     run.start()
-    await m.answer(f"🌙 Ночной разбор: {', '.join(logins)} — по {per} клипов, по очереди.\n"
-                   "Табло ниже обновляется само. Остановить: /night stop")
+    await bot.send_message(chat, f"🌙 {why or 'Разбор прошедших стримов'}: {', '.join(logins)} — по {per} клипов, "
+                                 "по очереди.\nТабло ниже обновляется само. Остановить: /night stop")
     dash = await bot.send_message(chat, night_dash_text(run))
     try:
         await bot.pin_chat_message(chat, dash.message_id, disable_notification=True)
     except Exception:
         pass
     asyncio.create_task(_night_dash(bot, chat, run, dash.message_id))
+
+
+VOD_DONE = cfg.DATA_DIR / "vod_done.json"   # {логин: id последней разобранной записи}
+
+
+def vod_logins() -> list[str]:
+    """Чьи прошедшие стримы режем: стримеры кампаний (ник Twitch) и список автопилота."""
+    from . import earn
+    out = []
+    main = next(iter(cfg.ALLOWED_USERS), 0)
+    for c in (get_camps(main) if main else {}).values():
+        nick = (earn.camp_req(c).get("nick") or "").strip().lstrip("@")
+        if not nick:
+            words = [w for w in re.findall(r"[A-Za-z0-9_]{3,25}", c.get("label") or "") if w.lower() != "twitch"]
+            nick = words[-1] if words else ""
+        if nick and "twitch" in (c.get("label") or "").lower():
+            out.append(nick.lower())
+    out += [str(n).lower() for n in get_global().get("auto_list") or []]
+    return list(dict.fromkeys(out))
+
+
+def vod_mark(login: str, vid: str):
+    d = store.read_json(VOD_DONE, {}) or {}
+    d[login] = vid
+    store.write_json(VOD_DONE, d)
+
+
+def vod_new(logins: list[str]) -> list[str]:
+    """Стримеры, у которых эфир закончился и его запись ещё не разбирали (не старше суток)."""
+    done, out = store.read_json(VOD_DONE, {}) or {}, []
+    for login in logins:
+        try:
+            v = night.latest_vod(login)
+        except Exception as e:
+            log.info("vod %s: %s", login, e)
+            continue
+        if v and not v["live"] and v["dur"] >= 600 and v["ago"] < 86400 and done.get(login) != v["id"]:
+            out.append(login)
+            vod_mark(login, v["id"])
+    return out
+
+
+async def vod_auto(bot: Bot):
+    """Стрим закончился — сам режу его запись (раз в 20 минут смотрю, у кого появилась новая)."""
+    await asyncio.sleep(120)
+    first = True
+    while True:
+        try:
+            g = get_global()
+            chat = g.get("vod_chat") or g.get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+            run = NIGHT["run"]
+            if g.get("vod_auto") == "on" and chat and not (run and run.is_alive()):
+                logins = await asyncio.to_thread(vod_new, vod_logins())
+                if first:   # при запуске бота не режем всё, что закончилось до него, — только запоминаем
+                    first = False
+                elif logins:
+                    await start_night(bot, chat, chat, logins, cfg.NIGHT_CLIPS, "Стрим закончился — режу запись")
+        except Exception:
+            log.exception("vod auto")
+        await asyncio.sleep(1200)
 
 
 def night_dash_text(run) -> str:
@@ -4487,6 +4552,7 @@ async def main():
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
+    asyncio.create_task(vod_auto(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
     asyncio.create_task(ui.autopilot(bot))

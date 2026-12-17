@@ -733,6 +733,7 @@ def money_view(uid: int):
 def more_view():
     return "⚙️ <b>Ещё</b>", kb(
         [Btn(text="🤖 Автопилот", callback_data="ui:auto"), Btn(text="🎞 Подборки", callback_data="ui:digest")],
+        [Btn(text="🌙 Прошедшие стримы", callback_data="ui:vod")],
         [Btn(text="📤 Куда выкладывать", callback_data="ui:pub"), Btn(text="📊 Статистика", callback_data="ui:stats")],
         [Btn(text="🎨 Настройки нарезки", callback_data="ui:set")],
         [Btn(text="🧪 Самопроверка", callback_data="ui:selftest"), Btn(text="🧪 Проверка YouTube", callback_data="ui:livetest")],
@@ -740,6 +741,22 @@ def more_view():
          Btn(text="🕵️ 🎥 Теневой бан", callback_data="ui:shadow:kino")],
         [Btn(text="🔄 Обновить бота", callback_data="ui:update"), Btn(text="🛑 Остановить", callback_data="ui:stop")],
         [Btn(text="❓ Помощь", callback_data="ui:help")])
+
+
+def vod_view():
+    on = B.get_global().get("vod_auto") == "on"
+    names = B.vod_logins()
+    text = ("🌙 <b>Прошедшие стримы</b> — режу запись эфира, который уже закончился: читаю чат записи, "
+            "нахожу самые яркие моменты и монтирую их (по " + str(B.cfg.NIGHT_CLIPS) + " клипов).\n\n"
+            f"🤖 Сам после каждого стрима: <b>{'включено' if on else 'выключено'}</b> — раз в 20 минут смотрю, "
+            "не закончился ли эфир у стримеров ниже.\n\n"
+            "Стримеры (кампании и автопилот): " + (", ".join(html.escape(n) for n in names) or "нет"))
+    rows = [[Btn(text=f"▶️ {n} — последний стрим", callback_data=f"ui:vod_go:{n}")] for n in names[:8]]
+    if len(names) > 1:
+        rows.append([Btn(text="▶️ Все по очереди", callback_data="ui:vod_go:*")])
+    rows += [[Btn(text=("⏸ Не резать самому" if on else "🤖 Резать самому после стрима"),
+                  callback_data="ui:vod_toggle")], [back("more")]]
+    return text, kb(*rows)
 
 
 def auto_view():
@@ -1337,6 +1354,21 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         return
     elif act == "auto":
         await show(c, auto_view())
+    elif act == "vod":
+        await show(c, vod_view())
+    elif act == "vod_toggle":
+        on = B.get_global().get("vod_auto") != "on"
+        B.set_setting(uid, "vod_auto", "on" if on else "off")
+        B.set_setting(uid, "vod_chat", c.message.chat.id)
+        await show(c, vod_view())
+    elif act == "vod_go":
+        run = B.NIGHT["run"]
+        if run and run.is_alive():
+            return await c.answer("Разбор уже идёт — дождись или /night stop", show_alert=True)
+        logins = B.vod_logins() if parts[2] == "*" else [parts[2]]
+        await c.answer("Запускаю")
+        await B.start_night(c.bot, c.message.chat.id, uid, logins, B.cfg.NIGHT_CLIPS)
+        return
     elif act == "auto_toggle":
         on = B.get_global().get("auto_on") != "on"
         B.set_setting(uid, "auto_on", "on" if on else "off")
