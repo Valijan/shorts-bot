@@ -49,8 +49,9 @@ def _ago(sec: float) -> str:
 
 
 class NightRun(threading.Thread):
-    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy):
+    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy, on_vod=None, vods=None):
         super().__init__(daemon=True, name="night")
+        self.on_vod, self.vods = on_vod, vods or {}   # запись, найденную заранее, — её и режем
         self.logins, self.per, self.root = logins, per, root
         self.on_clip, self.on_event, self.busy = on_clip, on_event, busy
         self.stop_ev = threading.Event()
@@ -97,7 +98,9 @@ class NightRun(threading.Thread):
 
     def _one(self, login: str) -> tuple[int, str]:
         self.state = "ищу запись эфира"
-        vod = latest_vod(login)
+        vod = self.vods.get(login) or latest_vod(login)
+        if vod and not vod["live"] and self.on_vod:
+            self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
         if not vod or vod["dur"] < 300:
             self.on_event(f"🌙 <b>{login}</b>: записи эфира нет (стример не сохраняет трансляции). Пропускаю.")
             return 0, " — записи нет"

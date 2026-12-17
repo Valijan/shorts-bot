@@ -8,6 +8,8 @@ from app import bot as B  # noqa: E402
 
 
 def test_vod_logins_from_camps(monkeypatch):
+    from app import earn
+    monkeypatch.setattr(earn, "camp_req", lambda c: {})
     camps = {"o": {"label": "TWITCH: Oneshotmlbb"}, "s": {"label": "Twitch — Smetanduck"},
              "y": {"label": "YouTube: @someone"}}
     monkeypatch.setattr(B.cfg, "ALLOWED_USERS", {1})
@@ -22,7 +24,8 @@ def test_vod_new_once(monkeypatch, tmp_path):
             "b": {"id": "2", "live": True, "dur": 7200, "ago": 0},
             "c": {"id": "3", "live": False, "dur": 7200, "ago": 3 * 86400}}
     monkeypatch.setattr(B.night, "latest_vod", lambda login: vods[login])
-    assert B.vod_new(["a", "b", "c"]) == ["a"]
-    assert B.vod_new(["a", "b", "c"]) == []   # ту же запись второй раз не режем
+    assert B.vod_new(["a", "b", "c"]) == {}   # впервые видим — только запоминаем
     vods["a"] = {"id": "9", "live": False, "dur": 7200, "ago": 60}
-    assert B.vod_new(["a"]) == ["a"]
+    assert list(B.vod_new(["a", "b", "c"])) == ["a"]
+    B.vod_mark("a", "9")                      # разбор начался — отмечено
+    assert B.vod_new(["a"]) == {}

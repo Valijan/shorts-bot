@@ -2674,8 +2674,13 @@ async def night_cmd(m: Message, bot: Bot):
     await start_night(bot, m.chat.id, m.from_user.id, logins, per)
 
 
-async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int, why: str = ""):
-    """Разбор записей последних эфиров (стрим уже закончился) — по очереди, по per клипов на стримера."""
+async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int, why: str = "",
+                      vods: dict | None = None):
+    """Разбор записей последних эфиров (стрим уже закончился) — по очереди, по per клипов на стримера.
+    False — разбор уже идёт (проверка и запуск без await между ними: два разбора сразу не стартуют)."""
+    run = NIGHT["run"]
+    if run and run.is_alive():
+        return False
     loop = asyncio.get_running_loop()
 
     def on_clip(path, info, login):   # ждём, пока клип встанет в очередь, — иначе папку уберут раньше переноса
@@ -2688,10 +2693,12 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
         fire(bot.send_message(chat, text), loop)
 
     run = night.NightRun(logins, per, cfg.DATA_DIR / "night", on_clip, on_event,
-                         lambda: queue._unfinished_tasks)   # в очереди + монтируется сейчас
+                         lambda: queue._unfinished_tasks,   # в очереди + монтируется сейчас
+                         on_vod=vod_mark, vods=vods)                    # эту запись сами повторно не режем
     NIGHT["run"] = run
     run.start()
-    await bot.send_message(chat, f"🌙 {why or 'Разбор прошедших стримов'}: {', '.join(logins)} — по {per} клипов, "
+    await bot.send_message(chat, f"🌙 {why or 'Разбор прошедших стримов'}: {html.escape(', '.join(logins))} — "
+                                 f"по {per} клипов, "
                                  "по очереди.\nТабло ниже обновляется само. Остановить: /night stop")
     dash = await bot.send_message(chat, night_dash_text(run))
     try:
@@ -2699,24 +2706,26 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
     except Exception:
         pass
     asyncio.create_task(_night_dash(bot, chat, run, dash.message_id))
+    return True
 
 
-VOD_DONE = cfg.DATA_DIR / "vod_done.json"   # {логин: id последней разобранной записи}
+VOD_DONE = cfg.DATA_DIR / "vod_done.json"
+TW_LOGIN = re.compile(r"^[A-Za-z0-9_]{3,25}$")   # {логин: id последней разобранной записи}
 
 
 def vod_logins() -> list[str]:
     """Чьи прошедшие стримы режем: стримеры кампаний (ник Twitch) и список автопилота."""
     from . import earn
     out = []
-    main = next(iter(cfg.ALLOWED_USERS), 0)
+    main = next(iter(sorted(cfg.ALLOWED_USERS)), 0)
     for c in (get_camps(main) if main else {}).values():
+        lab = c.get("label") or ""
+        m = re.search(r"twitch\W*([A-Za-z0-9_]{3,25})", lab, re.I)
+        if not m:
+            continue
         nick = (earn.camp_req(c).get("nick") or "").strip().lstrip("@")
-        if not nick:
-            words = [w for w in re.findall(r"[A-Za-z0-9_]{3,25}", c.get("label") or "") if w.lower() != "twitch"]
-            nick = words[-1] if words else ""
-        if nick and "twitch" in (c.get("label") or "").lower():
-            out.append(nick.lower())
-    out += [str(n).lower() for n in get_global().get("auto_list") or []]
+        out.append((nick if TW_LOGIN.match(nick) else m.group(1)).lower())
+    out += [str(n).lower() for n in get_global().get("auto_list") or [] if TW_LOGIN.match(str(n))]
     return list(dict.fromkeys(out))
 
 
@@ -2726,36 +2735,39 @@ def vod_mark(login: str, vid: str):
     store.write_json(VOD_DONE, d)
 
 
-def vod_new(logins: list[str]) -> list[str]:
-    """Стримеры, у которых эфир закончился и его запись ещё не разбирали (не старше суток)."""
-    done, out = store.read_json(VOD_DONE, {}) or {}, []
+def vod_new(logins: list[str]) -> dict:
+    """{логин: запись} — эфир закончился, запись ещё не разбирали (не старше суток). Стримера, которого видим
+    впервые (запуск бота, новый в кампаниях), только запоминаем: его прошлые записи сами не режем."""
+    done, out = store.read_json(VOD_DONE, {}) or {}, {}
     for login in logins:
         try:
             v = night.latest_vod(login)
         except Exception as e:
             log.info("vod %s: %s", login, e)
             continue
-        if v and not v["live"] and v["dur"] >= 600 and v["ago"] < 86400 and done.get(login) != v["id"]:
-            out.append(login)
+        if not v or v["live"]:
+            continue
+        if login not in done:
             vod_mark(login, v["id"])
+        elif v["dur"] >= 600 and v["ago"] < 86400 and done.get(login) != v["id"]:
+            out[login] = v
     return out
 
 
 async def vod_auto(bot: Bot):
     """Стрим закончился — сам режу его запись (раз в 20 минут смотрю, у кого появилась новая)."""
     await asyncio.sleep(120)
-    first = True
     while True:
         try:
             g = get_global()
-            chat = g.get("vod_chat") or g.get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+            owner = next(iter(sorted(cfg.ALLOWED_USERS)), 0)
+            chat = g.get("vod_chat") or g.get("auto_chat") or owner
             run = NIGHT["run"]
             if g.get("vod_auto") == "on" and chat and not (run and run.is_alive()):
-                logins = await asyncio.to_thread(vod_new, vod_logins())
-                if first:   # при запуске бота не режем всё, что закончилось до него, — только запоминаем
-                    first = False
-                elif logins:
-                    await start_night(bot, chat, chat, logins, cfg.NIGHT_CLIPS, "Стрим закончился — режу запись")
+                vods = await asyncio.to_thread(vod_new, vod_logins())
+                if vods:
+                    await start_night(bot, chat, owner or chat, list(vods), cfg.NIGHT_CLIPS,
+                                      "Стрим закончился — режу запись", vods)
         except Exception:
             log.exception("vod auto")
         await asyncio.sleep(1200)

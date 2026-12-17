@@ -1366,9 +1366,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         if run and run.is_alive():
             return await c.answer("Разбор уже идёт — дождись или /night stop", show_alert=True)
         logins = B.vod_logins() if parts[2] == "*" else [parts[2]]
-        await c.answer("Запускаю")
-        await B.start_night(c.bot, c.message.chat.id, uid, logins, B.cfg.NIGHT_CLIPS)
-        return
+        if not await B.start_night(c.bot, c.message.chat.id, uid, logins, B.cfg.NIGHT_CLIPS):
+            return await c.answer("Разбор уже идёт — дождись или /night stop", show_alert=True)
+        return await c.answer("Запускаю")
     elif act == "auto_toggle":
         on = B.get_global().get("auto_on") != "on"
         B.set_setting(uid, "auto_on", "on" if on else "off")
