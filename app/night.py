@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
+from . import ytvod
 from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, strongest, vod_chat
 
 log = logging.getLogger(__name__)
@@ -49,8 +50,9 @@ def _ago(sec: float) -> str:
 
 
 class NightRun(threading.Thread):
-    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy):
+    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy, on_vod=None, vods=None):
         super().__init__(daemon=True, name="night")
+        self.on_vod, self.vods = on_vod, vods or {}   # запись, найденную заранее, — её и режем
         self.logins, self.per, self.root = logins, per, root
         self.on_clip, self.on_event, self.busy = on_clip, on_event, busy
         self.stop_ev = threading.Event()
@@ -97,10 +99,16 @@ class NightRun(threading.Thread):
 
     def _one(self, login: str) -> tuple[int, str]:
         self.state = "ищу запись эфира"
-        vod = latest_vod(login)
+        yt = login.startswith("yt:")
+        vod = self.vods.get(login) or (ytvod.latest_vod(login) if yt else latest_vod(login))
+        if vod and yt and vod["live"]:
+            self.on_event(f"🌙 <b>{login}</b>: эфир ещё идёт или запись обрабатывается YouTube. Пропускаю.")
+            return 0, " — эфир идёт"
         if not vod or vod["dur"] < 300:
             self.on_event(f"🌙 <b>{login}</b>: записи эфира нет (стример не сохраняет трансляции). Пропускаю.")
             return 0, " — записи нет"
+        if not vod["live"] and self.on_vod:
+            self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
         when = "идёт сейчас" if vod["live"] else f"закончился {_ago(vod['ago'])}"
         self.state = f"читаю чат записи ({hms(vod['dur'])})"
         self.on_event(f"🌙 {self.idx + 1}/{len(self.logins)} <b>{login}</b>: эфир {hms(vod['dur'])}, {when}. "
@@ -109,7 +117,8 @@ class NightRun(threading.Thread):
 
         def prog(f):
             self.state = f"читаю чат записи ({dur_txt}): {int(f * 100)}%"
-        msgs = vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog)
+        msgs = (ytvod.vod_chat(vod["id"]) if yt
+                else vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog))
         if self.stop_ev.is_set():
             return 0, " — остановлено"
         if not msgs:
@@ -120,7 +129,7 @@ class NightRun(threading.Thread):
             self.on_event(f"🌙 <b>{login}</b>: всплесков в чате не нашёл. Иду дальше.")
             return 0, " — всплесков нет"
         self.on_event(f"🌙 <b>{login}</b>: самых ярких моментов: {len(moments)}, монтирую по очереди.")
-        d = self.root / login
+        d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
         sent = 0
         for k, m in enumerate(moments, 1):
@@ -129,7 +138,7 @@ class NightRun(threading.Thread):
                 return sent, " — остановлено"
             self.state = f"качаю момент {k}/{len(moments)} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
-            if grab(vod["id"], m["start"], m["end"], out):
+            if (ytvod.grab if yt else grab)(vod["id"], m["start"], m["end"], out):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"]}, login)
