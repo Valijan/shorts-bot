@@ -102,13 +102,13 @@ class NightRun(threading.Thread):
         yt = login.startswith("yt:")
         vod = self.vods.get(login) or (ytvod.latest_vod(login) if yt else latest_vod(login))
         if vod and yt and vod["live"]:
-            self.on_event(f"🌙 <b>{login}</b>: эфир ещё идёт — его режет живой режим (/live). Пропускаю.")
+            self.on_event(f"🌙 <b>{login}</b>: эфир ещё идёт или запись обрабатывается YouTube. Пропускаю.")
             return 0, " — эфир идёт"
-        if vod and not vod["live"] and self.on_vod:
-            self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
         if not vod or vod["dur"] < 300:
             self.on_event(f"🌙 <b>{login}</b>: записи эфира нет (стример не сохраняет трансляции). Пропускаю.")
             return 0, " — записи нет"
+        if not vod["live"] and self.on_vod:
+            self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
         when = "идёт сейчас" if vod["live"] else f"закончился {_ago(vod['ago'])}"
         self.state = f"читаю чат записи ({hms(vod['dur'])})"
         self.on_event(f"🌙 {self.idx + 1}/{len(self.logins)} <b>{login}</b>: эфир {hms(vod['dur'])}, {when}. "
@@ -117,7 +117,7 @@ class NightRun(threading.Thread):
 
         def prog(f):
             self.state = f"читаю чат записи ({dur_txt}): {int(f * 100)}%"
-        msgs = (ytvod.vod_chat(vod["id"], self.stop_ev) if yt
+        msgs = (ytvod.vod_chat(vod["id"]) if yt
                 else vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog))
         if self.stop_ev.is_set():
             return 0, " — остановлено"
@@ -129,7 +129,7 @@ class NightRun(threading.Thread):
             self.on_event(f"🌙 <b>{login}</b>: всплесков в чате не нашёл. Иду дальше.")
             return 0, " — всплесков нет"
         self.on_event(f"🌙 <b>{login}</b>: самых ярких моментов: {len(moments)}, монтирую по очереди.")
-        d = self.root / login
+        d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
         sent = 0
         for k, m in enumerate(moments, 1):

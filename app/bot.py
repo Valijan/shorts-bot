@@ -2710,6 +2710,14 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
 
 
 VOD_DONE = cfg.DATA_DIR / "vod_done.json"
+
+
+def yt_key(path: str) -> str:
+    """Один ключ на канал: хэндл — в нижнем регистре (YouTube его не различает), id канала — как есть."""
+    path = path.strip("/")
+    if path.startswith("channel/"):
+        path = path[len("channel/"):]
+    return path.lower() if path.startswith("@") else path
 TW_LOGIN = re.compile(r"^[A-Za-z0-9_]{3,25}$")   # {логин: id последней разобранной записи}
 
 
@@ -2720,11 +2728,10 @@ def vod_logins() -> list[str]:
     main = next(iter(sorted(cfg.ALLOWED_USERS)), 0)
     for c in (get_camps(main) if main else {}).values():
         lab = c.get("label") or ""
-        y = re.search(r"youtube\W*(@[\w.\-]{3,30}|UC[\w-]{22})", lab, re.I)
+        y = re.search(r"youtube(?:\.com)?\W*(@[\w.\-]{3,30}|(?:channel/)?UC[\w-]{22})", lab, re.I)
         if y:
-            out.append("yt:" + y.group(1))
-            continue
-        m = re.search(r"twitch\W*([A-Za-z0-9_]{3,25})", lab, re.I)
+            out.append("yt:" + yt_key(y.group(1)))
+        m = re.search(r"twitch(?:\.tv)?\W*([A-Za-z0-9_]{3,25})", lab, re.I)
         if not m:
             continue
         nick = (earn.camp_req(c).get("nick") or "").strip().lstrip("@")
@@ -2734,7 +2741,8 @@ def vod_logins() -> list[str]:
         if src and src["platform"] == "twitch":
             out.append(src["key"])
         elif src and src["platform"] == "youtube" and not src["fixed"]:
-            out.append("yt:@" + src["key"])
+            path = src["url"].split("youtube.com/", 1)[-1].rsplit("/live", 1)[0]   # @ник, channel/UC…, c/…
+            out.append("yt:" + yt_key(path))
     return list(dict.fromkeys(out))
 
 

@@ -37,7 +37,7 @@ def test_vod_logins_youtube(monkeypatch):
     monkeypatch.setattr(B.cfg, "ALLOWED_USERS", {1})
     monkeypatch.setattr(B, "get_camps", lambda uid: {"y": {"label": "YouTube: @SomeStreamer"}})
     monkeypatch.setattr(B, "get_global", lambda: {"auto_list": ["youtube.com/@other", "yt nick3"]})
-    assert B.vod_logins() == ["yt:@SomeStreamer", "yt:@other", "yt:@nick3"]
+    assert B.vod_logins() == ["yt:@somestreamer", "yt:@other", "yt:@nick3"]
 
 
 def test_yt_chat_parse():
@@ -48,3 +48,10 @@ def test_yt_chat_parse():
                                         "message": {"runs": [{"text": "ахах "}, {"emoji": {"shortcuts": [":joy:"]}}]}}}}}]}}
     assert ytvod.parse_chat([json.dumps(line), "мусор"]) == [(61.5, "Вася", "ахах :joy:")]
     assert ytvod.channel_url("yt:@nick") == "https://www.youtube.com/@nick/streams"
+
+
+def test_yt_keys():
+    from app import ytvod
+    assert B.yt_key("channel/UCabcdefghijklmnopqrstuv") == "UCabcdefghijklmnopqrstuv"
+    assert ytvod.channel_url("yt:UCabcdefghijklmnopqrstuv").endswith("/channel/UCabcdefghijklmnopqrstuv/streams")
+    assert ytvod.channel_url("yt:c/Name") == "https://www.youtube.com/c/Name/streams"

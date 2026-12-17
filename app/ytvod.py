@@ -15,16 +15,23 @@ from . import config as cfg
 log = logging.getLogger(__name__)
 
 
+_CK = {"v": "", "t": 0.0}
+
+
 def _cookies() -> str:
     """Куки для yt-dlp (иначе YouTube просит «подтвердите, что вы не робот»): файл из настроек или
     выгрузка из профиля браузера игрового канала."""
     if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         return str(cfg.YTDLP_COOKIES)
+    if time.time() - _CK["t"] < 1800:   # браузер профиля не дёргаем на каждый запрос (он может быть занят выкладкой)
+        return _CK["v"]
     try:
         from . import ytupload
-        return str(ytupload.cookies_file("game") or "")
+        v = str(ytupload.cookies_file("game") or "")
     except Exception:
-        return ""
+        v = ""
+    _CK.update(v=v, t=time.time())
+    return v
 
 
 def _opts(**kw) -> dict:
@@ -36,7 +43,7 @@ def _opts(**kw) -> dict:
 
 def channel_url(key: str) -> str:
     ch = key.split(":", 1)[-1]
-    path = ch if ch.startswith("@") else (f"channel/{ch}" if ch.startswith("UC") else f"@{ch}")
+    path = ch if ch.startswith("@") or "/" in ch else (f"channel/{ch}" if ch.startswith("UC") else f"@{ch}")
     return f"https://www.youtube.com/{path}/streams"
 
 
@@ -53,6 +60,9 @@ def latest_vod(key: str) -> dict | None:
             return {"id": e["id"], "dur": 0.0, "live": True, "ago": 0.0, "title": e.get("title") or "", "yt": True}
         with YoutubeDL(_opts()) as y:
             info = y.extract_info(f"https://www.youtube.com/watch?v={e['id']}", download=False) or {}
+        if info.get("live_status") in ("is_live", "post_live", "is_upcoming"):
+            # эфир идёт или запись ещё обрабатывается (длительность неполная) — разберём позже
+            return {"id": e["id"], "dur": 0.0, "live": True, "ago": 0.0, "title": info.get("title") or "", "yt": True}
         dur = float(info.get("duration") or 0)
         end = float(info.get("release_timestamp") or info.get("timestamp") or 0) + dur
         return {"id": e["id"], "dur": dur, "live": False, "title": info.get("title") or "", "yt": True,
@@ -79,17 +89,18 @@ def parse_chat(lines) -> list[tuple]:
             if not r:
                 continue
             who = (r.get("authorName") or {}).get("simpleText") or r.get("authorExternalChannelId") or "?"
-            text = "".join(x.get("text") or (x.get("emoji") or {}).get("shortcuts", [""])[0]
+            text = "".join(x.get("text") or ((x.get("emoji") or {}).get("shortcuts") or [""])[0]
                            for x in (r.get("message") or {}).get("runs") or [])
             out.append((t, who, text))
     return sorted(out)
 
 
-def vod_chat(vid: str, stop=None) -> list[tuple]:
+def vod_chat(vid: str) -> list[tuple]:
     """Весь повтор чата записи (yt-dlp скачивает его как «субтитры» live_chat)."""
     from yt_dlp import YoutubeDL
     with tempfile.TemporaryDirectory() as d:
-        o = _opts(writesubtitles=True, subtitleslangs=["live_chat"], outtmpl=str(Path(d) / "c.%(ext)s"))
+        o = _opts(writesubtitles=True, subtitleslangs=["live_chat"], outtmpl=str(Path(d) / "c.%(ext)s"),
+                  ignore_no_formats_error=True)
         with YoutubeDL(o) as y:
             y.download([f"https://www.youtube.com/watch?v={vid}"])
         f = next(Path(d).glob("*.live_chat.json"), None)
@@ -110,6 +121,8 @@ def grab(vid: str, a: float, b: float, out: Path) -> bool:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return False
-    if r.returncode != 0:
+    if r.returncode != 0:   # файл мог остаться недокачанным — не отдаём его
         log.warning("yt grab %s %.0f: %s", vid, a, (r.stderr or r.stdout)[-300:])
+        out.unlink(missing_ok=True)
+        return False
     return out.exists() and out.stat().st_size > 0
