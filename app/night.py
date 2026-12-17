@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
+from . import ytvod
 from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, strongest, vod_chat
 
 log = logging.getLogger(__name__)
@@ -98,7 +99,11 @@ class NightRun(threading.Thread):
 
     def _one(self, login: str) -> tuple[int, str]:
         self.state = "ищу запись эфира"
-        vod = self.vods.get(login) or latest_vod(login)
+        yt = login.startswith("yt:")
+        vod = self.vods.get(login) or (ytvod.latest_vod(login) if yt else latest_vod(login))
+        if vod and yt and vod["live"]:
+            self.on_event(f"🌙 <b>{login}</b>: эфир ещё идёт — его режет живой режим (/live). Пропускаю.")
+            return 0, " — эфир идёт"
         if vod and not vod["live"] and self.on_vod:
             self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
         if not vod or vod["dur"] < 300:
@@ -112,7 +117,8 @@ class NightRun(threading.Thread):
 
         def prog(f):
             self.state = f"читаю чат записи ({dur_txt}): {int(f * 100)}%"
-        msgs = vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog)
+        msgs = (ytvod.vod_chat(vod["id"], self.stop_ev) if yt
+                else vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog))
         if self.stop_ev.is_set():
             return 0, " — остановлено"
         if not msgs:
@@ -132,7 +138,7 @@ class NightRun(threading.Thread):
                 return sent, " — остановлено"
             self.state = f"качаю момент {k}/{len(moments)} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
-            if grab(vod["id"], m["start"], m["end"], out):
+            if (ytvod.grab if yt else grab)(vod["id"], m["start"], m["end"], out):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"]}, login)

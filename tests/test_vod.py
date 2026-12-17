@@ -15,7 +15,7 @@ def test_vod_logins_from_camps(monkeypatch):
     monkeypatch.setattr(B.cfg, "ALLOWED_USERS", {1})
     monkeypatch.setattr(B, "get_camps", lambda uid: camps)
     monkeypatch.setattr(B, "get_global", lambda: {"auto_list": ["Oneshotmlbb", "buster"]})
-    assert B.vod_logins() == ["oneshotmlbb", "smetanduck", "buster"]
+    assert B.vod_logins() == ["oneshotmlbb", "smetanduck", "yt:@someone", "buster"]
 
 
 def test_vod_new_once(monkeypatch, tmp_path):
@@ -29,3 +29,22 @@ def test_vod_new_once(monkeypatch, tmp_path):
     assert list(B.vod_new(["a", "b", "c"])) == ["a"]
     B.vod_mark("a", "9")                      # разбор начался — отмечено
     assert B.vod_new(["a"]) == {}
+
+
+def test_vod_logins_youtube(monkeypatch):
+    from app import earn
+    monkeypatch.setattr(earn, "camp_req", lambda c: {})
+    monkeypatch.setattr(B.cfg, "ALLOWED_USERS", {1})
+    monkeypatch.setattr(B, "get_camps", lambda uid: {"y": {"label": "YouTube: @SomeStreamer"}})
+    monkeypatch.setattr(B, "get_global", lambda: {"auto_list": ["youtube.com/@other", "yt nick3"]})
+    assert B.vod_logins() == ["yt:@SomeStreamer", "yt:@other", "yt:@nick3"]
+
+
+def test_yt_chat_parse():
+    from app import ytvod
+    import json
+    line = {"replayChatItemAction": {"videoOffsetTimeMsec": "61500", "actions": [{"addChatItemAction": {"item": {
+        "liveChatTextMessageRenderer": {"authorName": {"simpleText": "Вася"},
+                                        "message": {"runs": [{"text": "ахах "}, {"emoji": {"shortcuts": [":joy:"]}}]}}}}}]}}
+    assert ytvod.parse_chat([json.dumps(line), "мусор"]) == [(61.5, "Вася", "ахах :joy:")]
+    assert ytvod.channel_url("yt:@nick") == "https://www.youtube.com/@nick/streams"

@@ -746,12 +746,13 @@ def more_view():
 def vod_view():
     on = B.get_global().get("vod_auto") == "on"
     names = B.vod_logins()
-    text = ("🌙 <b>Прошедшие стримы</b> — режу запись эфира, который уже закончился: читаю чат записи, "
+    text = ("🌙 <b>Прошедшие стримы</b> (Twitch и YouTube) — режу запись эфира, который уже закончился: читаю чат записи, "
             "нахожу самые яркие моменты и монтирую их (по " + str(B.cfg.NIGHT_CLIPS) + " клипов).\n\n"
             f"🤖 Сам после каждого стрима: <b>{'включено' if on else 'выключено'}</b> — раз в 20 минут смотрю, "
             "не закончился ли эфир у стримеров ниже.\n\n"
             "Стримеры (кампании и автопилот): " + (", ".join(html.escape(n) for n in names) or "нет"))
-    rows = [[Btn(text=f"▶️ {n} — последний стрим", callback_data=f"ui:vod_go:{n}")] for n in names[:8]]
+    rows = [[Btn(text=f"▶️ {n.replace('yt:', '▶ YouTube ')} — последний стрим", callback_data=f"ui:vod_go:{n}")]
+            for n in names[:8] if len(f"ui:vod_go:{n}".encode()) <= 64]
     if len(names) > 1:
         rows.append([Btn(text="▶️ Все по очереди", callback_data="ui:vod_go:*")])
     rows += [[Btn(text=("⏸ Не резать самому" if on else "🤖 Резать самому после стрима"),
@@ -1365,7 +1366,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         run = B.NIGHT["run"]
         if run and run.is_alive():
             return await c.answer("Разбор уже идёт — дождись или /night stop", show_alert=True)
-        logins = B.vod_logins() if parts[2] == "*" else [parts[2]]
+        logins = B.vod_logins() if parts[2] == "*" else [":".join(parts[2:])]
         if not await B.start_night(c.bot, c.message.chat.id, uid, logins, B.cfg.NIGHT_CLIPS):
             return await c.answer("Разбор уже идёт — дождись или /night stop", show_alert=True)
         return await c.answer("Запускаю")

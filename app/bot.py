@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, outro
+from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
 from . import testrun
 from . import rights
 from . import config as cfg
@@ -2720,12 +2720,21 @@ def vod_logins() -> list[str]:
     main = next(iter(sorted(cfg.ALLOWED_USERS)), 0)
     for c in (get_camps(main) if main else {}).values():
         lab = c.get("label") or ""
+        y = re.search(r"youtube\W*(@[\w.\-]{3,30}|UC[\w-]{22})", lab, re.I)
+        if y:
+            out.append("yt:" + y.group(1))
+            continue
         m = re.search(r"twitch\W*([A-Za-z0-9_]{3,25})", lab, re.I)
         if not m:
             continue
         nick = (earn.camp_req(c).get("nick") or "").strip().lstrip("@")
         out.append((nick if TW_LOGIN.match(nick) else m.group(1)).lower())
-    out += [str(n).lower() for n in get_global().get("auto_list") or [] if TW_LOGIN.match(str(n))]
+    for n in get_global().get("auto_list") or []:
+        src = live.parse_source(str(n))
+        if src and src["platform"] == "twitch":
+            out.append(src["key"])
+        elif src and src["platform"] == "youtube" and not src["fixed"]:
+            out.append("yt:@" + src["key"])
     return list(dict.fromkeys(out))
 
 
@@ -2741,7 +2750,7 @@ def vod_new(logins: list[str]) -> dict:
     done, out = store.read_json(VOD_DONE, {}) or {}, {}
     for login in logins:
         try:
-            v = night.latest_vod(login)
+            v = (ytvod.latest_vod if login.startswith("yt:") else night.latest_vod)(login)
         except Exception as e:
             log.info("vod %s: %s", login, e)
             continue
@@ -2813,7 +2822,8 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
                                           f"{info['users']} чел. за 10 с (обычно ~{info['norm']:.0f})."
                                           + (f"\n{html.escape(mood)}" if mood else "") + "\nВ очереди на монтаж…")
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
-                     "status_id": status.message_id, "channel": f"Twitch {login}", "live_key": "night",
+                     "status_id": status.message_id, "channel": (f"YouTube {login[3:]}" if login.startswith("yt:")
+                                                               else f"Twitch {login}"), "live_key": "night",
                      "mood": info.get("mood")})
 
 
