@@ -14,7 +14,7 @@ import logging
 import math
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from . import config as cfg
 
@@ -26,8 +26,12 @@ HIST_KEEP = 30 * 86400
 
 def hist_add(hist: dict, cid: str, ts: float, good: int) -> dict:
     """Запись засчитанной суммы: записи за последний час схлопываются в одну, старше 30 дней удаляются."""
-    pts = [p for p in hist.get(cid, []) if ts - p[0] <= HIST_KEEP and ts - p[0] >= 3600]
-    hist[cid] = pts + [[ts, int(good)]]
+    pts = [p for p in hist.get(cid, []) if ts - p[0] <= HIST_KEEP]
+    if pts and ts - pts[-1][0] < 3600:   # тот же час: обновляем значение, время записи не сдвигаем —
+        pts[-1] = [pts[-1][0], int(good)]   # иначе при частых открытиях история не копится
+    else:
+        pts.append([ts, int(good)])
+    hist[cid] = pts
     return hist
 
 
@@ -47,10 +51,12 @@ def forecast(good: int, nxt: int, spd: float | None, now: float) -> str:
         return ""
     if spd is None:
         return "📈 скорость роста будет видна, если открыть отчёт снова не раньше чем через сутки"
-    if spd <= 0:
+    if spd < 1:   # меньше просмотра в сутки — по сути стоит
         return "📉 сумма не растёт — нужны новые ролики про этого стримера"
     days = max(1, math.ceil((nxt - good) / spd))
-    when = datetime.fromtimestamp(now + days * 86400).strftime("%d.%m")
+    if days > 365:
+        return f"📈 растёт ≈ {_n(round(spd))} просм./сутки → до {_n(nxt)} больше года при такой скорости"
+    when = datetime.fromtimestamp(now + days * 86400, timezone(timedelta(hours=cfg.TZ_OFFSET))).strftime("%d.%m")
     return f"📈 растёт ≈ {_n(round(spd))} просм./сутки → до {_n(nxt)} ≈ через {days} дн. ({when})"
 
 

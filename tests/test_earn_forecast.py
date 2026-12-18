@@ -15,7 +15,10 @@ NOW = 1_800_000_000.0
 def test_hist_collapses_hour_and_drops_old():
     h = {"s": [[NOW - 40 * D, 1], [NOW - 2 * D, 15000], [NOW - 600, 18000]]}
     earn.hist_add(h, "s", NOW, 19000)
-    assert h["s"] == [[NOW - 2 * D, 15000], [NOW, 19000]]   # старше 30 дн и запись того же часа ушли
+    assert h["s"] == [[NOW - 2 * D, 15000], [NOW - 600, 19000]]   # старше 30 дн ушла, тот же час — обновлён
+    for k in range(1, 30):   # открывают каждые 40 минут — история всё равно копится
+        earn.hist_add(h, "s", NOW + k * 2400, 19000 + k)
+    assert len(h["s"]) > 10
 
 
 def test_speed_window():
@@ -32,6 +35,8 @@ def test_forecast_texts():
     assert "не растёт" in earn.forecast(19000, 50000, 0, NOW)
     assert "не растёт" in earn.forecast(19000, 50000, -300, NOW)
     assert earn.forecast(600000, 0, 2000, NOW) == ""   # все ставки набраны
+    assert "не растёт" in earn.forecast(19000, 50000, 0.3, NOW)
+    assert "больше года" in earn.forecast(0, 1_000_000, 2, NOW)
 
 
 def test_report_writes_history_and_shows_speed(monkeypatch, tmp_path):
