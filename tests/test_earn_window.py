@@ -28,6 +28,7 @@ def test_payout_tiers():
 def _run(monkeypatch, tmp_path, age_days, views, snaps):
     now = time.time()
     monkeypatch.setattr(earn, "SNAP", tmp_path / "snap.json")
+    monkeypatch.setattr(earn, "HIST", tmp_path / "hist.json")
     (tmp_path / "snap.json").write_text(__import__("json").dumps({"v": snaps(now)}))
     monkeypatch.setattr(earn, "channel_shorts", lambda *a, **k: ["v"])
     monkeypatch.setattr(earn, "owners", lambda: {})
@@ -64,6 +65,7 @@ def test_views_are_summed(monkeypatch, tmp_path):
     # два закрытых ролика по 30к: по отдельности 0 ₽, в сумме 60к → 1 000 ₽
     now = time.time()
     monkeypatch.setattr(earn, "SNAP", tmp_path / "snap.json")
+    monkeypatch.setattr(earn, "HIST", tmp_path / "hist.json")
     (tmp_path / "snap.json").write_text(__import__("json").dumps(
         {"a": [[now - 16.1 * D, 30000]], "b": [[now - 16.1 * D, 30000]]}))
     monkeypatch.setattr(earn, "channel_shorts", lambda *a, **k: ["a", "b"])
