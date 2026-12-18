@@ -11,13 +11,47 @@
 """
 import json
 import logging
+import math
 import re
 import time
+from datetime import datetime
 
 from . import config as cfg
 
 log = logging.getLogger(__name__)
 SNAP = cfg.DATA_DIR / "camp_views.json"   # {video_id: [[ts, views], ...]}
+HIST = cfg.DATA_DIR / "earn_hist.json"    # {id стримера: [[ts, засчитанная сумма], ...]} — для скорости и прогноза
+HIST_KEEP = 30 * 86400
+
+
+def hist_add(hist: dict, cid: str, ts: float, good: int) -> dict:
+    """Запись засчитанной суммы: записи за последний час схлопываются в одну, старше 30 дней удаляются."""
+    pts = [p for p in hist.get(cid, []) if ts - p[0] <= HIST_KEEP and ts - p[0] >= 3600]
+    hist[cid] = pts + [[ts, int(good)]]
+    return hist
+
+
+def speed(points: list, now: float) -> float | None:
+    """Просмотров в сутки: по самой старой записи давностью от 1 до 3 суток. None — такой записи нет."""
+    cand = [p for p in points if 86400 <= now - p[0] <= 3 * 86400]
+    if not cand or not points:
+        return None
+    t0, v0 = min(cand)
+    t1, v1 = max(points)
+    return (v1 - v0) / ((t1 - t0) / 86400) if t1 > t0 else None
+
+
+def forecast(good: int, nxt: int, spd: float | None, now: float) -> str:
+    """Строка скорости и прогноза для блока стримера ('' — все ставки набраны)."""
+    if not nxt:
+        return ""
+    if spd is None:
+        return "📈 скорость роста будет видна, если открыть отчёт снова не раньше чем через сутки"
+    if spd <= 0:
+        return "📉 сумма не растёт — нужны новые ролики про этого стримера"
+    days = max(1, math.ceil((nxt - good) / spd))
+    when = datetime.fromtimestamp(now + days * 86400).strftime("%d.%m")
+    return f"📈 растёт ≈ {_n(round(spd))} просм./сутки → до {_n(nxt)} ≈ через {days} дн. ({when})"
 
 
 def parse_rates(text: str) -> list[tuple[int, int]]:
@@ -375,6 +409,19 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         sums[cid] = payout(good, rs)
         pending[cid] = 0
         fixable += max(0, payout(good + v["bad"], rs) - sums[cid])
+    now = time.time()
+    try:
+        hist = json.loads(HIST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        hist = {}
+    for cid in camps:
+        if summed[cid] and groups[cid]:
+            v = vsum[cid]
+            hist_add(hist, cid, now, v["closed"] + v["maybe"] + v["open"])
+    try:
+        HIST.write_text(json.dumps(hist), encoding="utf-8")
+    except OSError:
+        pass
     total = sum(sums.values())
     sum_views = sum(v["closed"] + v["maybe"] + v["open"] for v in vsum.values())
     out = [f"💵 <b>Заработок: {_n(total)} ₽</b> — сумма просмотров роликов стримеров: {_n(sum_views)}"
@@ -391,6 +438,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             nxt = min((need for need, _ in rs if need > good), default=0)
             head = (f"💰 <b>{html.escape(c['name'])}: {_n(good)} просм. → {_n(sums[cid])} ₽</b>"
                     + (f"\nдо следующей ставки ({_n(nxt)}) не хватает {_n(nxt - good)}" if nxt else "")
+                    + (f"\n{fc}" if (fc := forecast(good, nxt, speed(hist.get(cid, []), now), now)) else "")
                     + f"\n<i>роликов {v['n']}; засчитано: окно закрыто {_n(v['closed'] + v['maybe'])}"
                     + (f", идёт учёт ⏳ {_n(v['open'])}" if v["open"] else "")
                     + (f"; с нарушениями (не считаются) {_n(v['bad'])}" if v["bad"] else "")
