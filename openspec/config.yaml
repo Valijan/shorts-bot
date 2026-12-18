@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Проект: Telegram-бот @Narezki_shorts_bot (Python, aiogram 3) — режет фильмы и стримы в Shorts и
+  выкладывает на YouTube (каналы «FRAGMENT Clips» — игры, «Хроногейт Кино» — фильмы), Instagram, TikTok
+  через Playwright. Работает на Windows-ПК владельца (D:\Claude\shorts-bot), обновляется командой /update
+  до последнего коммита main, прошедшего CI. Стек: yt-dlp, ffmpeg, faster-whisper, OpenCV, Claude/Gemini.
+  Процесс: ветка → PR → pyflakes app/ + pytest → независимое ревью → CI «checks» → слияние только по
+  явной команде владельца. Тексты для пользователя — по-русски, коротко.
+  Language: ru
+  All artifacts must be written in ru.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+skillsScope: project
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
