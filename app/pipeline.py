@@ -18,10 +18,11 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (30, 51)}
-# игры 15–30 с — норма для Shorts; фильмы — сцена до 51 с + эдит до 7.8 с (3 плана по 2.6 с) = до 59 с.
-# YouTube блокирует Shorts длиннее минуты, если на них есть любая заявка Content ID — у фильмов она почти всегда.
-MOVIE_MAX = 51
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (120, 168)}
+# игры 15–30 с — норма для Shorts; фильмы — как у референс-канала MoviqHub: сцена 120–168 с + эдит до ~11 с,
+# весь ролик 120–179 с (решение владельца, OpenSpec edit-quality).
+# Риск: YouTube блокирует Shorts длиннее минуты с заявкой Content ID — у фильмов она почти всегда.
+MOVIE_MAX = 168
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "game": "short", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
@@ -242,8 +243,8 @@ def lengths_for(st):
     cap = int(st.get("camp_max") or 0)   # условие кампании «не длиннее N секунд»
     if cap and lmax > cap:
         lmax, lmin = cap, min(lmin, max(5, cap - 10))
-    if st.get("content") == "movie" and lmax > MOVIE_MAX:   # весь ролик с эдитом — короче минуты
-        lmax, lmin = MOVIE_MAX, min(lmin, MOVIE_MAX - 10)
+    if st.get("content") == "movie":   # фильм всегда 2–3 минуты с эдитом, как у MoviqHub
+        lmin, lmax = LENGTHS["scene"]
     return lmin, lmax
 GAMES = ("mlbb", "pubg", "game")   # game — другая известная игра (GTA, Free Fire…), имя в A["game"]
 DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
@@ -843,7 +844,18 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             seg_src, c = _remap_story(c, seg_src, cuts)
         else:
             media.extract(src, c["start"], c["end"], raw, crop=lb, logos=logos)
-        keep = None if story else _keep_intervals(c, segments, st, info)
+        refined = False
+        if movie and not story:
+            # точные субтитры фильма — до вырезания пауз: после него время клипа уже не совпадает с фильмом
+            if A.get("asr_draft") and sub_lang != "none":
+                progress(f"📝 Точные субтитры {i}/{len(clips)}…")
+                seg_src, refined = _refine_subs(src, c, segments, st.get("content", "auto")), True
+            c["cuts"] = [round(x - c["start"], 3) for x in cuts if c["start"] < x < c["end"]]
+            if c.get("climax"):   # кульминация цельного фрагмента — во времени клипа
+                a0, b0 = c.pop("climax")
+                if c["start"] <= a0 < c["end"]:
+                    c["_swell"] = [(a0 - c["start"], min(b0, c["end"]) - c["start"])]
+        keep = _movie_keep(c, seg_src, info) if movie else _keep_intervals(c, segments, st, info)
         keep = media.snap_keep(keep) if keep else keep
         if keep:
             progress(f"✂️ Убираю паузы {i}/{len(clips)}…")
@@ -852,14 +864,23 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 media.jumpcut(raw, keep, cut)
                 cut.replace(raw)
                 was = c["end"] - c["start"]
-                seg_src, c = _remap(c, segments, keep)
+                seg_src, c = _remap(c, seg_src, keep)
                 c["_applied"] = applied
                 applied["cut_pauses"] = round(was - (c["end"] - c["start"]), 1)
             except Exception as e:
                 log.warning("jumpcut failed: %s", e)
+        if movie:   # старт с крупного плана, плавный наезд на крючке и кульминации
+            try:
+                spans = _push_spans(c, seg_src)
+                pushed = d / "push.mp4"
+                if fx.push_in(raw, pushed, spans, start_zoom=PUSH_START, amt=PUSH_AMT):
+                    pushed.replace(raw)
+                    applied["push_in"] = len(spans)
+            except Exception as e:
+                log.warning("push-in failed: %s", e)
 
         seg_in = [s for s in seg_src if s["e"] > c["start"] and s["s"] < c["end"]]
-        if A.get("asr_draft") and sub_lang != "none" and seg_in and not story:
+        if A.get("asr_draft") and sub_lang != "none" and seg_in and not story and not refined:
             progress(f"📝 Точные субтитры {i}/{len(clips)}…")
             seg_in = _refine_subs(src, c, seg_src, st.get("content", "auto"))
         # где в клипе звучат реплики (время клипа; и при выключенных субтитрах): под ними музыка к фильму
@@ -905,10 +926,6 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         local_cuts = c.get("cuts") or ([] if "orig_start" in c else
                                        [x - c["start"] for x in cuts if c["start"] < x < c["end"]])
         if movie:
-            if not story and c.get("climax"):   # кульминация цельного фрагмента — во времени клипа
-                a0, b0 = c["climax"]
-                if c["start"] <= a0 < c["end"]:
-                    c["_swell"] = [(a0 - c["start"], min(b0, c["end"]) - c["start"])]
             out = _frame_movie(raw, d, local_cuts, c["end"] - c["start"], info, *movie_size(st))
         else:
             out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay)
@@ -1069,9 +1086,68 @@ def _remap(c, segments, keep):
         ws = [{**w, "s": m(w["s"] - st0), "e": m(w["e"] - st0)} for w in s.get("words") or []]
         ws = [w for w in ws if w["e"] > w["s"]]
         segs.append({**s, "s": m(s["s"] - st0), "e": m(s["e"] - st0), "words": ws})
-    c2 = {**c, "orig_start": c["start"], "orig_end": c["end"], "start": 0.0, "end": L,
-          "fx_t": [m(t) for t in c.get("fx_t", [])]}
+    c2 = {**c, "orig_start": c.get("orig_start", c["start"]), "orig_end": c.get("orig_end", c["end"]),
+          "start": 0.0, "end": L, "fx_t": [m(t) for t in c.get("fx_t", [])]}
+    if c.get("_swell"):   # кульминация и склейки фильма — уже во времени клипа, переносим на новую шкалу
+        c2["_swell"] = [(m(a), m(b)) for a, b in c["_swell"] if m(b) > m(a)]
+    if c.get("cuts"):
+        c2["cuts"] = sorted({round(m(x), 3) for x in c["cuts"] if 0.3 < m(x) < L - 0.3})
     return segs, c2
+
+
+MOVIE_GAP = (0.7, 3.0)   # фильм: «пустые» паузы между репликами, которые сокращаем (длиннее — экшен, не трогаем)
+MOVIE_PAD = 0.15         # сколько тишины оставляем у реплики с каждой стороны
+LEAD_MAX = 0.5           # ролик фильма начинается с реплики: первое слово не позже этого
+
+
+def _movie_keep(c, segments, info):
+    """Фильм: куски без пустых пауз 0,7–3 с между репликами (время клипа). Длинная тишина (драка, взгляд),
+    кульминация и почти бессловесные ролики не режутся. Тишину перед первой репликой (до 3 с) убираем —
+    ролик начинается с реплики. None — резать нечего."""
+    if not info.get("audio"):
+        return None
+    L = c["end"] - c["start"]
+    words = sorted((max(0.0, w["s"] - c["start"]), min(L, w["e"] - c["start"]))
+                   for s in segments for w in (s.get("words") or [])
+                   if w["e"] > c["start"] and w["s"] < c["end"])
+    words = [(a, b) for a, b in words if b > a]
+    if not words or sum(b - a for a, b in words) < L * 0.35:
+        return None
+    lo, hi = MOVIE_GAP
+    pad = MOVIE_PAD
+    protect = list(c.get("_swell") or [])
+    first = words[0][0]
+    start = max(0.0, first - pad) if LEAD_MAX < first <= hi else 0.0
+    keep, cur, prev_end = [], [start, min(L, words[0][1] + pad)], words[0][1]
+    for a, b in words[1:]:
+        silence = a - prev_end
+        g0, g1 = prev_end + pad, a - pad
+        in_cl = any(not (g1 <= p or g0 >= q) for p, q in protect)
+        if lo <= silence <= hi and not in_cl:
+            keep.append(tuple(cur))
+            cur = [max(0.0, a - pad), min(L, b + pad)]
+        else:
+            cur[1] = min(L, max(cur[1], b + pad))
+        prev_end = max(prev_end, b)
+    cur[1] = L   # хвост после последней реплики — реакция героя, оставляем
+    keep.append(tuple(cur))
+    removed = L - sum(b - a for a, b in keep)
+    return keep if removed >= 1.0 else None
+
+
+PUSH_AMT = 0.08     # наезд на ключевой фразе: +8 % масштаба
+PUSH_START = 0.15   # первые ~1,8 с — крупный план (+15 %), потом плавно к обычному
+
+
+def _push_spans(c, segments) -> list[tuple[float, float]]:
+    """Где делать наезд (время клипа): первая реплика (крючок, до 4 с) и кульминация."""
+    out = []
+    segs = sorted((s for s in segments if s["e"] > c["start"] and s["s"] < c["end"]), key=lambda s: s["s"])
+    if segs:
+        a = max(0.0, segs[0]["s"] - c["start"])
+        out.append((a, min(a + 4.0, segs[0]["e"] - c["start"])))
+    out += [(a, b) for a, b in (c.get("_swell") or []) if b - a >= 0.5]
+    return [(round(a, 2), round(b, 2)) for a, b in out if b > a]
 
 
 def _music(out, pre, d, c, st, info):
@@ -1387,7 +1463,7 @@ def _finish(out, d, c, st, info, progress, i, total):
             c.setdefault("_applied", {})["fx"] = True
         except Exception as e:
             log.warning("fx failed: %s", e)
-    if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "off") == "on":
+    if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "on") == "on":
         # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
         try:
             dst = d / "music.mp4"

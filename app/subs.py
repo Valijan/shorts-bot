@@ -119,6 +119,64 @@ HALLUCINATION = re.compile(
     r"^\W*(музыка|music|аплодисменты|смех)\W*$", re.I)
 
 
+# Пометки распознавания о звуках и действиях: «(смеётся)», «[выстрел]». В фильмах они идут подписью «*смеётся*».
+_ACT = re.compile(r"^\s*[\(\[]\s*([^\(\)\[\]]{1,30}?)\s*[\)\]]\s*$")
+ACTION_SKIP = re.compile(r"^(музык\w*|music|аплодисмент\w*|applause|титр\w*|субтитр\w*|\.*|…)$", re.I)
+
+
+def _action_text(raw: str) -> str:
+    m = _ACT.match(raw or "")
+    if not m:
+        return ""
+    t = " ".join(m.group(1).split()).strip(" .,!?…").lower()
+    return "" if not t or len(t.split()) > 3 or ACTION_SKIP.match(t) else t
+
+
+def split_actions(segments, start: float, end: float):
+    """Фильм: вынимает из распознавания пометки в скобках. → (сегменты без них, [(нач, кон, текст)] во времени клипа).
+    Служебные «(музыка)», «[аплодисменты]» просто выкидываются, как раньше. Ничего не выдумываем."""
+    acts, out = [], []
+    dur = end - start
+
+    def add(a, b, raw):
+        t = _action_text(raw)
+        if t and b > start and a < end:
+            a, b = max(0.0, a - start), min(dur, b - start)
+            acts.append((a, max(b, min(dur, a + 0.8)), t))
+    for sg in segments:
+        ws = sg.get("words") or []
+        if not ws:
+            if _ACT.match(sg.get("t") or ""):
+                add(sg["s"], sg["e"], sg["t"])
+                continue
+            out.append(sg)
+            continue
+        keep, run = [], []
+        for w in ws:
+            tok = w["w"].strip()
+            if run or tok.startswith(("(", "[")):
+                run.append(w)
+                if tok.endswith((")", "]")) or len(run) > 4:
+                    raw = " ".join(x["w"].strip() for x in run)
+                    if _ACT.match(raw):
+                        add(run[0]["s"], run[-1]["e"], raw)
+                    else:
+                        keep += run
+                    run = []
+                continue
+            keep.append(w)
+        keep += run
+        if keep:
+            out.append({**sg, "words": keep, "t": " ".join(x["w"].strip() for x in keep)})
+    return out, sorted(acts)
+
+
+def _action_lines(acts, h: int = 1080) -> list[str]:
+    y = int(h * 0.68) + (80 if h < 1500 else 110)   # под основной строкой субтитров
+    return [f"Dialogue: 2,{_ts(a)},{_ts(b)},Action,,0,0,0,,{{\\an5\\pos(540,{y})\\fad(80,120)}}*{_esc(t)}*"
+            for a, b, t in acts]
+
+
 def drop_hallucinations(segments):
     return [s for s in segments if not HALLUCINATION.search(s.get("t") or
             " ".join(w["w"] for w in s.get("words", [])))]
@@ -182,6 +240,9 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     hl = r"{\c" + COLORS.get(st.get("color", "yellow"), COLORS["yellow"]) + "}"
     """segments — сегменты с абсолютным временем; start/end — границы клипа."""
     dur = end - start
+    acts = []
+    if st.get("movie"):   # подписи действий «*смеётся*» — только в фильмах
+        segments, acts = split_actions(segments, start, end)
     segments = drop_hallucinations(segments)
     if word_level:
         words = [w for s in segments for w in s.get("words", [])]
@@ -266,7 +327,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
                 lines.append(f"Dialogue: 4,{_ts(0)},{_ts(cut)},Part,,0,0,0,,{{\\an7\\pos(36,{bar_h + 24})}}{lab}")
             if cut < dur:
                 lines.append(f"Dialogue: 4,{_ts(cut)},{_ts(dur)},Part,,0,0,0,,{{\\an7\\pos(36,36)}}{lab}")
-        path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, h)) + "\n",
+        path.write_text(_movie_header(st) + "\n".join(lines + _movie_lines(words, dur, h) + _action_lines(acts, h)) + "\n",
                         encoding="utf-8")
         return
     one = st.get("words") == 1
@@ -336,6 +397,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Movie,{f},{size},&H00FFFFFF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,1,0,1,3,4,5,70,70,0,1
+Style: Action,{f},{max(48, size - 30)},&H00F0F0F0,&H000000FF,&H00141414,&H96000000,0,-1,0,0,100,100,1,0,1,3,2,5,70,70,0,1
 Style: KinoMark,{f},52,&H80FFFFFF,&H000000FF,&H90000000,&HFF000000,-1,0,0,0,100,100,2,0,1,2,0,5,40,40,0,1
 Style: Part,{f},40,&H00FFFFFF,&H000000FF,&H50000000,&H50000000,0,0,0,0,100,100,1,0,3,10,0,7,36,36,36,1
 Style: Head,Arial,20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1

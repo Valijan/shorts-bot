@@ -1159,9 +1159,11 @@ def set_view(uid: int, kino: bool = False):
              for k, t in (("square", "Кадр фильма: квадрат"), ("full", "📱 Весь экран"))]
     cov = [Btn(text=("✅ " if st.get("cover", "on") == k else "") + t, callback_data=f"ui:s:cover:{k}")
            for k, t in (("on", "🖼 Обложка: вкл"), ("off", "выкл"))]
+    bed = [Btn(text=("✅ " if st.get("movie_music", "on") == k else "") + t, callback_data=f"ui:s:movie_music:{k}")
+           for k, t in (("on", "🎵 Тихий бит под сценой: вкл"), ("off", "выкл"))]
     if kino:   # всё, что касается только фильмов, — отдельным экраном
         return ("🎥 <b>Настройки для фильмов</b>",
-                kb(cap[:2], cap[2:], rev, hero, styles[:3], styles[3:], frame, cov, asr,
+                kb(cap[:2], cap[2:], rev, hero, bed, styles[:3], styles[3:], frame, cov, asr,
                    [Btn(text="❓ Что здесь что", callback_data="ui:help_set"), back("set")]))
     return text, kb(games[:2], games[2:], clips, subs[:3], subs[3:],
                     [Btn(text="🎥 Для фильмов: лимит, эдит, кадр…", callback_data="ui:set_kino")],
@@ -1740,7 +1742,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "s":
         key, val = parts[2], parts[3]
         B.set_setting(uid, key, int(val) if key in ("clips", "kino_cap") else val)
-        kino_keys = {"kino_cap", "kino_review", "kino_outro", "edit_style", "kino_frame", "cover", "asr"}
+        kino_keys = {"kino_cap", "kino_review", "kino_outro", "edit_style", "kino_frame", "cover", "asr", "movie_music"}
         await show(c, cut_view(uid) if key == "confirm" else set_view(uid, kino=key in kino_keys))
     elif act == "mark":
         AWAIT[uid] = "mark"

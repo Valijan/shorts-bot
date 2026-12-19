@@ -409,7 +409,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
                       "и тип: kill, tip, funny или best.")
     hero_field = (', "pattern":"cliff", "hero":"...", "cover":"...", '
                   '"beats":[{"start":12.3,"end":20.1,"role":"setup"}], "climax":[40.2,44.0]') if content == "movie" else ""
-    soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит ~6 с — весь ролик укладываем в минуту
+    soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит до ~11 с — весь ролик до 179 с
     length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
                    "секунд сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
     story_rule = ""
