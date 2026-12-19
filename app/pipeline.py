@@ -981,7 +981,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             if out is not before_hero:
                 applied["hero"] = 1.0
                 applied["track"] = (outro.recent() or [""])[-1].rsplit(".", 1)[0]
-                if test:   # где кончается сама сцена и начинается эдит — для замера громкости
+                # где кончается сама сцена и начинается эдит: для замера громкости в тест-нарезке
+                # и для короткой версии до 59 с, если YouTube заблокирует длинный ролик (shortfix)
+                if True:
                     try:
                         body_end = media.probe(before_hero)["duration"]
                         applied["hero"] = round(media.probe(out)["duration"] - body_end, 1)

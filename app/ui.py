@@ -26,7 +26,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, Inline
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, qa, social, srccache, ytapi, ytupload
+from . import digest, live, pubsched, qa, shortfix, social, srccache, ytapi, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -597,10 +597,51 @@ async def _publish(bot: Bot, cid: str, chat: int):
                                 | {"yt_url": yt_url})
         except Exception as e:
             log.warning("recut info: %s", e)
-        f.unlink(missing_ok=True)
+        kept = False
+        try:   # длинный ролик фильма держим пару дней: вдруг YouTube заблокирует — будет короткая версия
+            kept = shortfix.stash(cid, f, meta, yt_url, chat)
+        except Exception as e:
+            log.warning("shortfix stash: %s", e)
+        if not kept:
+            f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
-        await msg.edit_text("\n".join(lines))
+        if kept:
+            lines.append("✂️ Если YouTube заблокирует ролик по заявке — сделаю версию до 59 с сам "
+                         "(нужен вход в API кино-канала) или по кнопке.")
+            await msg.edit_text("\n".join(lines), reply_markup=short_kb(cid))
+        else:
+            await msg.edit_text("\n".join(lines))
+
+
+def short_kb(cid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[Btn(text="✂️ Короткая версия до 59 с", callback_data=f"ui:short:{cid}")]])
+
+
+async def short_publish(bot: Bot, cid: str, chat: int, why: str) -> bool:
+    """Собрать короткую версию сохранённого ролика и отдать на публикацию по настройке /youtube:
+    «сразу» — в очередь, «по кнопке» — клип в Telegram с кнопкой «Выложить». False — собрать не вышло."""
+    try:
+        new = await asyncio.to_thread(shortfix.build, cid, B.OUTBOX)
+    except Exception as e:
+        log.warning("shortfix build %s: %s", cid, e)
+        await bot.send_message(chat, f"❌ Короткую версию собрать не вышло: {html.escape(str(e)[:150])}")
+        return False
+    if not new:
+        await bot.send_message(chat, "Короткая версия этого ролика уже сделана или файл уже удалён (держу 3 дня).")
+        return False
+    meta = store.read_json(B.OUTBOX / f"{new}.json", {}) or {}
+    head = (f"✂️ {why}: «{html.escape(meta.get('title', '')[:60])}». Сделал версию "
+            f"{meta.get('dur', 0):.0f} с — до минуты YouTube такие ролики не блокирует. "
+            f"Старый ролик с канала не удалял: {html.escape(meta.get('short_of', ''))}")
+    if B.get_global().get("yt_mode", "off") == "auto" and B.get_global().get("auto_on") != "on":
+        await bot.send_message(chat, head + "\nСтавлю в очередь публикации.", disable_web_page_preview=True)
+        await pub_enqueue(bot, new, chat, silent=True)
+    else:
+        await bot.send_video(chat, FSInputFile(B.OUTBOX / f"{new}.mp4"), caption=head[:1000],
+                             reply_markup=B.yt_kb(new, bool(meta.get("adult"))), supports_streaming=True,
+                             request_timeout=600)
+    return True
 
 
 # ---------- автопилот ----------
@@ -1426,6 +1467,12 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, home_view())
     elif act == "more":
         await show(c, more_view())
+    elif act == "short":
+        if B.is_guest(uid):
+            return await c.answer("Публикация — только у владельца", show_alert=True)
+        await c.answer("Собираю короткую версию…")
+        await short_publish(bot, parts[2], c.message.chat.id, "Короткая версия по кнопке")
+        return
     elif act == "store":
         await show(c, store_view())
     elif act == "src_del":

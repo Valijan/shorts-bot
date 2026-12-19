@@ -28,6 +28,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
 from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
 from . import testrun
 from . import rights
+from . import ytapi
 from . import config as cfg
 from . import store
 
@@ -2071,6 +2072,30 @@ async def views_snapshots():
             log.exception("views snapshot")
         await asyncio.sleep(86400)
 
+async def shortfix_auto(bot: Bot):
+    """Каждые 2 часа: длинные ролики кино-канала, вышедшие за последние дни, — не заблокированы ли во всём мире
+    по заявке Content ID (YouTube API). Заблокирован — бот делает версию до 59 с и отдаёт на публикацию."""
+    from . import shortfix
+    await asyncio.sleep(1200)
+    while True:
+        try:
+            shortfix.cleanup()
+            todo = [(cid, m) for cid, m in shortfix.items() if m.get("state") == "watch"]
+            if todo and ytapi.available("kino"):
+                vids = {_yt_id(m.get("yt_url", "")): cid for cid, m in todo}
+                vids.pop("", None)
+                got = await asyncio.to_thread(ytapi.info, "kino", list(vids)) if vids else {}
+                for vid, cid in vids.items():
+                    it = got.get(vid)
+                    if it and shortfix.blocked_world(it.get("region") or {}):
+                        m = dict(todo)[cid]
+                        await ui.short_publish(bot, cid, m.get("chat") or next(iter(cfg.ALLOWED_USERS), 0),
+                                               "YouTube заблокировал ролик по заявке")
+        except Exception:
+            log.exception("shortfix auto")
+        await asyncio.sleep(7200)
+
+
 async def campfix_auto(bot: Bot):
     """Раз в сутки (и через 15 минут после запуска/обновления): по каждой кампании найти ролики стримера
     и сам исправить в Studio всё, что правится названием и описанием (теги, ник, строка, чужие теги).
@@ -2970,6 +2995,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         meta["src_url"] = A["src_url"]
     elif A.get("src_tg"):
         meta["src_tg"], meta["src_name"] = A["src_tg"], A.get("src_name", "")
+    if chan == "kino":   # для короткой версии до 59 с, если YouTube заблокирует длинный ролик (shortfix)
+        meta.update(dur=r.get("dur"), body_end=r.get("body_end"), speech=r.get("speech") or [])
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
         meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
@@ -4749,6 +4776,7 @@ async def main():
     asyncio.create_task(auto_selftest(bot))
     asyncio.create_task(views_snapshots())
     asyncio.create_task(campfix_auto(bot))
+    asyncio.create_task(shortfix_auto(bot))
     asyncio.create_task(ig_auto(bot))
     _migrate_camps()
     _migrate_censor()
