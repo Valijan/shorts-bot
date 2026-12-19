@@ -1240,8 +1240,11 @@ STORY_LEVEL_MAX = 6.0   # выравнивание громкости сцен: 
 
 def _piece_lufs(p: Path) -> float | None:
     """Громкость куска (LUFS, по речи — ebur128 отбрасывает тишину). None — не измерить/тишина."""
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(p), "-vn", "-af", "ebur128", "-f", "null", "-"],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(p), "-vn", "-af", "ebur128", "-f", "null",
+                            "-"], capture_output=True, text=True, timeout=media.FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
     m = re.findall(r"I:\s*(-?[\d.]+) LUFS", r.stderr)
     try:
         v = float(m[-1]) if m else None
@@ -1359,7 +1362,7 @@ def _loud_filter(out) -> str:
     try:
         r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
                             f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=media.FFMPEG_TIMEOUT)
         m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
         return (f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
                 f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
@@ -1377,7 +1380,7 @@ def _loudnorm(out, d):
             return out
         r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(out), "-vn", "-af",
                             f"loudnorm=I={enc.LOUDNESS}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=media.FFMPEG_TIMEOUT)
         m = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
         if abs(float(m["input_i"]) - float(enc.LOUDNESS)) < 1.0:   # и так в норме
             return out

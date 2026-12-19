@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
+from . import ai, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
 from . import testrun
 from . import rights
 from . import config as cfg
@@ -621,7 +621,7 @@ async def _guest_gate(event) -> bool:
     text = m.text or m.caption or ""
     doc_video = bool(m.document and (m.document.mime_type or "").startswith("video"))
     verdict = guest.message_verdict(text, bool(m.video or m.video_note or doc_video),
-                                    bool(m.text and URL_RE.search(m.text)), bool(KEY_RE.search(text)))
+                                    bool(m.text and URL_RE.search(m.text)), bool(KEY_RE.search(text) or LOOSE_KEY_RE.search(text)))
     bad = guest.bad_urls([fix_url(u) for u in URL_RE.findall(m.text or "")])   # качаются только ссылки из текста
     if bad:   # адрес домашней сети или неизвестный сайт — не открываем вовсе
         await m.answer(guest.SITES_TEXT + "\n\nНе подходит: " +
@@ -1185,7 +1185,10 @@ def _env_set(key: str, value: str):
     os.environ[key] = value
 
 
-KEY_RE = re.compile(r"(?<![\w/.\-])(AIza[0-9A-Za-z_\-]{30,}|sk-[0-9A-Za-z_\-]{20,}(?:\s+https?://\S+)?)")
+# сам ставим только ключи Gemini и официальные ключи Claude; другие «sk-…» (посредники, OpenAI, чужие сервисы)
+# никуда не шлём — только подсказываем /aikey с адресом посредника
+KEY_RE = re.compile(r"(?<![\w/.\-])(AIza[0-9A-Za-z_\-]{30,}|sk-ant-[0-9A-Za-z_\-]{20,})")
+LOOSE_KEY_RE = re.compile(r"(?<![\w/.\-=?&#%])sk-[0-9A-Za-z_\-]{20,}")   # не внутри ссылок (…&t=sk-…)
 
 
 @router.message(F.text.regexp(KEY_RE, mode=RegexpMode.SEARCH))
@@ -1200,6 +1203,37 @@ async def aikey_cmd(m: Message, command: CommandObject):
     key = " ".join((command.args or "").split()[:2])   # ключ [+ адрес посредника]
     log.info("aikey: команда получена (%s)", "с ключом" if key else "без ключа")
     await set_ai_key(m, key)
+
+
+@router.message(F.text.regexp(LOOSE_KEY_RE, mode=RegexpMode.SEARCH))
+async def aikey_hint(m: Message):
+    """Похоже на ключ, но не Gemini и не Claude: никуда не отправляем, убираем из переписки и подсказываем."""
+    log.info("aikey: похоже на ключ посредника — не отправляю, подсказываю /aikey")
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    await m.answer("🔑 Похоже на ключ. Сам такой ключ никуда не отправляю. Если это ключ посредника Claude, "
+                   "пришли его с адресом посредника:\n<code>/aikey sk-… https://адрес</code>")
+
+
+def parse_key_arg(arg: str, saved_base: str = "") -> tuple[str, str, str]:
+    """«ключ [адрес]» → (ключ, адрес посредника, ошибка). Посредник — только явно: адрес https:// в команде
+    или уже сохранённый; без них ключ «sk-…» (не sk-ant-) никуда не отправляем."""
+    key, _, base = (arg or "").strip().partition(" ")
+    base = base.strip().rstrip("/")
+    if base and not base.startswith("https://"):
+        return key, "", "Адрес посредника должен начинаться с https://"
+    if key.startswith("AIza"):   # Gemini — адрес посредника к нему не относится
+        return key, "", ""
+    if key.startswith("sk-ant-"):
+        return key, base, ""
+    if key.startswith("sk-"):
+        base = base or (saved_base if saved_base.startswith("https://") else "")
+        if not base:
+            return key, "", ("Это ключ посредника, а не Claude. Пришли его вместе с адресом посредника:\n"
+                             "<code>/aikey sk-… https://адрес</code>")
+    return key, base, ""
 
 
 async def set_ai_key(m: Message, key: str):
@@ -1221,17 +1255,13 @@ async def set_ai_key(m: Message, key: str):
         cfg.GEMINI_API_KEY = cfg.ANTHROPIC_API_KEY = ""
         cfg.LLM_ON = False
         return await m.answer("🧠 ИИ отключён.")
-    base = ""
-    if " " in key:   # ключ посредника: /aikey sk-… https://api.mwapi.dev
-        key, base = key.split(None, 1)
-        base = base.strip().rstrip("/")
-        if not base.startswith("http"):
-            return await m.answer("Адрес посредника должен начинаться с https://")
+    key, base, err = parse_key_arg(key, cfg.ANTHROPIC_BASE_URL)
+    if err:
+        return await m.answer(err)
     saved = (cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY)
     saved_base = cfg.ANTHROPIC_BASE_URL
     if base or key.startswith("sk-"):   # sk-ant- — официальный Claude, другие sk- — посредник (mwapi и т.п.)
-        cfg.ANTHROPIC_BASE_URL = base or ("" if key.startswith("sk-ant-")
-                                          else (cfg.ANTHROPIC_BASE_URL or "https://api.mwapi.dev"))
+        cfg.ANTHROPIC_BASE_URL = base
         cfg.ANTHROPIC_API_KEY, cfg.GEMINI_API_KEY = key, ""   # проверяем только новый ключ
     elif key.startswith("AIza") or len(key) >= 30:
         cfg.GEMINI_API_KEY, cfg.ANTHROPIC_API_KEY = key, ""
@@ -3859,6 +3889,12 @@ def sweep_jobs(max_age: float = 3 * 3600):
 ACTIVE_WORKDIRS: set = set()   # папки задач, которые прямо сейчас в работе
 
 
+def cache_cleanup():
+    """Чистка кэша исходников, когда мало места: как у janitor, исходники открытых видео («ещё 3», «топ-5») не трогаем."""
+    keep = {str(Path(s["src"]).parent.resolve()) for s in list(SESSIONS.values()) if s.get("src")}
+    srccache.cleanup(keep)
+
+
 async def janitor():
     while True:
         await asyncio.sleep(600)
@@ -4005,6 +4041,10 @@ def ytdl(url: str, outdir: Path, progress=None, for_guest: bool = False) -> Path
                 raise RuntimeError("Это прямой эфир, а не готовое видео. " + (
                     "Пришли ссылку на запись или файл." if for_guest else
                     "Включи живой режим: /live и эту ссылку (или ник канала) — клипы пойдут по ходу стрима."))
+            if info:   # хватит ли места на диске — до скачивания, пока ничего не занято
+                fmts = info.get("requested_formats") or [info]
+                size = sum(int(f.get("filesize") or f.get("filesize_approx") or 0) for f in fmts)
+                disk.ensure(outdir, size, cleanup=cache_cleanup)
             if progress:
                 progress("⬇️ Скачиваю видео… 0%")
             if info and info.get("title"):   # по названию ИИ узнаёт фильм для подписи нарезки
@@ -4320,7 +4360,10 @@ async def worker(bot: Bot):
                         raise RuntimeError(f"«{ban}» в списке /banfilm — на него была блокировка Content ID, "
                                            "не режу, чтобы не ловить новые заявки и страйк.")
                     tg_file = await bot.get_file(job["file_id"])
+                    fsize = int(tg_file.file_size or 0)
                     if LOCAL and os.path.isabs(tg_file.file_path) and os.path.exists(tg_file.file_path):
+                        # файл уже на диске сервера — место нужно только под монтаж и клипы
+                        await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup, factor=disk.FACTOR_HAVE)
                         src = local_src = Path(tg_file.file_path)  # файл уже на диске сервера
                     elif srccache.on():
                         ck = srccache.key_for("tg", job["file_id"])
@@ -4329,11 +4372,15 @@ async def worker(bot: Bot):
                         src = srccache.lookup(ck)
                         if src:
                             await set_status("♻️ Этот файл уже есть на ПК — режу без повторной загрузки.", force=True)
+                            await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup,
+                                                    factor=disk.FACTOR_HAVE)
                         else:
+                            await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup)   # до скачивания
                             src = srccache.dir_for(ck) / "source.mp4"
                             await bot.download_file(tg_file.file_path, destination=src)
                             srccache.mark_done(ck, src, {"tg": job["file_id"], "name": job.get("file_name", "")})
                     else:
+                        await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup)   # до скачивания
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
                 st = {**get_settings(job["uid"]), **job.get("over", {}), "_uid": job["uid"],
@@ -4697,7 +4744,11 @@ def friendly_error(e: Exception) -> str:
     """Понятный текст вместо технической простыни (подробности остаются в журнале, /log)."""
     t = str(e)
     low = t.lower()
-    if "ffmpeg" in low:
+    if "мало места на диске" in low:
+        return html.escape(t)
+    if re.search(r"(ffmpeg|ffprobe) завис", low):
+        what = "ffmpeg завис на монтаже — эту задачу остановил, очередь идёт дальше"
+    elif "ffmpeg" in low:
         what = "Не получилось смонтировать клип"
     elif "распознав" in low:
         what = "Не получилось распознать речь"
