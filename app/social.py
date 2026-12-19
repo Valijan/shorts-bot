@@ -167,27 +167,112 @@ def _ig_open_create(page) -> bool:
         return False
 
 
+IG_POST_WORDS = ["Публикация", "Post"]
+
+
+def _mark_ig_post(page) -> list:
+    """В новом Instagram «Создать» не открывает окно сразу, а раскрывает в боковой панели подменю
+    «Публикация / Прямой эфир / Реклама». Помечает видимый пункт «Публикация». [] — нашёл; иначе —
+    видимые подписи панели, чтобы в ошибке было видно, что там на самом деле.
+    Видимость важна: в странице есть скрытые элементы с тем же текстом, и `.first` попадал на них."""
+    return page.evaluate("""(words) => {
+        document.querySelectorAll('[data-sb-post]').forEach(e => e.removeAttribute('data-sb-post'));
+        const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+        const own = e => (e.innerText || e.textContent || '').trim();
+        const hits = [...document.querySelectorAll('span, div, a, [role="link"], [role="button"], [role="menuitem"]')]
+            .filter(e => words.includes(own(e)) && vis(e) && !e.closest('div[role="dialog"]'));
+        // самый глубокий элемент с этим текстом, кликаем по ссылке/кнопке вокруг него
+        const hit = hits.find(e => !hits.some(o => o !== e && e.contains(o)));
+        if (hit) {
+            (hit.closest('a, [role="link"], [role="button"], [role="menuitem"], button') || hit)
+                .setAttribute('data-sb-post', '1');
+            return [];
+        }
+        return [...document.querySelectorAll('a, [role="link"], [role="button"]')]
+            .filter(e => vis(e) && e.getBoundingClientRect().left < 260)
+            .map(own).filter(t => t && t.length < 30).slice(0, 14);
+    }""", IG_POST_WORDS) or []
+
+
+# поле выбора файла окна «Создание публикации»; не любое input[type=file] страницы
+IG_FILE_SEL = "div[role='dialog'] input[type=file], input[type=file][accept*='video']"
+
+
+def _ig_file_input(page, timeout: int = 12000) -> bool:
+    try:
+        page.locator(IG_FILE_SEL).first.wait_for(state="attached", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _ig_open_picker(page):
+    """«Создать» → (если раскрылось подменю) «Публикация» → в странице появляется поле выбора файла."""
+    seen: list = []
+    for attempt in range(2):
+        if not _ig_open_create(page):
+            raise RuntimeError("не нашёл кнопку «Создать» — Instagram сменил вёрстку, нужен скрин")
+        page.wait_for_timeout(1500)
+        if _ig_file_input(page, 2500):   # старый вид: окно «Создание публикации» открылось сразу
+            return
+        seen = _mark_ig_post(page)
+        if not seen:
+            try:
+                page.locator("[data-sb-post]").first.click(timeout=5000)
+            except Exception:
+                pass
+            if _ig_file_input(page):
+                return
+        page.keyboard.press("Escape")   # закрыть подменю и попробовать ещё раз
+        page.wait_for_timeout(1000)
+    if seen:
+        raise RuntimeError("после «Создать» не нашёл пункт «Публикация». В панели: " + ", ".join(seen)[:200])
+    raise RuntimeError("пункт «Публикация» нажался, но окно выбора видео не открылось")
+
+
+def _ig_step(name: str, e: Exception) -> RuntimeError:
+    """Причина для владельца: шаг и коротко, без журнала Playwright."""
+    t = str(e).strip()
+    if "Timeout" in t and "exceeded" in t:
+        t = "Instagram не ответил вовремя"
+    else:
+        t = t.splitlines()[0][:200] if t else type(e).__name__
+    return RuntimeError(f"Instagram, шаг «{name}»: {t}")
+
+
 def _instagram(page, path: Path, caption: str):
+    st = {"step": "открыть Instagram"}
+    try:
+        _instagram_steps(page, path, caption, st)
+    except Exception as e:
+        if isinstance(e, RuntimeError) and "Timeout" not in str(e):
+            raise   # наши причины уже понятные
+        raise _ig_step(st["step"], e) from e
+
+
+def _instagram_steps(page, path: Path, caption: str, st: dict):
     page.goto(SITES["ig"]["home"], wait_until="domcontentloaded", timeout=90000)
     page.wait_for_timeout(5000)
     if "login" in page.url:
         raise RuntimeError("не выполнен вход в Instagram — нажми «Войти» в меню публикации")
     _dismiss_ig(page)   # «Включить уведомления», «Сохранить данные для входа» закрывают кнопку «Создать»
-    if not _ig_open_create(page):
-        raise RuntimeError("не нашёл кнопку «Создать»")
-    page.wait_for_timeout(1500)
-    _click_first(page, ["text=/^Публикация$/", "text=/^Post$/"], 2500)   # подменю «Публикация / Прямой эфир»
-    page.locator("input[type=file]").first.set_input_files(str(path))
+    st["step"] = "Создать → Публикация"
+    _ig_open_picker(page)
+    st["step"] = "выбрать видео"
+    page.locator(IG_FILE_SEL).first.set_input_files(str(path))
     page.wait_for_timeout(3000)
     _click_first(page, ["button:has-text('OK')", "button:has-text('ОК')"], 4000)   # «видео теперь Reels»
     # кадрирование: оригинальный формат, чтобы не обрезало 9:16
     if _click_first(page, ["svg[aria-label='Выбрать размер и обрезать']", "svg[aria-label='Select crop']"], 4000):
         _click_first(page, ["text=/^Оригинал$/", "text=/^Original$/"], 3000)
+    st["step"] = "Далее"
     for _ in range(2):
         if not _click_first(page, ["div[role='button']:has-text('Далее')", "div[role='button']:has-text('Next')"],
                             20000):
             raise RuntimeError("не нажимается «Далее»")
         page.wait_for_timeout(2500)
+    st["step"] = "подпись"
     box = page.locator("div[aria-label*='подпись'], div[aria-label*='caption'], "
                        "div[contenteditable='true'][role='textbox']").first
     box.wait_for(state="visible", timeout=20000)
@@ -196,6 +281,7 @@ def _instagram(page, path: Path, caption: str):
     cap = re.sub(r"(?im)^\s*TG:.*$", "", caption).replace("@", "").strip()
     page.keyboard.insert_text(cap[:2100])   # без Escape: в Instagram он закрывает окно публикации
     page.wait_for_timeout(800)
+    st["step"] = "Поделиться"
     # «Поделиться» — текстовая кнопка в шапке окна «Новое видео Reels»
     if not _click_first(page, ["div[role='dialog'] div[role='button']:text-is('Поделиться')",
                                "div[role='dialog'] div[role='button']:text-is('Share')",
