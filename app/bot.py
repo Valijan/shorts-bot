@@ -3966,7 +3966,7 @@ async def _fetch_url(job: dict, workdir: Path, progress, set_status, cache_keys:
         await set_status("♻️ Это видео уже скачано на ПК — режу без повторной загрузки.", force=True)
         return src
     src = await asyncio.to_thread(ytdl, job["url"], srccache.dir_for(ck), progress)
-    srccache.mark_done(ck, src)
+    srccache.mark_done(ck, src, {"url": job["url"]})
     return src
 
 
@@ -4231,7 +4231,7 @@ async def worker(bot: Bot):
                         else:
                             src = srccache.dir_for(ck) / "source.mp4"
                             await bot.download_file(tg_file.file_path, destination=src)
-                            srccache.mark_done(ck, src)
+                            srccache.mark_done(ck, src, {"tg": job["file_id"], "name": job.get("file_name", "")})
                     else:
                         src = workdir / "source.mp4"
                         await bot.download_file(tg_file.file_path, destination=src)
@@ -4255,10 +4255,12 @@ async def worker(bot: Bot):
                 if low < 700 and not job.get("lowq_ok"):
                     await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
                                                  "Если есть версия 720p/1080p, лучше пришли её.")
+                if not test and A.get("film_guess") and pipeline._with_detected(st, A).get("content") == "movie":
+                    await _film_guess_msg(bot, chat, src, A)
                 mode = st.get("kino_rights", "smart")
                 if (not test and mode != "off" and not is_guest(job["uid"]) and not job.get("sent")
                         and pipeline._with_detected(st, A).get("content") == "movie"):
-                    title = A.get("src_title") or job.get("file_name") or job.get("label", "")
+                    title = A.get("src_title") or pipeline.film_name(A) or job.get("file_name") or job.get("label", "")
                     v = await asyncio.to_thread(rights.check, title)
                     if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
                         key = uuid.uuid4().hex[:8]
@@ -4297,7 +4299,14 @@ async def worker(bot: Bot):
                 if sent and total and want <= 0:
                     await set_status("✅ Все клипы этого видео уже были готовы до перезапуска.", force=True)
                     continue
-                clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent)
+                prev = [] if st.get("ranges") else srccache.used_spans(src)   # уже нарезанное из этого видео раньше
+                clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
+                if prev and not sent:
+                    await bot.send_message(chat, f"♻️ Из этого видео уже резал — беру новые моменты, "
+                                                 f"повторов не будет ({len(prev)} кусков уже занято).")
+                if not clips and prev:
+                    raise RuntimeError("Новых ярких моментов в этом видео не осталось — всё уже нарезано. "
+                                       "Перерезать конкретный клип — кнопкой «🔁» под ним.")
                 if sent:   # продолжение после перезапуска: готовые клипы не повторяем
                     s["used"] += sent
                     await bot.send_message(chat, f"♻️ Продолжаю «{html.escape(job.get('label', 'видео'))}»: "
@@ -4345,7 +4354,7 @@ async def worker(bot: Bot):
                     await _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled)
                 elif job["type"] == "more":
                     clips = await asyncio.to_thread(pipeline.choose, s["A"], {**s["st"], "ranges": None},
-                                                    3, s["used"])
+                                                    3, s["used"], None, srccache.used_spans(s["src"]))
                     if not clips:
                         await set_status("Больше ярких моментов не нашёл 🤷", force=True, kb=after_kb(sid))
                         continue
@@ -4409,13 +4418,49 @@ async def restore_jobs(bot: Bot):
     jobs_sync()
 
 
+FILM_GUESS: dict = {}   # ключ → (анализ видео, исходник): кнопка «это не тот фильм»
+
+
+async def _film_guess_msg(bot: Bot, chat: int, src: Path, A: dict):
+    """Какой фильм узнали по кадрам. Уверенно — название идёт в описание, кнопка «это не тот»."""
+    name = A["film_guess"] + (f" ({A['film_year']})" if A.get("film_year") else "")
+    if not pipeline.film_name(A):
+        return await bot.send_message(chat, f"🎥 Похоже на «{html.escape(name)}», но не уверен — "
+                                            "в описание название не беру.")
+    key = uuid.uuid4().hex[:8]
+    FILM_GUESS[key] = (A, src)
+    while len(FILM_GUESS) > 50:
+        FILM_GUESS.pop(next(iter(FILM_GUESS)))
+    await bot.send_message(chat, f"🎥 Похоже на «{html.escape(name)}» — ставлю в описание и теги.",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                               text="❌ Это не тот фильм", callback_data=f"notfilm:{key}")]]))
+
+
+@router.callback_query(F.data.startswith("notfilm:"))
+async def on_notfilm(c: CallbackQuery):
+    got = FILM_GUESS.pop(c.data.split(":", 1)[1], None)
+    if not got:
+        return await c.answer("Уже поздно — нарезка закончилась", show_alert=True)
+    A, src = got
+    A["film_conf"] = 0.0   # следующие клипы этой нарезки — без названия
+    srccache.patch_analysis(src, film_conf=0.0)
+    await c.answer("Понял, без названия")
+    try:
+        await c.message.edit_text(c.message.html_text + "\n\n✖️ Не тот — дальше без названия фильма.",
+                                  reply_markup=None)
+    except Exception:
+        pass
+
+
 async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled):
     st, A = s["st"], s["A"]
     res = await asyncio.to_thread(pipeline.render, s["src"], s["workdir"], st, A, clips, progress,
                                   on_clip_factory(st, A), cancelled)
     # у сюжетного ролика из фильма заняты все его куски, а не только главный
-    s["used"] += [(b[0], b[1]) for c in clips for b in (c.get("beats") or [(c["start"], c["end"], "")])
-                  if b[2] != "hook"]
+    spans = [(b[0], b[1]) for c in clips for b in (c.get("beats") or [(c["start"], c["end"], "")]) if b[2] != "hook"]
+    s["used"] += spans
+    if res:
+        srccache.add_used(s["src"], spans)   # следующая нарезка этого видео возьмёт другие моменты
     await set_status(f"✅ Готово! {len(res)} шортс(ов). Что дальше?", force=True, kb=after_kb(sid))
 
 

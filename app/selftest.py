@@ -105,7 +105,7 @@ def run(settings: dict, progress=lambda s: None, ai_text: bool = True) -> tuple[
     step("Кампании", camp_foreign)
 
     def title_type():
-        cases = {("GTA 5 RP серия 12", ""): "", ("Minecraft выживание, сезон 3", ""): "", ("Трейлер GTA 6", ""): "",
+        cases = {("GTA 5 RP серия 12", ""): "game", ("Minecraft выживание, сезон 3", ""): "", ("Трейлер GTA 6", ""): "game",
                  ("Bang Bang (2014) лучшие сцены", ""): "", ("Смотрим фильм на стриме", ""): "",
                  ("Менталист 2 сезон 5 серия — сериал", ""): "movie", ("Сибирь (2018) фильм", ""): "movie",
                  ("ДОРОГА К МИФУ", "Oneshot_MLBB"): "mlbb", ("Mobile Legends: Bang Bang ранг", ""): "mlbb",

@@ -742,12 +742,35 @@ def more_view():
         [Btn(text="🤖 Автопилот", callback_data="ui:auto"), Btn(text="🎞 Подборки", callback_data="ui:digest")],
         [Btn(text="🌙 Прошедшие стримы", callback_data="ui:vod")],
         [Btn(text="📤 Куда выкладывать", callback_data="ui:pub"), Btn(text="📊 Статистика", callback_data="ui:stats")],
-        [Btn(text="🎨 Настройки нарезки", callback_data="ui:set")],
+        [Btn(text="🎨 Настройки нарезки", callback_data="ui:set"), Btn(text="💾 Хранилище", callback_data="ui:store")],
         [Btn(text="🧪 Самопроверка", callback_data="ui:selftest"), Btn(text="🧪 Проверка YouTube", callback_data="ui:livetest")],
         [Btn(text="🕵️ 🎮 Теневой бан", callback_data="ui:shadow:game"),
          Btn(text="🕵️ 🎥 Теневой бан", callback_data="ui:shadow:kino")],
         [Btn(text="🔄 Обновить бота", callback_data="ui:update"), Btn(text="🛑 Остановить", callback_data="ui:stop")],
         [Btn(text="❓ Помощь", callback_data="ui:help")])
+
+
+def store_view():
+    items = srccache.listing()
+    gb = sum(x["bytes"] for x in items) / 2 ** 30
+    text = (f"💾 <b>Хранилище скачанных видео</b>\n\nЗанято {gb:.1f} из {srccache.MAX_GB:.0f} ГБ · "
+            f"держу {srccache.KEEP_DAYS:g} дн. после последнего использования.\n"
+            "Повторная нарезка отсюда — без скачивания и без нового распознавания речи; уже нарезанные моменты "
+            "не повторяются.\n")
+    rows = []
+    for i, x in enumerate(items[:10], 1):
+        age = (time.time() - x["ts"]) / 86400
+        text += (f"\n{i}. {html.escape(x['title'][:45])} — {x['bytes'] / 2 ** 20:.0f} МБ, "
+                 f"{'сегодня' if age < 1 else f'{age:.0f} дн. назад'}, нарезано кусков: {x['used']}")
+        row = [Btn(text=f"{i}. 🗑", callback_data=f"ui:src_del:{x['key']}")]
+        if x["origin"]:
+            row.insert(0, Btn(text=f"{i}. ✂️ ещё клипы", callback_data=f"ui:src_more:{x['key']}"))
+        rows.append(row)
+    if not items:
+        text += "\nПусто."
+    elif len(items) > 10:
+        text += f"\n… и ещё {len(items) - 10}"
+    return text, kb(*rows, [back("more")])
 
 
 def vod_view():
@@ -1346,6 +1369,22 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, home_view())
     elif act == "more":
         await show(c, more_view())
+    elif act == "store":
+        await show(c, store_view())
+    elif act == "src_del":
+        ok = srccache.remove(parts[2])
+        await c.answer("Удалил" if ok else "Сейчас режется — удалить нельзя", show_alert=not ok)
+        await show(c, store_view())
+        return
+    elif act == "src_more":
+        x = next((i for i in srccache.listing() if i["key"] == parts[2]), None)
+        if not x or not x["origin"]:
+            return await c.answer("Видео уже удалено", show_alert=True)
+        o = x["origin"]
+        meta = {"src_url": o.get("url"), "src_tg": o.get("tg"), "src_name": o.get("name", ""), "title": x["title"]}
+        await B.queue_recut(c.bot, c.message.chat.id, uid, meta, {}, "новые моменты")
+        await c.answer("В очереди")
+        return
     elif act == "accounts":
         await show(c, accounts_view())
     elif act == "set_kino":

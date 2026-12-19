@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, subs, outro
+from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, srccache, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (30, 5
 # игры 15–30 с — норма для Shorts; фильмы — сцена до 51 с + эдит до 7.8 с (3 плана по 2.6 с) = до 59 с.
 # YouTube блокирует Shorts длиннее минуты, если на них есть любая заявка Content ID — у фильмов она почти всегда.
 MOVIE_MAX = 51
-AUTO_LEN = {"mlbb": "short", "pubg": "short", "movie": "scene"}
+AUTO_LEN = {"mlbb": "short", "pubg": "short", "game": "short", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
 MOVIE_W, MOVIE_H = 1080, 1080
@@ -245,7 +245,7 @@ def lengths_for(st):
     if st.get("content") == "movie" and lmax > MOVIE_MAX:   # весь ролик с эдитом — короче минуты
         lmax, lmin = MOVIE_MAX, min(lmin, MOVIE_MAX - 10)
     return lmin, lmax
-GAMES = ("mlbb", "pubg")
+GAMES = ("mlbb", "pubg", "game")   # game — другая известная игра (GTA, Free Fire…), имя в A["game"]
 DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
 H_OUT = 1920
 
@@ -413,7 +413,25 @@ def transcribe_windows(src: Path, wins, progress, content) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
 
+ANALYSIS_KEYS = ("content", "content_lock", "subs", "pick", "vision", "asr")
+
+
 def analyze(src: Path, st: dict, progress) -> dict:
+    """Анализ исходника. Для исходника из кэша результат сохраняется рядом с ним: перенарезка и «ещё клипы»
+    не распознают речь и не смотрят сцены заново."""
+    extra = {k: st.get(k) for k in ANALYSIS_KEYS}
+    extra["ranges"] = bool(st.get("ranges"))
+    extra["camps"] = sorted(st.get("_camps") or {})
+    A = srccache.load_analysis(src, extra)
+    if A is not None:
+        progress("♻️ Это видео уже разбирал — беру готовый анализ")
+        return A
+    A = _analyze(src, st, progress)
+    srccache.save_analysis(src, extra, A)
+    return A
+
+
+def _analyze(src: Path, st: dict, progress) -> dict:
     content = st.get("content", "auto")
     sub_lang = st.get("subs", "orig")
     seq = st.get("pick", "best") == "seq"
@@ -429,19 +447,24 @@ def analyze(src: Path, st: dict, progress) -> dict:
         src_owner = (src.parent / "owner.txt").read_text(encoding="utf-8").strip()
     except OSError:
         src_owner = ""
+    detected = {}
     saved = content   # тип из настроек — только подсказка: фильм с включённым MLBB резался как игра
     if (content == "auto" or (content in DETECTABLE and not st.get("content_lock"))) \
-            and not seq and not st.get("ranges") and info["w"] > info["h"]:
+            and not seq and not st.get("ranges"):   # и вертикальные тоже: шортсы по GTA/MLBB с телефона
         # стрим по игре в режиме «auto» резался как разговор: кадр цеплялся за лицо стримера,
         # описание писалось по болтовне. Узнаём игру и дальше работаем как с игрой.
         progress("🎮 Определяю, что за видео…")
         # канал автора и имя присланного файла — подсказка для игры («Oneshot_MLBB», «mlbb_rank.mp4»)
-        found = ai.detect_content(src, dur, src_title, f"{src_owner} {st.get('_src_file', '')}")
+        det = ai.detect(src, dur, src_title, f"{src_owner} {st.get('_src_file', '')}")
+        found = det["content"]
+        if found in DETECTABLE:
+            detected = det
         if found in DETECTABLE and found != saved:
-            log.info("auto → %s", found)
+            log.info("auto → %s %s", found, det)
             content = found
             st = {**st, "content": found}   # дальше в анализе (окна речи и т.п.) — как для этого типа
             progress({"mlbb": "🎮 Это Mobile Legends — режу как игру", "pubg": "🎮 Это PUBG Mobile — режу как игру",
+                      "game": f"🎮 Это {det.get('game') or 'игра'} — режу как игру",
                       "movie": "🎥 Это фильм/сериал — режу законченными сценами"}[found])
     progress("🎞 Просматриваю видео: сцены и экшен… 0%")
     mot, cuts = media.scan_video(src, dur, lambda f: progress(f"🎞 Просматриваю видео: сцены и экшен… {int(f * 100)}%"))
@@ -485,7 +508,7 @@ def analyze(src: Path, st: dict, progress) -> dict:
             log.warning("letterbox detect failed: %s", e)
     screen_nick = ""
     camps = st.get("_camps") or {}
-    if content in GAMES and camps:
+    if content in ("mlbb", "pubg") and camps:
         # по названию/каналу/файлу не понять, чей стрим, — смотрим ник на экране (оверлей, плашка у веб-камеры).
         # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
         hay = " ".join((src_title, src_owner, st.get("_src_name", ""), st.get("_src_file", ""))).lower()
@@ -497,7 +520,9 @@ def analyze(src: Path, st: dict, progress) -> dict:
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
             "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
-            "asr_draft": asr_draft, "screen_nick": screen_nick}
+            "asr_draft": asr_draft, "screen_nick": screen_nick,
+            "game": detected.get("game", ""), "film_guess": detected.get("film", ""),
+            "film_year": detected.get("year", 0), "film_conf": detected.get("conf", 0.0)}
 
 
 # ---------- 2. Выбор моментов ----------
@@ -539,6 +564,9 @@ TYPE_STYLE = {
     "pubg": {"content": "pubg", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
              "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
              "director": "on", "music": "off"},
+    "game": {"content": "game", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
+             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "director": "on", "music": "off"},
     "movie": {"content": "movie", "pick": "best", "length": "auto", "mode": "auto", "title": "off",
               "sub_words": "3", "fx": "off", "jumpcut": "off", "teaser": "off", "music": "off", "subs": "orig",
               "director": "off"},
@@ -559,6 +587,13 @@ def _nick_in(nick: str, hay: str) -> bool:
     return n in h or (len(core) >= 4 and core in h)
 
 
+FILM_CONF = 0.8   # название фильма по кадрам берём в описание только при такой уверенности
+
+
+def film_name(A: dict) -> str:
+    return A.get("film_guess", "") if float(A.get("film_conf") or 0) >= FILM_CONF else ""
+
+
 def _with_detected(st: dict, A: dict) -> dict:
     """Если в «auto» распознали игру — дальше (выбор, монтаж) работаем как с игрой."""
     if A.get("content") in DETECTABLE and (st.get("content", "auto") == "auto" or not st.get("content_lock")):
@@ -566,12 +601,13 @@ def _with_detected(st: dict, A: dict) -> dict:
             keep_subs = {"subs": st["subs"]} if st.get("subs") in ("none",) else {}   # «без субтитров» — уважаем
             st = {**st, **TYPE_STYLE.get(A["content"], {}), **keep_subs, "_switched": st.get("content", "auto")}
         st = {**st, "content": A["content"]}
-    if st.get("content") not in GAMES and st.get("mode") == "game":   # игровой макет фильму не нужен ни при каком раскладе
+    vertical = (A.get("info") or {}).get("h", 0) > (A.get("info") or {}).get("w", 1)
+    if st.get("mode") == "game" and (st.get("content") not in GAMES or vertical):   # вертикальное — уже 9:16   # игровой макет фильму не нужен ни при каком раскладе
         st = {**st, "mode": "auto"}
     if st.get("censor") == "games":   # мат запикиваем в играх и стримах (FRAGMENT), в фильмах — нет
         st = {**st, "censor": "off" if st.get("content") == "movie" else "on"}
     off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
-    if st.get("content") not in GAMES and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
+    if st.get("content") not in ("mlbb", "pubg") and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
         return {**st, **off}                                      # только для его игры, не для фильмов
     camps = st.get("_camps") or {}
     forced = st.get("camp_force")   # перерезка: владелец сам сказал, чей стрим («-» — ничей)
@@ -630,7 +666,18 @@ def _with_detected(st: dict, A: dict) -> dict:
     return st
 
 
-def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
+def _spans(c):
+    return [(b[0], b[1]) for b in c["beats"] if b[2] != "hook"] if c.get("beats") else [(c["start"], c["end"])]
+
+
+def fresh(clips, prev, limit: float = 0.5):
+    """Без моментов, уже нарезанных из этого исходника раньше: перекрытие больше limit — мимо."""
+    if not prev:
+        return clips
+    return [c for c in clips if max((srccache.overlap_share(a, b, prev) for a, b in _spans(c)), default=0) <= limit]
+
+
+def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[dict]:
     st = _with_detected(st, A)
     dur, segments, cuts = A["dur"], A["segments"], A["cuts"]
     content = st.get("content", "auto")
@@ -653,7 +700,7 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
         return _attach(clips[:n] if n else clips, A)
 
     n = n or 5
-    want = n + len(used) + 2
+    want = n + len(used) + 2 + (len(prev) if prev else 0)
     sub_lang, lang = st.get("subs", "orig"), A["lang"]
     title_lang = sub_lang if sub_lang in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
     game = content in GAMES
@@ -676,7 +723,7 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None) -> list[dict]:
             clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax)
         else:
             clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
-    clips = [c for c in clips if not _overlaps(c, used)][:n]
+    clips = fresh([c for c in clips if not _overlaps(c, used)], prev)[:n]
     clips.sort(key=lambda c: c["start"])
     return _attach(clips, A)
 
@@ -825,7 +872,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             seg_in = []
         elif seg_in and use_llm and st.get("subfix", "on") == "on" and (sub_lang == "orig" or sub_lang == lang):
             progress(f"✍️ ИИ правит субтитры {i}/{len(clips)}…")
-            kind = {"mlbb": "стрим Mobile Legends", "pubg": "стрим PUBG Mobile", "movie": "сцена из фильма"}
+            kind = {"mlbb": "стрим Mobile Legends", "pubg": "стрим PUBG Mobile", "movie": "сцена из фильма",
+                    "game": f"стрим {A.get('game') or 'игры'}"}
             seg_in = ai.fix_subs(seg_in, lang or "ru", kind.get(st.get("content"), "") +
                                  (f", видео: {A['src_title'][:80]}" if A.get("src_title") else ""))
         elif sub_lang != "orig" and sub_lang != lang and seg_in and use_llm:
@@ -952,7 +1000,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
              "type": c.get("type", ""), "content": content, "index": i, "total": len(clips),
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
-             "film": st.get("film") or A.get("src_title", ""), "cover": cov, "pattern": c.get("pattern", ""),
+             "film": st.get("film") or film_name(A) or A.get("src_title", ""), "cover": cov,
+             "game_name": A.get("game", ""), "pattern": c.get("pattern", ""),
              "dur": round(pi["duration"], 2),
              "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"],
              "applied": applied, "body_end": body_end,
