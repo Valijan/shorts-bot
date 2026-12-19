@@ -92,8 +92,8 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
-                   "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "even", "yt_channel": "",
-                   "rate_game": 10, "rate_kino": 10, "quiet": "off", "pause_game": "off", "pause_kino": "off",
+                   "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "waves", "yt_channel": "",
+                   "waves": "1200-1900", "wave_n": 5, "wave_gap": 20, "pause_game": "off", "pause_kino": "off",
                    "vod_auto": "on", "vod_chat": 0}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
@@ -148,7 +148,7 @@ MENUS = {
 }
 GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
-               "rate_game", "rate_kino", "quiet", "pause_game", "pause_kino", "vod_auto", "vod_chat"}
+               "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
