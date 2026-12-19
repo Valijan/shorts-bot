@@ -563,30 +563,128 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
         for k in ("done", "skipped"):
             out[k] += r[k]
         out["failed"].update(r["failed"])
+        out["shot"] = r.get("shot")
     return out
+
+
+TAG_TB = "#title-textarea #textbox, ytcp-video-title #textbox"
+TAG_DB = "#description-textarea #textbox, #description-container #textbox, ytcp-video-description #textbox"
+DEBUG_KEEP = 20   # сколько последних скринов/HTML сбоев Studio держать в data/debug
+
+
+def _studio_debug(page, tag: str):
+    """Скрин и HTML страницы при сбое — чтобы было видно, на чём остановилась Studio. Путь к скрину или None.
+    Старые файлы того же вида чистим: держим последние DEBUG_KEEP."""
+    d = cfg.DATA_DIR / "debug"
+    shot = None
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        base = f"{tag}_{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            page.screenshot(path=str(d / f"{base}.png"), full_page=False)
+            shot = d / f"{base}.png"
+        except Exception as e:
+            log.warning("скрин Studio: %s", str(e)[:150])
+        try:
+            (d / f"{base}.html").write_text(page.content(), encoding="utf-8")
+        except Exception as e:
+            log.warning("HTML Studio: %s", str(e)[:150])
+        prefix = tag.split("_")[0] + "_"
+        old = sorted((f for f in d.iterdir() if f.name.startswith(prefix)), key=lambda f: f.stat().st_mtime)
+        for f in old[:-DEBUG_KEEP]:
+            f.unlink(missing_ok=True)
+    except Exception as e:
+        log.warning("отладка Studio: %s", str(e)[:150])
+    return shot
+
+
+def _short_err(e) -> str:
+    """Причина для владельца: без простыни Playwright (Call log, локаторы)."""
+    t = str(e).strip()
+    if "Timeout" in t and "exceeded" in t:
+        return "Studio не ответила вовремя"
+    return t.splitlines()[0][:150] if t else type(e).__name__
+
+
+def _studio_channel(page, chan: str) -> str:
+    """Открыть Studio нужного канала, чтобы ссылки на ролики открывались в нём (у владельца несколько
+    каналов, Studio помнит последний). '' — открылась, иначе понятная причина."""
+    want = _chan(chan)
+    page.goto(f"{STUDIO}/channel/{want['id']}" if want.get("id") else STUDIO,
+              wait_until="domcontentloaded", timeout=90000)
+    try:
+        page.wait_for_url(CHAN_RE, timeout=40000)
+    except Exception:
+        pass
+    if not _logged_in(page):
+        return f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации"
+    got = _page_channel(page)
+    if want.get("id") and got != want["id"]:
+        return f"Studio открыла не тот канал ({got or 'никакой'}) — " + no_channel(chan)
+    return ""
+
+
+def _wait_editor(page, vid: str, chan: str, wait_s: int = 60):
+    """Дождаться полей названия и описания на странице ролика. Вместо слепого ожидания — смотрим, что
+    случилось: слетел вход, просят подтвердить личность, Studio увела со страницы ролика (его нет на
+    этом канале или он удалён), всплывашка закрыла страницу (жмём Esc). Вернуть (поле описания, поле
+    названия) или RuntimeError с понятной причиной."""
+    name = _chan(chan)["name"]
+    t0, last_esc, n = time.time(), time.time(), 0
+    while time.time() - t0 < wait_s:
+        if not _logged_in(page):
+            raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {name}» в меню публикации")
+        try:
+            dbox, tbox = page.locator(TAG_DB).first, page.locator(TAG_TB).first
+            if dbox.is_visible() and tbox.is_visible():
+                return dbox, tbox
+            if page.locator("ytcp-app").count() and f"/video/{vid}" not in (page.url or ""):
+                raise RuntimeError(f"Studio не открыла ролик: его нет на канале «{name}» или он удалён")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+        n += 1
+        if n % 5 == 0 and _verify_visible(page):
+            raise RuntimeError(f"Google просит подтвердить личность для «{name}» — нажми «Войти: {name}»")
+        if time.time() - last_esc > 10:   # окно «Что нового»/подсказка поверх страницы
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            last_esc = time.time()
+        page.wait_for_timeout(1000)
+    where = re.sub(r"^https?://[^/]+", "", page.url or "")[:60] or "пусто"
+    raise RuntimeError(f"за {wait_s} с в Studio не появилось поле описания (страница {where})")
 
 
 def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str], chan: str = "game",
                               progress=None, nick: str = "", line: str = "") -> dict:
     """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
     теги ДРУГИХ стримеров — убрать (чужие теги на видео = нарушение условий обоих).
-    {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}}"""
+    {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}, 'shot': скрин первого сбоя или None}"""
     from playwright.sync_api import sync_playwright
-    out = {"done": [], "skipped": [], "failed": {}}
+    out = {"done": [], "skipped": [], "failed": {}, "shot": None}
     words = add.split()
-    TB, DB = "#title-textarea #textbox", "#description-textarea #textbox, #description-container #textbox"
+    TB, DB = TAG_TB, TAG_DB
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
+            try:
+                why = _studio_channel(page, chan)
+            except Exception as e:
+                why = "Studio не открылась: " + _short_err(e)
+            if why:
+                out["shot"] = _studio_debug(page, "campfix_channel")
+                log.warning("campfix: %s", why)
+                out["failed"] = {vid: why[:150] for vid in video_ids}
+                return out
             for n, vid in enumerate(video_ids, 1):
                 progress and progress(f"🏷 Studio: {n}/{len(video_ids)}…")
                 try:
                     page.goto(f"{STUDIO}/video/{vid}/edit", wait_until="domcontentloaded", timeout=90000)
-                    if "accounts.google.com" in page.url:
-                        raise RuntimeError("не выполнен вход")
-                    dbox, tbox = page.locator(DB).first, page.locator(TB).first
-                    dbox.wait_for(state="visible", timeout=60000)
+                    dbox, tbox = _wait_editor(page, vid, chan)
                     page.wait_for_timeout(2000)
                     cur_d = (dbox.inner_text(timeout=5000) or "").strip()
                     cur_t = (tbox.inner_text(timeout=5000) or "").strip()
@@ -603,8 +701,7 @@ def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str],
                         raise RuntimeError("не нажимается «Сохранить»")
                     page.wait_for_timeout(4000)
                     page.reload(wait_until="domcontentloaded")   # проверка: правка правда сохранилась
-                    dbox, tbox = page.locator(DB).first, page.locator(TB).first
-                    dbox.wait_for(state="visible", timeout=60000)
+                    dbox, tbox = _wait_editor(page, vid, chan)
                     page.wait_for_timeout(2000)
                     got = ((tbox.inner_text(timeout=5000) or "") + "\n" + (dbox.inner_text(timeout=5000) or "")).lower()
                     if not all(got.count(w.lower()) >= 2 for w in words):
@@ -615,7 +712,10 @@ def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str],
                         raise RuntimeError("после сохранения нет ника или обязательной строки")
                     out["done"].append(vid)
                 except Exception as e:
-                    out["failed"][vid] = str(e)[:150]
+                    out["failed"][vid] = _short_err(e)
+                    log.warning("campfix %s: %s", vid, str(e)[:300])
+                    if out["shot"] is None:
+                        out["shot"] = _studio_debug(page, f"campfix_{vid}")
         finally:
             ctx.close()
     return out
