@@ -25,3 +25,10 @@ def test_rotation(tmp_path, monkeypatch):
         outro.remember(Path(n))
         seq.append(n)
     assert len(set(seq[-10:])) == 10
+
+
+def test_passport_line():
+    from app import bot
+    r = {"dur": 47.4, "start": 0, "end": 50,
+         "applied": {"cut_pauses": 3.2, "subs": 12, "subs_lang": "ru", "hero": 1.0, "track": "ego"}}
+    assert bot.passport(r) == "🎬 47 с · паузы −3.2 с · субтитры RU · эдит про героя (ego)"

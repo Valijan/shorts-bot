@@ -4187,6 +4187,9 @@ async def worker(bot: Bot):
                 jobs_sync()
                 await asyncio.to_thread(forget_old, rep)
             cap = await asyncio.to_thread(caption_for, r, st, A["segments"], A["lang"])
+            pp = passport(r)
+            if pp and len(cap) + len(pp) + 1 <= 1024:
+                cap += "\n" + pp
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
             if rep and rep.get("vid") and job.get("_replaced") is True:
@@ -4466,6 +4469,23 @@ async def restore_jobs(bot: Bot):
             pass
         queue.put_nowait(j)
     jobs_sync()
+
+
+def passport(r: dict) -> str:
+    """Короткий «монтажный паспорт» под клипом: что бот сделал с роликом."""
+    a = r.get("applied") or {}
+    bits = [f"{int(round(float(r.get('dur') or (r['end'] - r['start']))))} с"]
+    if a.get("cut_pauses"):
+        bits.append(f"паузы −{a['cut_pauses']:g} с")
+    if a.get("subs"):
+        bits.append("субтитры " + (a.get("subs_lang") or "").upper())
+    if a.get("teaser"):
+        bits.append("тизер в начале")
+    if a.get("hero"):
+        bits.append("эдит про героя" + (f" ({a['track']})" if a.get("track") else ""))
+    if a.get("music"):
+        bits.append(f"музыка: {a['music']}")
+    return "🎬 " + " · ".join(bits) if bits else ""
 
 
 FILM_GUESS: dict = {}   # ключ → (анализ видео, исходник): кнопка «это не тот фильм»
