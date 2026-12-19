@@ -1639,6 +1639,11 @@ async def _campfix_apply(c: CallbackQuery, uid: int, d: dict, sel: list[dict]):
                  + ". Заплатят за одну — лишние удали в Studio.")
     text += "\n\nСсылки для оплаты стримеру — 💵 Деньги → 💰 Стримеры → 📄."
     await _safe_edit(msg, text[:4000])
+    if res["failed"] and res.get("shot"):
+        try:
+            await c.message.answer_photo(FSInputFile(res["shot"]), caption="Так выглядела Studio, когда не вышло")
+        except Exception:
+            log.exception("campfix: скрин")
 
 
 def _offtopic_view(uid: int):
@@ -2081,6 +2086,7 @@ async def campfix_auto(bot: Bot):
             owner = next(iter(cfg.ALLOWED_USERS), 0)
             if owner and get_global().get("campfix_auto", "on") == "on":
                 out = []
+                shot = None
                 for uid, cid, camp in camps_by_user(owner):   # кампании всех, кто нарезает, не только владельца
                     if not (camp.get("tags") or "").strip():
                         continue
@@ -2095,10 +2101,18 @@ async def campfix_auto(bot: Bot):
                     if res["failed"]:
                         line += f", не вышло {len(res['failed'])} ({html.escape(next(iter(res['failed'].values()))[:80])})"
                     out.append(line)
+                    if res.get("shot") and res["failed"] and not shot:
+                        shot = (res["shot"], camp["name"])
                     log.info("campfix auto %s: %s", cid, res)
                 if out:
                     await bot.send_message(owner, "🏷 Автоисправление тегов в вышедших Shorts:\n" + "\n".join(out)
                                            + "\nПодробности по каждому ролику — /campfix.")
+                if shot:
+                    try:
+                        await bot.send_photo(owner, FSInputFile(shot[0]),
+                                             caption=f"Так выглядела Studio, когда не вышло ({shot[1][:40]})")
+                    except Exception:
+                        log.exception("campfix auto: скрин")
         except Exception:
             log.exception("campfix auto")
         await asyncio.sleep(86400)
