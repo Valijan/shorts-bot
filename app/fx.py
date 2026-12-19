@@ -61,6 +61,39 @@ def punch(src: Path, out: Path, times: list[float], slowmo_at: float | None = No
         tmp.unlink(missing_ok=True)
 
 
+def push_expr(spans, start_zoom: float = 0.0, amt: float = 0.08, start_len: float = 1.8) -> str:
+    """Масштаб кадра во времени для плавного наезда: 1 + крупный план на старте + «горбы» на spans
+    (подъём 0,5 с, удержание, спад 0,4 с). Не больше 1 + max(start_zoom, amt)."""
+    terms = []
+    if start_zoom:
+        hold = min(0.6, start_len / 3)
+        terms.append(f"{start_zoom:.3f}*clip(({start_len:.2f}-t)/{start_len - hold:.2f},0,1)")
+    for a, b in spans:
+        terms.append(f"{amt:.3f}*clip(min((t-{a:.2f})/0.5,({b + 0.4:.2f}-t)/0.4),0,1)")
+    if not terms:
+        return "1"
+    top = 1 + max(start_zoom, amt)
+    return f"min({top:.3f},1+" + "+".join(terms) + ")"
+
+
+def push_in(src: Path, out: Path, spans, start_zoom: float = 0.0, amt: float = 0.08):
+    """Плавный наезд (без тряски и вспышек) на сыром куске фильма — до кадрирования и субтитров.
+    Звук не трогаем."""
+    from .media import probe
+    pi = probe(src)
+    w, h = pi["w"] // 2 * 2, pi["h"] // 2 * 2
+    z = push_expr(spans, start_zoom, amt)
+    if z == "1":
+        return False
+    cwd = src.parent
+    (cwd / "push.txt").write_text(
+        f"[0:v]scale=w='trunc({w}*{z}/2)*2':h='trunc({h}*{z}/2)*2':eval=frame,"
+        f"crop={w}:{h}:(iw-{w})/2:(ih-{h})/2,setsar=1[v]")
+    run(["ffmpeg", "-y", "-v", "error", "-i", src.name, "-filter_complex_script", "push.txt",
+         "-map", "[v]", "-map", "0:a?", *enc.MID, "-c:a", "copy", "-movflags", "+faststart", out.name], cwd=cwd)
+    return True
+
+
 def slowmo(src: Path, out: Path, at: float, has_audio=True, length=0.7, factor=2.0):
     """Замедляет кусок [at-0.1, at+length] в factor раз."""
     a, b = max(0.0, at - 0.1), at + length
@@ -114,7 +147,7 @@ MUSIC_LUFS = -28.0         # под речью/игрой: на ~14 дБ тиш�
 MUSIC_LUFS_MOVIE = -31.0   # под диалогом фильма — ещё тише (если громкость речи не измерить)
 # Фильм: громкость музыки считаем от громкости речи самого клипа, а не абсолютной — у фильмов речь бывает
 # и −20, и −35 LUFS, и с «−31 для всех» музыка у тихих фильмов выходила громче разговора.
-MOVIE_BED_BELOW = 10.0     # фон между репликами — на 10 дБ тише речи клипа
+MOVIE_BED_BELOW = 13.5     # тихий бит под сценой — на 12–15 дБ тише речи клипа (OpenSpec edit-quality)
 MOVIE_DUCK = 0.5           # во время реплик музыка ещё на 6 дБ ниже (плюс компрессор): ~25 дБ под голосом
 MOVIE_DUCK_RAMP = 0.2      # вход/выход приглушения, с
 MUSIC_LUFS_SOLO = -17.0    # у клипа нет своего звука — музыка и есть звук

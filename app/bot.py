@@ -152,9 +152,9 @@ GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino",
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
-    # как у топовых кино-каналов: сцена до 51 с + эдит, весь ролик короче минуты (заявки Content ID)
-    # + эдит про героя в конце с музыкой; под самой сценой музыки нет (владелец: с ней падали просмотры)
-    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "off"}),
+    # как у референс-канала MoviqHub: ролик 2–3 минуты с эдитом про героя в конце;
+    # под сценой тихий бит на 12–15 дБ тише речи, громко — в эдите (OpenSpec edit-quality)
+    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "on"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -2292,6 +2292,19 @@ def _migrate_movie_music():
         if k.lstrip("-").isdigit() and isinstance(v, dict):
             v["movie_music"] = "off"
     data.setdefault("_migrations", {})["movie_music_off_v1"] = True
+    store.write_json(SETTINGS_FILE, data)
+
+
+def _migrate_movie_music_on():
+    """Один раз (после movie_music_off_v1): тихий бит под сценой фильма снова включён у всех —
+    новое решение владельца, как у референс-канала MoviqHub (OpenSpec edit-quality). Выключить можно в настройках."""
+    data = load_all()
+    if data.get("_migrations", {}).get("movie_music_on_v2"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict):
+            v["movie_music"] = "on"
+    data.setdefault("_migrations", {})["movie_music_on_v2"] = True
     store.write_json(SETTINGS_FILE, data)
 
 
@@ -4740,6 +4753,7 @@ async def main():
     _migrate_camps()
     _migrate_censor()
     _migrate_movie_music()
+    _migrate_movie_music_on()
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
