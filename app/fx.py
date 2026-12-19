@@ -202,8 +202,11 @@ def merge_spans(spans, gap: float = 0.5) -> list[tuple[float, float]]:
 
 def speech_lufs(src: Path) -> float | None:
     """Громкость речи клипа (ebur128 отбрасывает тишину и паузы). None — не измерить."""
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-vn", "-af", "ebur128", "-f", "null", "-"],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-vn", "-af", "ebur128", "-f", "null",
+                            "-"], capture_output=True, text=True, timeout=_media.FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
     m = re.findall(r"I:\s*(-?[\d.]+) LUFS", r.stderr)
     try:
         v = float(m[-1]) if m else None

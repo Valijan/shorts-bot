@@ -21,6 +21,10 @@ def ass_filter(name: str) -> str:
     path = Path(fd).as_posix().replace(":", "\\:")
     return f"ass={name}:fontsdir='{path}'"
 
+# сколько секунд ждём один запуск ffmpeg. 28 минут — чуть раньше сторожа (heartbeat перезапускает весь бот
+# после 30 минут без движения): зависший ffmpeg убивается, падает только его задача, очередь идёт дальше
+FFMPEG_TIMEOUT = cfg._int("FFMPEG_TIMEOUT", 1680)
+
 _FILE_OPT = None  # поддерживает ли ffmpeg синтаксис «-/filter_complex файл» (7.0+)
 
 
@@ -44,9 +48,15 @@ def _fix_script_opts(cmd):
     if "-filter_complex_script" not in cmd or not _file_opt_supported():
         return cmd
     return ["-/filter_complex" if a == "-filter_complex_script" else a for a in cmd]
-def run(cmd, cwd=None):
+def run(cmd, cwd=None, timeout=None):
     cmd = _fix_script_opts(list(cmd))
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    limit = timeout or FFMPEG_TIMEOUT
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:   # subprocess.run уже завершил процесс
+        name = Path(str(cmd[0])).stem
+        took = f"{limit // 60} мин" if limit >= 60 else f"{limit} с"
+        raise RuntimeError(f"{name} завис: не закончил за {took} — эту задачу остановил, очередь идёт дальше") from None
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg error: {r.stderr[-1500:]}")
     return r.stdout
@@ -57,7 +67,7 @@ def probe(path: Path) -> dict:
         "ffprobe", "-v", "error", "-show_entries",
         "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:format=duration",
         "-of", "json", str(path),
-    ])
+    ], timeout=120)
     data = json.loads(out)
     v = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
     if not v:
@@ -109,9 +119,12 @@ def detect_letterbox(path: Path, duration: float) -> tuple[int, int, int, int] |
     best = None
     for k in range(8):
         t = duration * (k + 1) / 9
-        r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{t:.1f}", "-i", str(path), "-t", "2",
-                            "-vf", "cropdetect=limit=24:round=2:reset=0", "-an", "-f", "null", "-"],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{t:.1f}", "-i", str(path), "-t", "2",
+                                "-vf", "cropdetect=limit=24:round=2:reset=0", "-an", "-f", "null", "-"],
+                               capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            continue
         found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
         if not found:
             continue
