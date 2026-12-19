@@ -852,6 +852,7 @@ def split_sequential(duration, segments, cuts, lmin, lmax) -> list[dict]:
 # ---------- Текст для публикации ----------
 
 _BASE_TAGS = {
+    "game": "#gaming #игры #shorts",
     "mlbb": "#mlbb #mobilelegends #shorts",
     "pubg": "#pubgmobile #pubg #shorts",
     "movie": "#фильм #кино #shorts",
@@ -1033,6 +1034,8 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
     if content == "movie":
         return _movie_publish(clip, segments, lang)
     base_tags = _BASE_TAGS.get(content, _BASE_TAGS["auto"])
+    if content == "game" and clip.get("game_name"):
+        base_tags = f"#{re.sub(r'[^\w]', '', clip['game_name'].lower())} {base_tags}"
     fallback_title = clip.get("title") or {"mlbb": "Момент из катки в MLBB", "pubg": "Момент из катки в PUBG Mobile",
                                            "movie": "Лучший момент фильма"}.get(content, "Момент со стрима")
     base = {"title": clean_title(fallback_title),
@@ -1043,7 +1046,8 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
         return base
     said = " ".join(s["t"] for s in segments
                     if s["e"] > clip["start"] and s["s"] < clip["end"])[:1500]
-    game = {"mlbb": "Mobile Legends: Bang Bang", "pubg": "PUBG Mobile"}.get(content)
+    game = {"mlbb": "Mobile Legends: Bang Bang", "pubg": "PUBG Mobile"}.get(content) or \
+        (clip.get("game_name") or "игре" if content == "game" else None)
     rule = ""
     if game:
         rule = (f"\nЭто клип по игре {game}. Заголовок и описание — ТОЛЬКО про игровой момент (герой, кил, "
@@ -1085,13 +1089,30 @@ NOT_MOVIE = re.compile(r"\bgta\b|гта|minecraft|майнкрафт|fortnite|ф
                        r"стрим|stream|\blive\b|летсплей|let'?s ?play|прохождение|gameplay|геймплей", re.I)
 
 
+# Другие игры: режем как игру (игровой стиль), но без особых правил MLBB/PUBG. Имя — для подписи и тегов.
+OTHER_GAMES = {"GTA": re.compile(r"\bgta\b|гта|grand theft auto", re.I),
+               "Free Fire": re.compile(r"free ?fire|фри ?фаер", re.I),
+               "Honor of Kings": re.compile(r"honor of kings|\bhok\b", re.I),
+               "Standoff 2": re.compile(r"standoff|стандофф|стендофф", re.I)}
+
+
+def game_name(text: str) -> str:
+    """Какая «другая» игра упомянута в тексте: GTA / Free Fire / … или ""."""
+    for name, rx in OTHER_GAMES.items():
+        if rx.search(text or ""):
+            return name
+    return ""
+
+
 def title_guess(title: str, hint: str = "") -> str:
-    """Тип по словам: mlbb / pubg / movie или "" (не ясно — пусть смотрит ИИ).
+    """Тип по словам: mlbb / pubg / game (другая известная игра) / movie или "" (не ясно — пусть смотрит ИИ).
     hint — канал/ник автора или имя файла: по нему узнаём только игру («Oneshot_MLBB»), не фильм."""
     t = title or ""
     for k, rx in GAME_TITLE.items():
         if rx.search(t):
             return k
+    if game_name(t):
+        return "game"
     if NOT_MOVIE.search(t):
         return ""
     if MOVIE_TITLE.search(t):
@@ -1099,21 +1120,31 @@ def title_guess(title: str, hint: str = "") -> str:
     for k, rx in GAME_TITLE.items():
         if rx.search(hint or ""):
             return k
+    if game_name(hint):
+        return "game"
     return ""
 
 
 def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
-    """Режим «auto»: понять, не игра ли это (тогда резать как игру, а не как разговор).
-    Сначала название видео (и канал/имя файла — только для игры), потом ИИ смотрит 6 кадров.
-    Возвращает mlbb / pubg / movie / auto."""
+    """Режим «auto»: mlbb / pubg / game / movie / auto (подробности — detect)."""
+    return detect(src, dur, title, hint)["content"]
+
+
+def detect(src, dur: float, title: str = "", hint: str = "") -> dict:
+    """Что за видео. Сначала название (и канал/имя файла — только для игры), потом ИИ смотрит 6 кадров.
+    {"content": mlbb/pubg/game/movie/auto, "game": имя другой игры, "film": название фильма, "year": год,
+     "conf": уверенность в названии 0..1}"""
     import base64
     import subprocess
 
+    out = {"content": "auto", "game": "", "film": "", "year": 0, "conf": 0.0}
     found = title_guess(title, hint)
     if found:
-        return found
+        out.update(content=found, game=game_name(f"{title} {hint}") if found == "game" else "")
+        if found != "movie":   # фильм по названию: тип ясен, название и год ИИ ещё уточнит по кадрам
+            return out
     if not cfg.LLM_ON or dur < 20:
-        return "auto"
+        return out
     ts = [dur * f for f in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)]
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1124,26 +1155,44 @@ def detect_content(src, dur: float, title: str = "", hint: str = "") -> str:
     with ThreadPoolExecutor(6) as ex:
         imgs = [i for i in ex.map(grab, ts) if i]
     if not imgs:
-        return "auto"
+        return out
     blocks = []
     for i, img in enumerate(imgs):
         blocks += [{"type": "text", "text": f"Кадр {i}"},
                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                 "data": base64.b64encode(img).decode()}}]
-    blocks.append({"type": "text", "text": """Что это за видео? Смотри, что на большинстве кадров:
+    blocks.append({"type": "text", "text": f"""Что это за видео? Название/файл: «{title or hint or 'неизвестно'}».
+Смотри, что на большинстве кадров (видео может быть и горизонтальным, и вертикальным):
 - геймплей Mobile Legends: Bang Bang (в т.ч. стрим с веб-камерой, выбор героев, лобби матча) — "mlbb";
 - геймплей PUBG Mobile — "pubg";
+- геймплей другой игры — "game", и в "game" её название: GTA, Free Fire, Honor of Kings, Standoff 2 или другое;
 - художественный фильм или сериал с актёрами, мультфильм (кино-съёмка, часто чёрные полосы) — "movie";
-- любая другая игра, даже реалистичная или кат-сцена в чёрных полосах (GTA, Honor of Kings, Wild Rift,
-  Free Fire и т.п.), разговорный стрим, обзор, влог — "auto". Не уверен — тоже "auto".
+  тогда попробуй узнать его: "film" — название в русском прокате, "year" — год, "conf" — насколько уверен (0..1);
+  не узнал — film пустой, conf 0;
+- разговорный стрим, обзор, влог, не уверен — "auto".
 Интерфейс игры (миникарта, счёт, кнопки, ник и HP над героем) — это игра, а не фильм.
-Ответь ТОЛЬКО JSON: {"content":"mlbb"}"""})
+Ответь ТОЛЬКО JSON: {{"content":"movie","game":"","film":"","year":0,"conf":0}}"""})
     try:
-        c = str((_json(llm(blocks, 200, "fast")) or {}).get("content", "auto")).lower()
-        return c if c in ("mlbb", "pubg", "movie") else "auto"
+        d = _json(llm(blocks, 300, "fast")) or {}
+        c = str(d.get("content", "auto")).lower()
+        if found == "movie":
+            c = "movie"
+        if c in ("mlbb", "pubg", "game", "movie"):
+            out["content"] = c
+        if c == "game":
+            out["game"] = game_name(str(d.get("game", ""))) or str(d.get("game", "")).strip()[:30]
+        if c == "movie":
+            out["film"] = str(d.get("film") or "").strip()[:60]
+            try:
+                out["year"] = int(d.get("year") or 0)
+                out["conf"] = max(0.0, min(1.0, float(d.get("conf") or 0)))
+            except (TypeError, ValueError):
+                pass
+            if not out["film"]:
+                out["conf"] = 0.0
     except Exception as e:
-        log.warning("detect_content failed: %s", e)
-        return "auto"
+        log.warning("detect failed: %s", e)
+    return out
 
 
 def streamer_on_screen(src, dur: float, nicks: list[str]) -> str:
