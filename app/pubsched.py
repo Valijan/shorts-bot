@@ -1,36 +1,120 @@
-"""Равномерная выкладка: у каждого канала своя норма «роликов в сутки», ролики выходят через равные
-промежутки круглые сутки, каналы сдвинуты на половину промежутка. Здесь только расчёты (без Telegram и
+"""Выкладка волнами: в заданное время (по умолчанию 12:00 и 19:00) у каждого канала выходит пачка из N роликов
+(по умолчанию 5) через равный шаг (20 мин). Между волнами — тишина. Здесь только расчёты (без Telegram и
 файлов), чтобы их можно было проверить тестами."""
 from __future__ import annotations
 
-RATES = (5, 8, 10, 12, 15)
-DEFAULT_RATE = 10
-QUIET = (1, 7)   # тихие часы по местному времени: [с, до) — промежуток вдвое больше
+import re
+from datetime import datetime, timedelta
+
+DEFAULT_TIMES = "1200-1900"
+DEFAULT_N = 5
+DEFAULT_GAP = 20                 # минут между роликами внутри волны
+GRACE = 60 * 60                  # сколько ещё можно доложить ролики волны после её последнего слота
+N_STEPS = (3, 4, 5, 6, 8, 10)
+GAP_STEPS = (10, 15, 20, 30, 45)
+TIME_PRESETS = ("1200-1900", "1100-1800", "1300-2000", "1000-1500-2000", "1800")
 
 
-def interval(rate: int, quiet: bool = False, hour: int = 12) -> float:
-    """Секунд между роликами одного канала."""
-    rate = max(1, int(rate or DEFAULT_RATE))
-    gap = 86400 / rate
-    if quiet and QUIET[0] <= hour < QUIET[1]:
-        gap *= 2
-    return gap
-
-
-def first_slot(chan: str, now: float, others: dict, rate: int) -> float:
-    """Когда выпустить первый ролик канала, у которого ещё нет расписания: сразу, но не ближе
-    половины промежутка к ближайшему слоту другого канала — чтобы не выходили одновременно."""
-    gap = interval(rate)
-    half = gap / 2
-    t = now
-    for c, ts in others.items():
-        if c == chan or not ts:
+def parse_times(s) -> list:
+    """«1200-1900», «12:00,19:00» или «12 19» → [(12, 0), (19, 0)]; мусор отбрасывается."""
+    out = set()
+    for part in re.split(r"[,;\s\-]+", str(s or "")):
+        p = part.strip()
+        try:
+            if ":" in p:
+                h, m = (int(x) for x in p.split(":"))
+            elif p.isdigit() and len(p) in (3, 4):
+                h, m = int(p[:-2]), int(p[-2:])
+            elif p.isdigit():
+                h, m = int(p), 0
+            else:
+                continue
+        except ValueError:
             continue
-        # у другого канала есть следующий слот ts и прошлый (ts − промежуток) — встаём посередине
-        for slot in (ts - gap, ts):
-            if abs(slot - t) < half:
-                t = slot + half
-    return t
+        if 0 <= h < 24 and 0 <= m < 60:
+            out.add((h, m))
+    return sorted(out) or [(12, 0), (19, 0)]
+
+
+def enc_times(times: list) -> str:
+    """Для настроек и кнопок (в callback_data нельзя двоеточие): [(12, 0), (19, 0)] → «1200-1900»."""
+    return "-".join(f"{h:02d}{m:02d}" for h, m in times)
+
+
+def fmt_times(times: list) -> str:
+    return ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+
+
+def _starts(now: datetime, times: list, back: int = 1, ahead: int = 3) -> list:
+    base = now.replace(second=0, microsecond=0)
+    return sorted(base.replace(hour=h, minute=m) + timedelta(days=d)
+                  for d in range(-back, ahead) for h, m in times)
+
+
+def current_wave(now: datetime, times: list, n: int, gap: int):
+    """Волна, в окне которой мы сейчас: от её начала до последнего слота + GRACE. Иначе None."""
+    for w in reversed(_starts(now, times)):
+        if w <= now:
+            return w if now < w + timedelta(minutes=(n - 1) * gap, seconds=GRACE) else None
+    return None
+
+
+def wave_key(w: datetime) -> str:
+    return w.strftime("%Y-%m-%d %H:%M")
+
+
+def sent_in(state: dict, w) -> int:
+    return int((state or {}).get("sent", 0)) if w is not None and (state or {}).get("wave") == wave_key(w) else 0
+
+
+def due(now: datetime, state: dict, times: list, n: int, gap: int):
+    """Пора ли выпускать следующий ролик канала. Возвращает ключ волны или None.
+    Слоты привязаны к началу волны (12:00, 12:20, …): опоздание не сдвигает остальные, но два ролика
+    подряд не выходят ближе половины шага."""
+    w = current_wave(now, times, n, gap)
+    if w is None:
+        return None
+    k = sent_in(state, w)
+    if k >= n or now < w + timedelta(minutes=k * gap):
+        return None
+    last = float((state or {}).get("last", 0)) if k else 0
+    if last and now.timestamp() < last + gap * 30:
+        return None
+    return wave_key(w)
+
+
+def after_send(state: dict, key: str, ts: float) -> dict:
+    k = int(state.get("sent", 0)) if state.get("wave") == key else 0
+    return {"wave": key, "sent": k + 1, "last": ts}
+
+
+def give_back(state: dict) -> dict:
+    """Ролик волны не вышел (лимит, не прошёл проверку) — слот возвращается волне."""
+    s = dict(state or {})
+    if s.get("sent"):
+        s["sent"] = int(s["sent"]) - 1
+        s["last"] = 0
+    return s
+
+
+def upcoming(now: datetime, state: dict, times: list, n: int, gap: int, count: int, not_before: float = 0) -> list:
+    """Примерно когда выйдут следующие count роликов канала (datetime каждого)."""
+    out = []
+    cursor = datetime.fromtimestamp(max(now.timestamp(), not_before), now.tzinfo)
+    ahead = count // per_day(times, n) + 3
+    for w in _starts(now, times, back=1, ahead=ahead):
+        end = w + timedelta(minutes=(n - 1) * gap, seconds=GRACE)
+        if end <= cursor:
+            continue
+        for i in range(sent_in(state, w), n):
+            t = max(w + timedelta(minutes=i * gap), cursor)
+            if t > end:
+                break
+            out.append(t)
+            cursor = t + timedelta(minutes=gap / 2)
+            if len(out) >= count:
+                return out
+    return out
 
 
 def order(items: list, meta_of) -> list:
@@ -39,12 +123,9 @@ def order(items: list, meta_of) -> list:
     return sorted(items, key=lambda it: 0 if meta_of(it[0]).get("camp") else 1)
 
 
-def due(chan: str, now: float, nxt: dict, paused: bool, limit_until: float, busy: bool) -> bool:
-    """Пора ли выпускать ролик этого канала."""
-    if paused or busy or (limit_until and limit_until > now):
-        return False
-    return nxt.get(chan, 0) <= now
+def per_day(times: list, n: int) -> int:
+    return max(1, len(times) * n)
 
 
-def stock_days(count: int, rate: int) -> float:
-    return count / max(1, int(rate or DEFAULT_RATE))
+def stock_days(count: int, daily: int) -> float:
+    return count / max(1, int(daily))

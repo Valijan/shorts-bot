@@ -1,6 +1,7 @@
-"""Равномерная выкладка: промежутки, сдвиг каналов, лимит одного канала, перезапуск, приоритет."""
+"""Выкладка волнами: слоты 12:00/12:20…, тишина между волнами, сгоревшая волна, лимит, пауза, перезапуск."""
 import asyncio
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,19 +9,60 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import pubsched, ui  # noqa: E402
 
-H = 3600
+TZ = timezone(timedelta(hours=5))
+T = [(12, 0), (19, 0)]
 
 
-def test_interval_10_per_day():
-    assert abs(pubsched.interval(10) - 2.4 * H) < 1
-    assert pubsched.interval(10, quiet=True, hour=3) == 2 * pubsched.interval(10)
-    assert pubsched.interval(10, quiet=True, hour=12) == pubsched.interval(10)
+def at(h, m=0, day=19):
+    return datetime(2026, 12, day, h, m, tzinfo=TZ)
 
 
-def test_channels_offset_by_half():
-    t = pubsched.first_slot("kino", 1000.0, {"game": 1000.0}, 10)
-    assert abs(t - (1000 + 1.2 * H)) < 1
-    assert pubsched.first_slot("game", 1000.0, {}, 10) == 1000.0
+def test_parse_times():
+    assert pubsched.parse_times("1200-1900") == T
+    assert pubsched.parse_times("19:00, 12:00") == T
+    assert pubsched.parse_times("мусор") == T
+    assert pubsched.enc_times([(10, 0), (15, 30)]) == "1000-1530"
+
+
+def test_wave_slots_and_quiet_between():
+    st = {}
+    assert pubsched.due(at(11, 59), st, T, 5, 20) is None          # до волны — тишина
+    k = pubsched.due(at(12, 0), st, T, 5, 20)
+    assert k == "2026-12-19 12:00"
+    st = pubsched.after_send(st, k, at(12, 0).timestamp())
+    assert pubsched.due(at(12, 10), st, T, 5, 20) is None          # второй — не раньше 12:20
+    for i in range(1, 5):
+        t = at(12) + timedelta(minutes=20 * i)
+        k = pubsched.due(t, st, T, 5, 20)
+        assert k, i
+        st = pubsched.after_send(st, k, t.timestamp())
+    assert st["sent"] == 5
+    assert pubsched.due(at(14, 0), st, T, 5, 20) is None           # волна выбрана — ждём 19:00
+    assert pubsched.due(at(19, 0), st, T, 5, 20) == "2026-12-19 19:00"
+
+
+def test_missed_wave_not_dumped():
+    # ПК был выключен в 12:00–15:00: в 15:00 окно волны уже закрыто — ничего не выходит до 19:00
+    assert pubsched.due(at(15, 0), {}, T, 5, 20) is None
+    # включили в 12:50 — волна ещё идёт: ролики выходят по одному, не все разом
+    st = {}
+    k = pubsched.due(at(12, 50), st, T, 5, 20)
+    st = pubsched.after_send(st, k, at(12, 50).timestamp())
+    assert pubsched.due(at(12, 51), st, T, 5, 20) is None
+    assert pubsched.due(at(13, 0), st, T, 5, 20)
+
+
+def test_give_back_frees_slot():
+    st = pubsched.after_send({}, "2026-12-19 12:00", at(12, 0).timestamp())
+    st = pubsched.give_back(st)
+    assert st["sent"] == 0 and pubsched.due(at(12, 1), st, T, 5, 20)
+
+
+def test_upcoming_plan():
+    got = pubsched.upcoming(at(11, 0), {}, T, 5, 20, 7)
+    assert [t.strftime("%H:%M") for t in got] == ["12:00", "12:20", "12:40", "13:00", "13:20", "19:00", "19:20"]
+    got = pubsched.upcoming(at(22, 0), {}, T, 5, 20, 2)
+    assert got[0].day == 20 and got[0].hour == 12
 
 
 def test_campaign_first_and_stable():
@@ -29,20 +71,13 @@ def test_campaign_first_and_stable():
     assert got == ["b", "a", "c", "d"]
 
 
-def test_due_rules():
-    assert pubsched.due("game", 100, {"game": 50}, False, 0, False)
-    assert not pubsched.due("game", 100, {"game": 150}, False, 0, False)
-    assert not pubsched.due("game", 100, {"game": 50}, True, 0, False)      # пауза
-    assert not pubsched.due("game", 100, {"game": 50}, False, 200, False)   # лимит
-    assert not pubsched.due("game", 100, {"game": 50}, False, 0, True)      # канал публикуется
-
-
-def _setup(tmp_path, monkeypatch, q, chans, limits=None, settings=None):
+def _setup(tmp_path, monkeypatch, q, chans, limits=None, settings=None, now=None):
     store = {}
     monkeypatch.setattr(ui, "_q", lambda: list(store.get("q", q)))
     monkeypatch.setattr(ui, "_q_save", lambda v: store.__setitem__("q", list(v)))
     monkeypatch.setattr(ui, "SCHED_NEXT", tmp_path / "next.json")
     monkeypatch.setattr(ui, "_meta", lambda c: {})
+    monkeypatch.setattr(ui, "now_local", lambda: now or at(12, 0))
     monkeypatch.setattr(ui.ytupload, "limit_until", lambda ch: (limits or {}).get(ch, 0))
     put = []
 
@@ -51,65 +86,56 @@ def _setup(tmp_path, monkeypatch, q, chans, limits=None, settings=None):
 
         async def put(self, x):
             put.append(x)
-    g = {"sched": "even", **(settings or {})}
+    g = {"sched": "waves", **(settings or {})}
     ui.B = SimpleNamespace(get_global=lambda: g, YTQ=Q(), yt_chan=lambda c: chans[c],
                            CHAN_ICON={"game": "🎮 игры", "kino": "🎥 кино"})
     ui.PUBLISHING["cid"] = None
     return store, put
 
 
-def test_dispatch_one_per_channel_and_spacing(tmp_path, monkeypatch):
+def test_dispatch_both_channels_same_wave(tmp_path, monkeypatch):
     chans = {"g1": "game", "g2": "game", "k1": "kino"}
     store, put = _setup(tmp_path, monkeypatch, [["g1", 1], ["g2", 1], ["k1", 1]], chans)
     asyncio.run(ui._dispatch())
-    assert [c for c, _ in put] == ["g1"]          # кино сдвинуто на полпромежутка
+    assert [c for c, _ in put] == ["g1", "k1"]     # оба канала в одно время
     asyncio.run(ui._dispatch())
-    assert [c for c, _ in put] == ["g1"]          # второй игровой — не раньше чем через 2 ч 24 мин
-    nxt = ui._next_load()
-    assert nxt["kino"] - nxt["game"] < 0 and abs(nxt["game"] - nxt["kino"] - 1.2 * H) < 5
+    assert len(put) == 2                          # второй игровой — в 12:20
 
 
 def test_limit_on_one_channel_does_not_stop_other(tmp_path, monkeypatch):
     import time
     chans = {"g1": "game", "k1": "kino"}
-    store, put = _setup(tmp_path, monkeypatch, [["g1", 1], ["k1", 1]], chans, limits={"game": time.time() + 5 * H})
-    ui.store.write_json(ui.SCHED_NEXT, {"game": 0, "kino": 0})
+    store, put = _setup(tmp_path, monkeypatch, [["g1", 1], ["k1", 1]], chans, limits={"game": time.time() + 5 * 3600})
     asyncio.run(ui._dispatch())
     assert [c for c, _ in put] == ["k1"]
-    assert [c for c, _ in store["q"]] == ["g1"]   # игровой ждёт снятия лимита, не потерян
+    assert [c for c, _ in store["q"]] == ["g1"]
 
 
-def test_restart_keeps_schedule(tmp_path, monkeypatch):
-    import time
+def test_restart_keeps_wave_count(tmp_path, monkeypatch):
+    chans = {"g1": "game"}
+    store, put = _setup(tmp_path, monkeypatch, [["g1", 1]], chans, now=at(13, 5))
+    ui.store.write_json(ui.SCHED_NEXT, {"game": {"wave": "2026-12-19 12:00", "sent": 5, "last": at(13, 0).timestamp()}})
+    asyncio.run(ui._dispatch())
+    assert put == []                               # пять уже вышли до перезапуска
+
+
+def test_old_state_format_ignored(tmp_path, monkeypatch):
     chans = {"g1": "game"}
     store, put = _setup(tmp_path, monkeypatch, [["g1", 1]], chans)
-    ui.store.write_json(ui.SCHED_NEXT, {"game": time.time() + H})   # сохранено до перезапуска
+    ui.store.write_json(ui.SCHED_NEXT, {"game": 1234567.0})
     asyncio.run(ui._dispatch())
-    assert put == [] and [c for c, _ in ui._q()] == ["g1"]
+    assert [c for c, _ in put] == ["g1"]
 
 
 def test_paused_channel(tmp_path, monkeypatch):
     chans = {"g1": "game", "k1": "kino"}
     store, put = _setup(tmp_path, monkeypatch, [["g1", 1], ["k1", 1]], chans, settings={"pause_game": "on"})
-    ui.store.write_json(ui.SCHED_NEXT, {"game": 0, "kino": 0})
     asyncio.run(ui._dispatch())
     assert [c for c, _ in put] == ["k1"]
 
 
-def test_stale_schedule_does_not_fire_both(tmp_path, monkeypatch):
-    import time
-    chans = {"g1": "game", "k1": "kino"}
-    store, put = _setup(tmp_path, monkeypatch, [["g1", 1], ["k1", 1]], chans)
-    ui.store.write_json(ui.SCHED_NEXT, {"game": time.time() - 10 * H, "kino": time.time() - 10 * H})
-    asyncio.run(ui._dispatch())
-    assert len(put) == 1
-
-
-def test_normal_tick_lag_keeps_offset(tmp_path, monkeypatch):
-    import time
-    now = time.time()
+def test_between_waves_nothing(tmp_path, monkeypatch):
     chans = {"g1": "game"}
-    store, put = _setup(tmp_path, monkeypatch, [["g1", 1]], chans)
-    ui.store.write_json(ui.SCHED_NEXT, {"game": now - 50, "kino": now + 1.2 * H - 50})
+    store, put = _setup(tmp_path, monkeypatch, [["g1", 1]], chans, now=at(16, 0))
     asyncio.run(ui._dispatch())
-    assert [c for c, _ in put] == ["g1"]   # опоздание на минуту — не повод сдвигать слот
+    assert put == []

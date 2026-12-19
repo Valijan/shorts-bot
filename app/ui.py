@@ -33,11 +33,11 @@ router = Router()
 B = None   # модуль бота (app.bot запускается как __main__) — подставляет сам bot.py при старте
 
 PLAT_NAMES = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram"}
-SCHED_LABELS = {"even": "равномерно круглые сутки", "now": "сразу"}
+SCHED_LABELS = {"waves": "волнами", "now": "сразу"}
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
 RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
 PUBLOG = cfg.DATA_DIR / "publog.jsonl"
-SCHED_NEXT = cfg.DATA_DIR / "sched_next.json"   # когда следующий ролик каждого канала (unix)
+SCHED_NEXT = cfg.DATA_DIR / "sched_next.json"   # по каналу: {"wave": ключ волны, "sent": вышло в ней, "last": unix}
 AWAIT: dict[int, str] = {}          # ждём от пользователя текст: ник стримера, ссылку на канал, ник на видео
 AUTO = {"key": None}                 # какой эфир запустил автопилот
 CHAN_CACHE = {"t": 0.0, "text": ""}
@@ -66,19 +66,26 @@ def _q_save(q: list):
 
 
 def sched_mode() -> str:
-    """«now» — сразу; иначе равномерная выкладка (старые «3/5 раз в день» тоже сюда)."""
-    return "now" if B.get_global().get("sched", "even") == "now" else "even"
+    """«now» — сразу; иначе волнами (старое «равномерно» тоже сюда)."""
+    return "now" if B.get_global().get("sched", "waves") == "now" else "waves"
 
 
-def rate(chan: str) -> int:
-    try:
-        return int(B.get_global().get(f"rate_{chan}") or pubsched.DEFAULT_RATE)
-    except (TypeError, ValueError):
-        return pubsched.DEFAULT_RATE
+def wave_cfg() -> tuple:
+    """(времена волн, роликов на канал за волну, шаг в минутах) — общие для обоих каналов."""
+    g = B.get_global()
+
+    def _int(k, d):
+        try:
+            return max(1, int(g.get(k) or d))
+        except (TypeError, ValueError):
+            return d
+    return (pubsched.parse_times(g.get("waves") or pubsched.DEFAULT_TIMES),
+            _int("wave_n", pubsched.DEFAULT_N), _int("wave_gap", pubsched.DEFAULT_GAP))
 
 
-def _gap(chan: str) -> float:
-    return pubsched.interval(rate(chan), B.get_global().get("quiet") == "on", now_local().hour)
+def _state(nxt: dict, chan: str) -> dict:
+    st = (nxt or {}).get(chan)
+    return st if isinstance(st, dict) else {}   # старый формат (число) — с чистого листа
 
 
 def _hm(sec: float) -> str:
@@ -103,8 +110,9 @@ def eta(chan: str, pos: int) -> str:
     """Примерно когда выйдет ролик, стоящий pos-м (с 1) в очереди канала."""
     if sched_mode() == "now":
         return "сейчас"
-    start = max(_next_load().get(chan, 0), time.time(), ytupload.limit_until(chan))
-    return _fmt_ts(start + (pos - 1) * _gap(chan))
+    times, n, gap = wave_cfg()
+    ts = pubsched.upcoming(now_local(), _state(_next_load(), chan), times, n, gap, pos, ytupload.limit_until(chan))
+    return _fmt_ts(ts[-1].timestamp()) if len(ts) >= pos else "позже"
 
 
 def _meta(cid: str) -> dict:
@@ -286,25 +294,23 @@ async def _dispatch():
     if PUBLISHING["cid"]:
         publishing.add(B.yt_chan(PUBLISHING["cid"]))
     changed = False
+    now_dt = now_local()
+    times, n, gap = wave_cfg()
     for chan in B.CHAN_ICON:
         mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta)
         if not mine:
             continue
-        # первый раз или расписание устарело (бот был выключен, очередь пустела, пауза) — встаём со сдвигом
-        # от другого канала, с учётом его слота, выставленного уже в этом проходе: иначе оба выйдут разом
         paused, lim = g.get(f"pause_{chan}") == "on", ytupload.limit_until(chan)
-        if paused or lim > now:   # канал стоит — его слот не трогаем и другой канал по нему не сдвигаем
+        if paused or lim > now or chan in publishing:   # канал стоит или ещё выкладывает прошлый ролик
             continue
-        if nxt.get(chan, 0) < now - 600:
-            nxt[chan] = pubsched.first_slot(chan, now, {c: t for c, t in nxt.items() if t >= now - 600},
-                                            rate(chan))
-            changed = True
-        if not pubsched.due(chan, now, nxt, paused, lim, chan in publishing):
+        st = _state(nxt, chan)
+        key = pubsched.due(now_dt, st, times, n, gap)
+        if not key:
             continue
         cid, chat = mine[0]
         q = [x for x in q if x[0] != cid]
         _q_save(q)
-        nxt[chan] = now + _gap(chan)   # следующий — через промежуток от этой публикации
+        nxt[chan] = pubsched.after_send(st, key, now_dt.timestamp())
         changed = True
         DISPATCHED[cid] = chan
         await B.YTQ.put((cid, chat))
@@ -461,7 +467,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             mf.write_text(json.dumps(meta, ensure_ascii=False))
             if DISPATCHED.pop(cid, None):   # слот занял именно этот клип по расписанию — отдаём следующему
                 nxt = _next_load()
-                nxt[chan] = time.time()
+                nxt[chan] = pubsched.give_back(_state(nxt, chan))
                 store.write_json(SCHED_NEXT, nxt)
             await _legacy_hold(bot, chat, cid, meta)
             return
@@ -553,17 +559,18 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
                 except Exception as e:
                     log.warning("снимок ошибки не отправлен: %s", e)
-    if failed and limited and failed == ["yt"] and sched_mode() == "even":
+    if failed and limited and failed == ["yt"] and sched_mode() == "waves":
         # лимит YouTube при равномерной выкладке: клип первым обратно в очередь своего канала,
         # канал ждёт снятия лимита, второй канал продолжает выходить
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         _q_save([[cid, chat]] + [x for x in _q() if x[0] != cid])
         nxt = _next_load()
-        nxt[chan] = pubsched.first_slot(chan, limited + 60, nxt, rate(chan))
+        if DISPATCHED.pop(cid, None):
+            nxt[chan] = pubsched.give_back(_state(nxt, chan))
         store.write_json(SCHED_NEXT, nxt)
-        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: выйдет первым, "
-                            f"когда YouTube снимет лимит (~{_fmt_ts(limited + 60)}).")
+        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: выйдет первым "
+                            f"в ближайшей волне после снятия лимита (~{eta(chan, 1)}).")
         return
     if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
         meta["only"] = failed
@@ -799,27 +806,43 @@ def pub_view():
             f"Режим: {B.YT_LABELS[mode]} · {SCHED_LABELS[sched]}\n"
             "🎮 игры → " + " + ".join(PLAT_NAMES[p] for p in plats) + "\n"
             "🎥 фильмы → " + " + ".join(PLAT_NAMES[p] for p in kplats)
-            + ("".join(f"\n{B.CHAN_ICON[ch].split()[0]} {rate(ch)} в сутки — раз в {_hm(_gap(ch))}" for ch in B.CHAN_ICON)
-               if sched == "even" else ""))
+            + (wave_line() if sched == "waves" else ""))
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
              for k, v in (("off", "выкл"), ("button", "на проверку"), ("auto", "сразу"))]
     pl = [Btn(text="🎮 " + ("✅" if p in plats else "◻️") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
     kpl = [Btn(text="🎥 " + ("✅" if p in kplats else "◻️") + n, callback_data=f"ui:platk:{p}")
            for p, n in PLAT_NAMES.items()]
     sc = [Btn(text=("✅ " if sched == k else "") + v, callback_data=f"ui:g:sched:{k}") for k, v in SCHED_LABELS.items()]
-    def _step(ch, d):   # соседнее значение нормы из списка RATES
-        rs = pubsched.RATES
-        i = min(range(len(rs)), key=lambda k: abs(rs[k] - rate(ch)))
-        return rs[max(0, min(len(rs) - 1, i + d))]
-    rates = [[Btn(text="➖", callback_data=f"ui:g:rate_{ch}:{_step(ch, -1)}"),
-              Btn(text=f"{B.CHAN_ICON[ch].split()[0]} {rate(ch)} в сутки", callback_data="ui:noop"),
-              Btn(text="➕", callback_data=f"ui:g:rate_{ch}:{_step(ch, 1)}")] for ch in B.CHAN_ICON] if sched == "even" else []
-    quiet = [[Btn(text=("✅ " if g.get("quiet") == "on" else "◻️ ") + "Тихие часы 01–07 (реже вдвое)",
-                  callback_data=f"ui:g:quiet:{'off' if g.get('quiet') == 'on' else 'on'}")]] if sched == "even" else []
-    return text, kb(modes, pl, kpl, sc, *rates, *quiet,
+    waves = wave_rows() if sched == "waves" else []
+    return text, kb(modes, pl, kpl, sc, *waves,
                     [Btn(text="🔑 Аккаунты и доступ", callback_data="ui:accounts"),
                      Btn(text="📲 Старые клипы", callback_data="ui:repost")],
                     [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back("more")])
+
+
+def _near(steps, cur, d):
+    i = min(range(len(steps)), key=lambda k: abs(steps[k] - cur))
+    return steps[max(0, min(len(steps) - 1, i + d))]
+
+
+def wave_line() -> str:
+    times, n, gap = wave_cfg()
+    return (f"\n🌊 Волны: {pubsched.fmt_times(times)} — в каждую по {n} на канал, шаг {gap} мин "
+            f"({pubsched.per_day(times, n)} в сутки на канал)")
+
+
+def wave_rows() -> list:
+    times, n, gap = wave_cfg()
+    cur = pubsched.enc_times(times)
+    ps = pubsched.TIME_PRESETS
+    nxt = ps[(ps.index(cur) + 1) % len(ps)] if cur in ps else ps[0]
+    return [[Btn(text=f"🕐 {pubsched.fmt_times(times)} ▸ сменить", callback_data=f"ui:g:waves:{nxt}")],
+            [Btn(text="➖", callback_data=f"ui:g:wave_n:{_near(pubsched.N_STEPS, n, -1)}"),
+             Btn(text=f"{n} за волну", callback_data="ui:noop"),
+             Btn(text="➕", callback_data=f"ui:g:wave_n:{_near(pubsched.N_STEPS, n, 1)}")],
+            [Btn(text="➖", callback_data=f"ui:g:wave_gap:{_near(pubsched.GAP_STEPS, gap, -1)}"),
+             Btn(text=f"шаг {gap} мин", callback_data="ui:noop"),
+             Btn(text="➕", callback_data=f"ui:g:wave_gap:{_near(pubsched.GAP_STEPS, gap, 1)}")]]
 
 
 def accounts_view():
@@ -1005,9 +1028,12 @@ PUB_HELP = ("📤 <b>Как работает публикация</b>\n\n"
             "<b>Когда выкладывать клип:</b> «на проверку» — под каждым клипом кнопка, выкладываешь сам; "
             "«сразу» — без проверки.\n"
             "<b>Куда:</b> отметь соцсети. Вход в каждую — один раз, на ПК откроется окно.\n"
-            "<b>Расписание:</b> «равномерно» — у каждого канала своя норма в сутки, ролики выходят через "
-            "равные промежутки круглые сутки (10 в сутки = раз в 2 ч 24 мин), каналы — вперемешку. "
-            "Упёрлись в лимит YouTube — этот канал ждёт, второй выходит дальше.\n"
+            "<b>Расписание:</b> «волнами» — в заданное время (по умолчанию 12:00 и 19:00) у каждого канала "
+            "выходит пачка роликов (по умолчанию 5) через равный шаг (20 мин): 12:00, 12:20 … 13:20. Между "
+            "волнами — тишина, чтобы ролики не отбивали просмотры друг у друга. Волна «сгорела» (ПК был выключен) — "
+            "ролики не вываливаются разом, а ждут следующую. Сначала идут клипы кампаний стримеров.\n"
+            "Упёрлись в лимит YouTube — этот канал ждёт следующую волну, второй выходит дальше.\n"
+            "«▶️ следующий сейчас» — выложить один ролик вне волны.\n"
             "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n"
             "Галочки — куда выкладывать, «🔑» — вход в аккаунт (один раз, окно на ПК).\n"
             "«📲 Старые клипы» — выложить в Instagram/TikTok уже нарезанное за 2 недели.")
@@ -1179,17 +1205,21 @@ def queue_view():
     if B.YTQ.qsize():
         lines.append(f"📤 Публикуется прямо сейчас: {B.YTQ.qsize()}")
     sched_rows = []
-    if sched_mode() == "even":
+    if sched_mode() == "waves":
         q, g = _q(), B.get_global()
-        lines.append("\n🗓 <b>Выкладка</b>")
+        times, wn, gap = wave_cfg()
+        nxt_all = _next_load()
+        lines.append(f"\n🌊 <b>Выкладка волнами</b>: {pubsched.fmt_times(times)}, по {wn} через {gap} мин")
         for ch in B.CHAN_ICON:
             n = sum(1 for c, _ in q if B.yt_chan(c) == ch)
             paused = g.get(f"pause_{ch}") == "on"
             lim = ytupload.limit_until(ch)
-            when = ("на паузе" if paused else f"лимит YouTube до {_fmt_ts(lim)}" if lim
-                    else f"следующий в {eta(ch, 1)}" if n else "очередь пуста")
-            lines.append(f"{B.CHAN_ICON[ch]}: в очереди {n} · {rate(ch)} в сутки · {when}"
-                         + (f" · запаса на {pubsched.stock_days(n, rate(ch)):.1f} дн." if n else ""))
+            plan = pubsched.upcoming(now_local(), _state(nxt_all, ch), times, wn, gap, min(n, wn), lim) if n else []
+            when = ("на паузе" if paused else f"лимит YouTube до {_fmt_ts(lim)}" if lim and lim > time.time()
+                    else (f"ближайшие {len(plan)}: " + ", ".join(_fmt_ts(t.timestamp()) for t in plan)) if plan
+                    else "очередь пуста")
+            lines.append(f"{B.CHAN_ICON[ch]}: в очереди {n} · {when}"
+                         + (f" · запаса на {pubsched.stock_days(n, pubsched.per_day(times, wn)):.1f} дн." if n else ""))
             row = []
             if n and not paused:
                 row.append(Btn(text=f"▶️ {B.CHAN_ICON[ch].split()[0]} следующий сейчас", callback_data=f"ui:q_next:{ch}"))
@@ -1396,7 +1426,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
-                                                                if sched_mode() == "even" else ""))
+                                                                if sched_mode() == "waves" else ""))
         await show(c, queue_view())
         return
     elif act == "shadow":
@@ -1488,17 +1518,14 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         except Exception:
             pass
         return
-    elif act == "q_next":   # выпустить следующий ролик канала вне очереди; дальше — через обычный промежуток
+    elif act == "q_next":   # выпустить следующий ролик канала вне волны
         ch = parts[2]
         q = _q()
         mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta)
         if not mine:
             return await c.answer("Очередь канала пуста")
         cid, chat = mine[0]
-        _q_save([x for x in q if x[0] != cid])
-        nxt = _next_load()
-        nxt[ch] = time.time() + _gap(ch)
-        store.write_json(SCHED_NEXT, nxt)
+        _q_save([x for x in q if x[0] != cid])   # вне волны: расписание волн не трогаем
         await B.YTQ.put((cid, chat))
         await c.answer("Выкладываю следующий")
         await show(c, queue_view())
