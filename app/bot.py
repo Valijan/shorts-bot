@@ -3435,23 +3435,65 @@ def describe_over(over: dict) -> str:
     return ("\n🎯 Для этого видео: " + ", ".join(bits) if bits else "") + test
 
 
+def job_kb(qid: str, over: dict | None = None) -> InlineKeyboardMarkup:
+    """Кнопки под «Принял!»: поправить тип или выбрать моменты, пока видео ждёт в очереди."""
+    over = over or {}
+    c = over.get("content")
+    mark = lambda k, t: ("✅ " if c == k else "") + t
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=mark("mlbb", "⚔️ MLBB"), callback_data=f"job:{qid}:mlbb"),
+         InlineKeyboardButton(text=mark("pubg", "🔫 PUBG"), callback_data=f"job:{qid}:pubg"),
+         InlineKeyboardButton(text=mark("movie", "🎥 Фильм"), callback_data=f"job:{qid}:movie")],
+        [InlineKeyboardButton(text=("✅ " if over.get("confirm") == "on" else "") + "👀 Моменты выберу сам",
+                              callback_data=f"job:{qid}:pick"),
+         InlineKeyboardButton(text="❌ Убрать", callback_data=f"job:{qid}:drop")]])
+
+
+def _short_settings(uid: int) -> str:
+    st = get_settings(uid)
+    clips = "все" if st["clips"] == 0 else st["clips"]
+    pick = "моменты выбираешь ты" if st.get("confirm") == "on" else "моменты выбираю сам"
+    return f"⚙️ Клипов: {clips} · субтитры: {_label('subs', st['subs'])} · {pick}"
+
+
+def queued_same(job: dict) -> bool:
+    """То же видео уже ждёт в очереди или режется прямо сейчас."""
+    def same(j):
+        if not j:
+            return False
+        if job.get("url") and j.get("url"):
+            return src_key(j["url"]) == src_key(job["url"]) and j.get("over", {}).get("ranges") == job.get("over", {}).get("ranges")
+        return bool(job.get("file_id")) and j.get("file_id") == job.get("file_id")
+    return any(same(j) for j in list(queue._queue)) or same(STATE.get("job"))
+
+
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
     uid = uid or m.from_user.id
+    if queued_same(job) and not (job.get("over") or {}).get("test"):
+        text = "👌 Это видео уже в очереди — второй раз не ставлю. Ход работы — 🗓 Очередь."
+        if status:
+            try:
+                return await status.edit_text(text)
+            except TelegramBadRequest:
+                pass
+        return await m.answer(text)
     pos = queue.qsize() + (1 if STATE["busy"] else 0)
     if is_guest(uid):   # гостевое видео встаёт после всех видео владельца
         pos = sum(1 for j in list(queue._queue) if not is_guest(j.get("uid"))) + \
               sum(1 for j in list(queue._queue) if j.get("uid") == uid) + (1 if STATE["busy"] else 0)
-    text = ("📥 Принял! " + (f"В очереди: {pos}." if pos else "Начинаю…")
-            + describe_over(job.get("over") or {}) + ("" if is_guest(uid) else "\n" + settings_text(uid)))
+    job.setdefault("qid", uuid.uuid4().hex[:8])
+    text = ("📥 <b>Принял!</b> " + (f"Перед ним в очереди: {pos}." if pos else "Начинаю…")
+            + describe_over(job.get("over") or {}) + "\n" + _short_settings(uid)
+            + "\n<i>Тип видео определю сам. Ошибся — поправь кнопкой, пока не начал.</i>")
+    markup = job_kb(job["qid"], job.get("over"))
     if status:
         try:
-            status = await status.edit_text(text)
+            status = await status.edit_text(text, reply_markup=markup)
         except TelegramBadRequest:
-            status = await m.answer(text)
+            status = await m.answer(text, reply_markup=markup)
     else:
-        status = await m.answer(text)
+        status = await m.answer(text, reply_markup=markup)
     job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id)
-    job.setdefault("qid", uuid.uuid4().hex[:8])
     job.setdefault("added", time.time())
     await queue.put(job)
     jobs_sync()
@@ -4365,7 +4407,15 @@ async def worker(bot: Bot):
             await set_status("🛑 Отменено.", force=True)
         except Exception as e:
             log.exception("job failed")
-            await set_status("❌ " + friendly_error(e), force=True)
+            retry = None
+            if job.get("type") == "new":
+                rk = uuid.uuid4().hex[:8]
+                RETRY_JOBS[rk] = dict(job)
+                while len(RETRY_JOBS) > 30:
+                    RETRY_JOBS.pop(next(iter(RETRY_JOBS)))
+                retry = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="🔁 Попробовать ещё раз", callback_data=f"retry:{rk}")]])
+            await set_status("❌ " + friendly_error(e), force=True, kb=retry)
         finally:
             for ck in cache_keys:
                 srccache.IN_USE.discard(ck)
@@ -4434,6 +4484,52 @@ async def _film_guess_msg(bot: Bot, chat: int, src: Path, A: dict):
     await bot.send_message(chat, f"🎥 Похоже на «{html.escape(name)}» — ставлю в описание и теги.",
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                                text="❌ Это не тот фильм", callback_data=f"notfilm:{key}")]]))
+
+
+@router.callback_query(F.data.startswith("job:"))
+async def on_job_fix(c: CallbackQuery):
+    """Поправить видео, которое ждёт в очереди: тип, выбор моментов, убрать."""
+    _, qid, act = c.data.split(":", 2)
+    job = next((j for j in list(queue._queue) if j.get("qid") == qid), None)
+    if not job:
+        run = STATE.get("job") or {}
+        return await c.answer("Уже режу его — поправить можно кнопкой «🔁 Перерезать» под клипом."
+                              if run.get("qid") == qid else "Этого видео уже нет в очереди", show_alert=True)
+    over = job.setdefault("over", {})
+    if act == "drop":
+        queue._queue.remove(job)
+        jobs_sync()
+        await c.answer("Убрал")
+        return await c.message.edit_text("🗑 Убрал из очереди.")
+    if act == "pick":
+        over["confirm"] = "off" if over.get("confirm") == "on" else "on"
+    elif act in ("mlbb", "pubg", "movie"):
+        if over.get("content") == act:
+            over.pop("content", None)
+            over.pop("content_lock", None)
+        else:
+            over.update(content=act, content_lock=1)
+    jobs_sync()
+    await c.answer("Готово")
+    try:
+        await c.message.edit_reply_markup(reply_markup=job_kb(qid, over))
+    except TelegramBadRequest:
+        pass
+
+
+RETRY_JOBS: dict = {}   # ключ → копия упавшей задачи: кнопка «🔁 Попробовать ещё раз»
+
+
+@router.callback_query(F.data.startswith("retry:"))
+async def on_retry(c: CallbackQuery):
+    job = RETRY_JOBS.pop(c.data.split(":", 1)[1], None)
+    if not job:
+        return await c.answer("Задача устарела — пришли видео заново", show_alert=True)
+    await c.answer("Ставлю заново")
+    await c.message.edit_reply_markup(reply_markup=None)
+    job = {k: v for k, v in job.items() if k not in ("status_id", "running")}
+    job["qid"] = uuid.uuid4().hex[:8]
+    await enqueue(c.message, job, uid=job.get("uid") or c.from_user.id)
 
 
 @router.callback_query(F.data.startswith("notfilm:"))
