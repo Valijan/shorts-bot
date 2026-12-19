@@ -35,7 +35,6 @@ FFMPEG_ZIPS = ["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/f
                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"]
 FONT = "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-{}.ttf"
 KEEP = {".env", "data", "venv", "ffmpeg", "fonts", "bot.log", ".git"}
-OWNER = "6749215117"
 
 
 def step(t):
@@ -182,7 +181,10 @@ def main():
         token = ""
         while not re.fullmatch(r"\d{6,}:[\w-]{30,}", token):
             token = input("Вставь токен бота от @BotFather и нажми Enter: ").strip()
-        users = input(f"Telegram ID владельца [{OWNER}] (Enter — оставить): ").strip() or OWNER
+        users = ""   # ID или @ник, можно несколько через запятую (как ALLOWED_USERS в .env)
+        while not re.fullmatch(r"\s*(?:-?\d{5,}|@?[A-Za-z0-9_]{3,32})(?:\s*[,;]\s*(?:-?\d{5,}|@?[A-Za-z0-9_]{3,32}))*\s*",
+                               users):
+            users = input("Твой Telegram ID или @ник (несколько — через запятую; ID покажет @userinfobot): ").strip()
         env.write_text("\n".join([
             f"BOT_TOKEN={token}", f"ALLOWED_USERS={users}", "ANTHROPIC_API_KEY=", "GEMINI_API_KEY=",
             "WHISPER_MODEL=small", "WHISPER_DEVICE=cpu", "WHISPER_COMPUTE=int8",

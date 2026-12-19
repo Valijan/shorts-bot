@@ -247,7 +247,35 @@ def ensure_music():
 
 SFACE_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
              "face_recognition_sface/face_recognition_sface_2021dec.onnx")
+# контрольная сумма модели (как в git-lfs указателе opencv_zoo): подменённый или битый файл не загружаем
+SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
 _sface = None
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch_sface(f: Path, url: str = SFACE_URL, sha: str = SFACE_SHA256):
+    """Модель на месте и с верной суммой; иначе качаем во временный файл, сверяем и только потом кладём."""
+    if f.exists() and _sha256(f) == sha:
+        return
+    import shutil
+    import urllib.request
+    tmp = f.with_name(f.name + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as out:
+            shutil.copyfileobj(r, out)
+        if _sha256(tmp) != sha:
+            raise RuntimeError("контрольная сумма модели SFace не совпала — файл не используем")
+        tmp.replace(f)
+    finally:
+        tmp.unlink(missing_ok=True)   # оборванная или подменённая загрузка не остаётся на диске
 
 
 def _recognizer():
@@ -257,9 +285,7 @@ def _recognizer():
         import cv2
         f = reframe.MODELS / "face_sface.onnx"
         try:
-            if not f.exists() or f.stat().st_size < 1_000_000:
-                import urllib.request
-                urllib.request.urlretrieve(SFACE_URL, f)
+            _fetch_sface(f)
             _sface = cv2.FaceRecognizerSF.create(str(f), "")
         except Exception as e:
             log.warning("sface недоступен (%s) — герой по самому крупному лицу", e)

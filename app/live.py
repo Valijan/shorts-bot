@@ -16,6 +16,7 @@
 import collections
 import json
 import logging
+import os
 import random
 import re
 import shutil
@@ -109,6 +110,19 @@ def yt_cookies() -> list[str]:
             if not line.startswith("#") and len(f) >= 7 and ("youtube.com" in f[0] or "google.com" in f[0]):
                 out.append(f"{f[5]}={f[6]}")
     return out
+
+
+def cookie_config(path: Path, cookies: list[str]) -> Path | None:
+    """Файл настроек streamlink с куками (строки «http-cookie=ИМЯ=ЗНАЧЕНИЕ»): так куки не видны в списке
+    процессов. На Linux файл закрыт для других пользователей (0600), на Windows — права папки бота.
+    Удаляется, когда эфир останавливают."""
+    if not cookies:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(f"http-cookie={ck}\n" for ck in cookies if "\n" not in ck and "\r" not in ck))
+    return path
 
 
 def _http(url: str, data: bytes | None = None, timeout: int = 20) -> str:
@@ -611,8 +625,9 @@ class LiveSession:
             return c
         c = ["streamlink", "--stdout", "--loglevel", "warning", "--stream-segment-threads", "2"]
         if yt:
-            for ck in yt_cookies():
-                c += ["--http-cookie", ck]
+            conf = cookie_config(self.dir / "streamlink.conf", yt_cookies())
+            if conf:   # куки — в файле настроек, а не в командной строке (её видят все программы на ПК)
+                c += ["--config", str(conf)]
         else:
             c += ["--twitch-disable-ads", "--twitch-low-latency"]
         return c + [url, cfg.LIVE_QUALITY]
@@ -625,6 +640,7 @@ class LiveSession:
     def stop(self):
         self.stop_ev.set()
         self.rec.kill()
+        (self.dir / "streamlink.conf").unlink(missing_ok=True)   # куки YouTube на диске не оставляем
 
     def _state(self, live: bool):
         self.live_since = time.time() if live else None

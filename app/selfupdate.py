@@ -63,6 +63,28 @@ def green_sha() -> str:
     return ""
 
 
+PRUNE_DIRS = ("app",)   # код бота: модуль, которого больше нет в репозитории, не должен остаться и загружаться
+
+
+def prune_stale(root: Path, names: set) -> list:
+    """Удаляет .py в папках кода, которых нет в новом архиве (обновление архивом раньше только добавляло файлы)."""
+    gone = []
+    if "app/bot.py" not in names:   # архив неполный или чужой — ничего не трогаем
+        return gone
+    for d in PRUNE_DIRS:
+        base = root / d
+        if not base.is_dir():
+            continue
+        for f in base.rglob("*.py"):
+            rel = f.relative_to(root).as_posix()
+            if rel not in names:
+                f.unlink(missing_ok=True)
+                gone.append(rel)
+    if gone:
+        print("убрал файлы, которых больше нет в репозитории:", ", ".join(gone))
+    return gone
+
+
 def update() -> bool:
     if HOLD.exists():
         print("обновление с GitHub на паузе (data/hold_update) — работаю на локальном коде")
@@ -102,6 +124,8 @@ def update() -> bool:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(z.read(name))
+        # новые файлы уже на месте — теперь убираем модули, которых в этой версии нет
+        prune_stale(ROOT, {n[len(top) + 1:] for n in z.namelist()})
     if (ROOT / "requirements.txt").read_bytes() != old_req:
         print("requirements.txt изменился — доустанавливаю библиотеки")
         r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")],
