@@ -676,39 +676,76 @@ def _chan_line(ch: str, q: list) -> str:
     return f"{B.CHAN_ICON[ch]}: в очереди {n} · {when}"
 
 
+def _published_today() -> int:
+    """Сколько роликов вышло сегодня (по местному времени) — для сводки."""
+    start = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    n = 0
+    try:
+        with PUBLOG.open(encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    x = json.loads(ln)
+                except ValueError:
+                    continue
+                n += bool(x.get("ok") and x.get("plat") == "yt" and x.get("ts", 0) >= start)
+    except OSError:
+        pass
+    return n
+
+
+def _next_wave() -> str:
+    if sched_mode() == "now":
+        return "сразу после одобрения"
+    times, n, gap = wave_cfg()
+    now = now_local()
+    w = pubsched.current_wave(now, times, n, gap)
+    if w is not None:
+        return f"идёт волна {w.strftime('%H:%M')}"
+    nxt = min(t for t in pubsched._starts(now, times, back=0, ahead=2) if t > now)
+    return f"в {nxt.strftime('%H:%M')}" + ("" if nxt.date() == now.date() else " завтра")
+
+
 def home_view():
-    """Главный экран — сводка: что происходит и что требует решения. Разделы — кнопками внизу чата."""
+    """Главный экран: что происходит, что требует решения, и все разделы в одно нажатие."""
     g, st = B.get_global(), B.STATE
     run = st.get("job")
-    lines = ["🏠 <b>Сводка</b>", ""]
+    lines = ["🏠 <b>Главная</b>", ""]
     if run:
         stage = html.escape(re.sub("<[^>]+>", "", st.get("stage") or "начинаю"))[:50]
-        lines.append(f"✂️ Режу: {html.escape((run.get('label') or run.get('channel') or '')[:40])} — {stage}")
+        lines.append(f"✂️ <b>Режу:</b> {html.escape((run.get('label') or run.get('channel') or '')[:40])}\n"
+                     f"      └ {stage}")
     else:
-        lines.append("✂️ Сейчас ничего не режется")
+        lines.append("✂️ Сейчас ничего не режу — пришли ссылку или файл")
     if B.queue.qsize():
-        lines.append(f"⏳ Ждут нарезки: {B.queue.qsize()}")
+        lines.append(f"⏳ Ждут нарезки: <b>{B.queue.qsize()}</b>")
     if B.LIVE:
         lines.append("🔴 Эфир: " + ", ".join(html.escape(x.label) for x in B.LIVE.values()))
-    lines.append(f"🤖 Автопилот: {'вкл' if g.get('auto_on') == 'on' else 'выкл'}")
+    lines.append(f"🚀 Автопилот: {'<b>включён</b>' if g.get('auto_on') == 'on' else 'выключен'}")
     q = _q()
-    lines += ["", *(_chan_line(ch, q) for ch in B.CHAN_ICON)]
+    lines += ["", f"📤 <b>Публикация</b> · сегодня вышло: {_published_today()} · волна {_next_wave()}",
+              *(_chan_line(ch, q) for ch in B.CHAN_ICON)]
     e = store.read_json(EARN_LAST, {}) or {}
     if e.get("ts"):
-        lines += ["", f"💵 Заработано по кампаниям: <b>{int(e.get('total', 0)):,} ₽</b>".replace(",", " ")
-                  + f" (посчитано {_ago(e['ts'])} назад)"]
+        lines += ["", f"💵 Заработано: <b>{int(e.get('total', 0)):,} ₽</b>".replace(",", " ")
+                  + f" <i>(посчитано {_ago(e['ts'])} назад)</i>"]
     rc = ready_clips()
-    todo = []
-    if (n := sum(1 for x in rc if x[2] == "adult")):
-        todo.append(f"🔞 {n} клип(ов) 18+ — выложить или нет")
+    todo, rows = [], []
     if (n := sum(1 for x in rc if x[2] == "wait")):
         todo.append(f"✋ {n} клип(ов) ждут твоего «выложить»")
+        rows.append([Btn(text=f"✅ Выложить все {n}", callback_data="ui:q_pub"),
+                     Btn(text="👀 Посмотреть", callback_data="ui:queue")])
+    if (n := sum(1 for x in rc if x[2] == "adult")):
+        todo.append(f"🔞 {n} клип(ов) 18+ — выложить или нет")
+        if not rows:
+            rows.append([Btn(text="👀 Решить", callback_data="ui:queue")])
     todo += [f"🛑 {ytupload.CHANNELS[c]['name']}: загрузки на паузе" for c in ytupload.CHANNELS if ytupload.paused(c)]
     if todo:
-        lines += ["", "⚠️ <b>Нужно твоё решение:</b>", *todo]
-    lines += ["", "<i>Чтобы нарезать — просто пришли ссылку или файл.</i>"]
-    rows = [[Btn(text="📋 Открыть очередь", callback_data="ui:queue")]] if todo else []
-    rows.append([Btn(text="🔄 Обновить", callback_data="ui:home")])
+        lines += ["", "⚠️ <b>Нужно твоё решение</b>", *todo]
+    rows += [[Btn(text="✂️ Нарезать", callback_data="ui:cut"), Btn(text="🚀 Автопилот", callback_data="ui:auto")],
+             [Btn(text="🗓 Очередь", callback_data="ui:queue"), Btn(text="💵 Деньги", callback_data="ui:money")],
+             [Btn(text="📤 Публикация", callback_data="ui:pub"), Btn(text="🎨 Настройки", callback_data="ui:set")],
+             [Btn(text="⚙️ Ещё", callback_data="ui:more"), Btn(text="❓ Помощь", callback_data="ui:help"),
+              Btn(text="🔄", callback_data="ui:home")]]
     return "\n".join(lines), kb(*rows)
 
 
@@ -738,16 +775,15 @@ def money_view(uid: int):
 
 
 def more_view():
-    return "⚙️ <b>Ещё</b>", kb(
-        [Btn(text="🤖 Автопилот", callback_data="ui:auto"), Btn(text="🎞 Подборки", callback_data="ui:digest")],
-        [Btn(text="🌙 Прошедшие стримы", callback_data="ui:vod")],
-        [Btn(text="📤 Куда выкладывать", callback_data="ui:pub"), Btn(text="📊 Статистика", callback_data="ui:stats")],
-        [Btn(text="🎨 Настройки нарезки", callback_data="ui:set"), Btn(text="💾 Хранилище", callback_data="ui:store")],
-        [Btn(text="🧪 Самопроверка", callback_data="ui:selftest"), Btn(text="🧪 Проверка YouTube", callback_data="ui:livetest")],
+    return ("⚙️ <b>Ещё</b>\n\n🎬 <b>Контент</b> — подборки и прошедшие стримы\n"
+            "📊 <b>Канал</b> — статистика и теневой бан\n🛠 <b>Бот</b> — хранилище, проверки, обновление"), kb(
+        [Btn(text="🎞 Подборки", callback_data="ui:digest"), Btn(text="🌙 Прошедшие стримы", callback_data="ui:vod")],
+        [Btn(text="📊 Статистика", callback_data="ui:stats"), Btn(text="💾 Хранилище", callback_data="ui:store")],
         [Btn(text="🕵️ 🎮 Теневой бан", callback_data="ui:shadow:game"),
          Btn(text="🕵️ 🎥 Теневой бан", callback_data="ui:shadow:kino")],
+        [Btn(text="🧪 Самопроверка", callback_data="ui:selftest"), Btn(text="🧪 Проверка YouTube", callback_data="ui:livetest")],
         [Btn(text="🔄 Обновить бота", callback_data="ui:update"), Btn(text="🛑 Остановить", callback_data="ui:stop")],
-        [Btn(text="❓ Помощь", callback_data="ui:help")])
+        [back()])
 
 
 def store_view():
@@ -794,24 +830,34 @@ def auto_view():
     g = B.get_global()
     on = g.get("auto_on") == "on"
     names = g.get("auto_list") or []
-    text = ("🤖 <b>Автопилот</b> — сам режет стримы из списка, когда они в эфире.\n\n"
-            f"Статус: <b>{'включён' if on else 'выключен'}</b>\n"
-            "Стримеры: " + (", ".join(html.escape(n) for n in names) or "список пуст"))
+    mode = B.YT_LABELS.get(g.get("yt_mode", "off"), "")
+    text = ("🚀 <b>Автопилот</b>\n\nСам следит за стримерами из списка: как только начинается эфир — режу "
+            "яркие моменты по всплескам чата и присылаю клипы сюда.\n\n"
+            f"Статус: <b>{'🟢 включён' if on else '⚪️ выключен'}</b>\n"
+            f"Публикация клипов: <b>{html.escape(mode)}</b> (меняется в 📤 Публикации)\n"
+            "Стримеры: " + (", ".join(f"<b>{html.escape(n)}</b>" for n in names) or "список пуст"))
     rows = [[Btn(text=("⏸ Выключить" if on else "▶️ Включить"), callback_data="ui:auto_toggle")]]
     rows += [[Btn(text=f"❌ {n}", callback_data=f"ui:auto_del:{n}")] for n in names]
-    rows += [[Btn(text="➕ Добавить стримера", callback_data="ui:auto_add")], [back("more")]]
+    rows += [[Btn(text="➕ Добавить стримера", callback_data="ui:auto_add")], [back()]]
     return text, kb(*rows)
 
 
 def cut_view(uid: int):
     st = B.get_settings(uid)
     pick = st.get("confirm") == "on"
-    text = ("📥 <b>Нарезать</b>\n\n"
-            "Пришли ссылку или файл — бот сам поймёт, игра это или фильм.\n"
-            "<i>В подписи можно: <code>5</code> — сколько клипов, <code>1:20-2:05</code> — этот кусок.</i>")
-    return text, kb([Btn(text=("✅ " if not pick else "") + "Сразу", callback_data="ui:s:confirm:off"),
-                     Btn(text=("✅ " if pick else "") + "Сначала выбираю я", callback_data="ui:s:confirm:on")],
-                    [Btn(text="🧪 Тест-нарезка (без выкладки)", callback_data="test:menu")])
+    text = ("✂️ <b>Нарезать</b>\n\n"
+            "<b>1.</b> Пришли ссылку (YouTube, Twitch, TikTok…) или видеофайл до 2 ГБ.\n"
+            "<b>2.</b> Тип — игра или фильм — определю сам. Ошибся — поправь кнопкой под «Принял!».\n"
+            "<b>3.</b> Готовые клипы придут сюда, а одобренные встанут в волну публикации.\n\n"
+            "<i>В подписи можно: <code>5</code> — сколько клипов, <code>1:20-2:05</code> — только этот кусок, "
+            "<code>фильм</code> — резать как фильм. Несколько ссылок одним сообщением — по очереди.</i>\n\n"
+            "<b>Как выбирать моменты:</b>")
+    return text, kb([Btn(text=("✅ " if not pick else "") + "⚡ Сам, сразу монтаж", callback_data="ui:s:confirm:off"),
+                     Btn(text=("✅ " if pick else "") + "👀 Покажи, выберу я", callback_data="ui:s:confirm:on")],
+                    [Btn(text="🧪 Пробная нарезка (без выкладки)", callback_data="test:menu")],
+                    [Btn(text="💾 Уже скачанные видео", callback_data="ui:store"),
+                     Btn(text="🎨 Настройки", callback_data="ui:set")],
+                    [back()])
 
 
 def digest_view():
@@ -840,7 +886,7 @@ def pub_view():
     return text, kb(modes, pl, kpl, sc, *waves,
                     [Btn(text="🔑 Аккаунты и доступ", callback_data="ui:accounts"),
                      Btn(text="📲 Старые клипы", callback_data="ui:repost")],
-                    [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back("more")])
+                    [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back()])
 
 
 def _near(steps, cur, d):
@@ -1087,7 +1133,9 @@ def set_view(uid: int, kino: bool = False):
     st = B.get_settings(uid)
     cur = st.get("_preset_ui") or ("talk" if st["content"] == "auto" else st["content"])
     text = ("🎨 <b>Настройки нарезки</b>\n\n"
-            "Обычно ничего менять не нужно: тип видео бот определяет сам.\n"
+            "Обычно менять ничего не нужно: тип видео бот определяет сам.\n"
+            "<b>Тип по умолчанию</b> — подсказка, если определить не вышло · <b>шт.</b> — клипов из одного видео · "
+            "<b>субтитры</b> — язык подписей.\n\n"
             f"Ник на играх: {html.escape(st['mark']) or 'нет'} · знак на фильмах: "
             f"{html.escape(st.get('mark_kino') or '') or 'нет'}")
     games = [Btn(text=("✅ " if cur == k else "") + t, callback_data=f"ui:preset:{k}") for k, t in GAME_PRESETS]
@@ -1119,15 +1167,21 @@ def set_view(uid: int, kino: bool = False):
                     [Btn(text="🎥 Для фильмов: лимит, эдит, кадр…", callback_data="ui:set_kino")],
                     [Btn(text="✏️ Изменить ник на видео", callback_data="ui:mark")],
                     [Btn(text="❓ Что здесь что", callback_data="ui:help_set"),
-                     Btn(text="🔧 Все настройки", callback_data="menu:root")], [back("more")])
+                     Btn(text="🔧 Для продвинутых", callback_data="menu:root")], [back()])
 
 
 HELP = ("❓ <b>Как пользоваться</b>\n\n"
-        "📥 <b>Нарезать</b> — пришли ссылку или файл. Готовые клипы встают в очередь.\n"
-        "📋 <b>Очередь</b> — что режется, что и когда выйдет на каналы, пауза и «выложить сейчас».\n"
-        "💵 <b>Деньги</b> — заработок по стримерам, их теги, дубли.\n"
-        "⚙️ <b>Ещё</b> — автопилот стримов, подборки, статистика, настройки, обновление бота.\n\n"
-        "Кнопки пропали — /menu. Что-то зависло — /stop.")
+        "<b>Три способа работать:</b>\n"
+        "🚀 <b>Автопилот</b> — сам режет эфиры стримеров из списка, клипы присылает на проверку.\n"
+        "✂️ <b>Нарезать</b> — пришли ссылку или файл. Можно сразу монтаж или сначала выбрать моменты.\n"
+        "🎞 <b>Подборки</b> — длинное видео 16:9 из лучших клипов недели (⚙️ Ещё → Подборки).\n\n"
+        "<b>Где что:</b>\n"
+        "🏠 Главная — сводка и все разделы.\n"
+        "🗓 Очередь — что режется и когда выйдет: волны 12:00 и 19:00, по 5 роликов на канал.\n"
+        "💵 Деньги — заработок по стримерам.\n"
+        "📤 Публикация — куда выкладывать и расписание волн.\n"
+        "🎨 Настройки — сколько клипов, субтитры, ник на видео.\n\n"
+        "Кнопки внизу пропали — /menu. Что-то зависло — /stop.")
 
 
 async def show(target, view, edit=True):
@@ -1262,13 +1316,13 @@ def queue_view():
     return "\n".join(lines), kb(*rows)
 
 # Постоянные кнопки внизу чата (вместо клавиатуры) — главные действия в одно нажатие.
-QUICK = {"📥 Нарезать": "cut", "📋 Очередь": "queue", "💵 Деньги": "money", "⚙️ Ещё": "more",
+QUICK = {"🏠 Главная": "home", "✂️ Нарезать": "cut", "🗓 Очередь": "queue", "💵 Деньги": "money",
          # старые кнопки — пока у кого-то не обновилась клавиатура
-         "🏠 Меню": "home", "✂️ Нарезать": "cut", "🤖 Автопилот": "auto", "📤 Публикация": "pub",
+         "📥 Нарезать": "cut", "📋 Очередь": "queue", "⚙️ Ещё": "more", "🏠 Меню": "home", "🤖 Автопилот": "auto", "📤 Публикация": "pub",
          "🎞 Подборка": "digest", "📊 Статистика": "stats", "⚙️ Настройки": "set", "🛑 Стоп": "stop"}
 REPLY_KB = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=t) for t in ("📥 Нарезать", "📋 Очередь")],
-              [KeyboardButton(text=t) for t in ("💵 Деньги", "⚙️ Ещё")]],
+    keyboard=[[KeyboardButton(text=t) for t in ("🏠 Главная", "✂️ Нарезать")],
+              [KeyboardButton(text=t) for t in ("🗓 Очередь", "💵 Деньги")]],
     resize_keyboard=True, is_persistent=True, input_field_placeholder="Ссылка или файл — нарежу")
 
 
@@ -1294,7 +1348,8 @@ async def open_screen(m: Message, key: str):
 @router.message(CommandStart())
 async def start_cmd(m: Message):
     AWAIT.pop(m.from_user.id, None)
-    await m.answer("👋 Пришли ссылку или файл — нарежу. Разделы — кнопками внизу.", reply_markup=REPLY_KB)
+    await m.answer("👋 Привет! Я режу игры и фильмы в Shorts и сам выкладываю их волнами.\n"
+                   "Пришли ссылку или видеофайл — начну. Все разделы — на 🏠 Главной.", reply_markup=REPLY_KB)
     await show(m, home_view(), edit=False)
 
 
