@@ -516,7 +516,8 @@ def guest_jobs(uid: int) -> int:
 def _lock_access():
     """ALLOWED_USERS пуст — бот не должен быть открыт всем (он грузит и удаляет ролики на канале).
     Закрепляем за владельцем: сохранённый owner_id, иначе те, кто уже пользовался ботом (их настройки
-    в settings), иначе — первый, кто напишет. Список — в cfg.ALLOWED_USERS, как будто вписан в .env."""
+    в settings). Никого из них нет — бот никому не отвечает делом, пока владелец не впишет ID в .env
+    (первого написавшего владельцем не делаем). Список — в cfg.ALLOWED_USERS, как будто вписан в .env."""
     for name, uid in (load_all().get("_global", {}).get("owner_names") or {}).items():
         if name in cfg.ALLOWED_NAMES:   # владелец, вписанный ником, уже писал боту — знаем его ID
             cfg.ALLOWED_USERS.add(int(uid))
@@ -558,13 +559,14 @@ class AccessMiddleware(BaseMiddleware):
                 return
             STATE["last"], STATE["warned"] = time.time(), False
             return await _run_or_report(handler, event, data)
-        if user and not cfg.ALLOWED_USERS and not cfg.ALLOWED_NAMES:   # бот ещё ни за кем не закреплён — первый написавший владелец
-            cfg.ALLOWED_USERS.add(user.id)
-            _save_owners(cfg.ALLOWED_USERS)
-            log.warning("бот закреплён за первым пользователем %s", user.id)
+        if user and not cfg.ALLOWED_USERS and not cfg.ALLOWED_NAMES:
+            # бот ещё ни за кем не закреплён. Раньше владельцем становился первый написавший — им мог оказаться
+            # кто угодно, кто нашёл бота. Теперь никому не отвечаем делом: владелец вписывает свой ID в .env
+            log.warning("ALLOWED_USERS пуст — %s не пускаю; впиши ID владельца в .env", user.id)
             if isinstance(event, Message):
-                await event.answer(f"🔒 Бот закреплён за тобой (ID <code>{user.id}</code>) — другим он не ответит. "
-                                   "Добавить кого-то: впиши его ID в ALLOWED_USERS в файле .env на ПК.")
+                await event.answer(f"🔒 Бот ещё не настроен. Если это твой бот, впиши свой ID <code>{user.id}</code> "
+                                   "в ALLOWED_USERS в файле .env на ПК и перезапусти бота.")
+            return
         if (cfg.ALLOWED_USERS or cfg.ALLOWED_NAMES) and user and user.id not in cfg.ALLOWED_USERS:
             if isinstance(event, Message):
                 await event.answer(f"⛔ Нет доступа. Ваш ID: <code>{user.id}</code>")
