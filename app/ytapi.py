@@ -111,7 +111,9 @@ def info(chan: str, vids: list[str]) -> dict:
                              "views": int(it.get("statistics", {}).get("viewCount", 0)),
                              "views_raw": (int(v) if (v := it.get("statistics", {}).get("viewCount")) is not None
                                            else None), "dur": float(dur),
-                             "ts": ts, "privacy": it.get("status", {}).get("privacyStatus", "")}
+                             "ts": ts, "privacy": it.get("status", {}).get("privacyStatus", ""),
+                             # где видео нельзя смотреть (блокировка по заявке Content ID): {"blocked": […]} / {"allowed": […]}
+                             "region": it["contentDetails"].get("regionRestriction") or {}}
     return out
 
 
