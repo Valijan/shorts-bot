@@ -5,6 +5,7 @@
 Повторный запуск безопасен: обновит бота и ничего не сломает.
 """
 import io
+import json
 import os
 import re
 import shutil
@@ -28,7 +29,8 @@ def _pick_dir() -> Path:
 
 DIR = _pick_dir()
 OLD = Path.home() / "shorts-bot"   # где бот жил раньше (диск C)
-REPO_ZIP = "https://codeload.github.com/Valijan/shorts-bot/zip/refs/heads/main"
+REPO_ZIP = "https://codeload.github.com/Valijan/shorts-bot/zip/{sha}"
+API = "https://api.github.com/repos/Valijan/shorts-bot"
 FFMPEG_ZIPS = ["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"]
 FONT = "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-{}.ttf"
@@ -42,6 +44,31 @@ def step(t):
 
 def get(url, timeout=600):
     return urllib.request.urlopen(url, timeout=timeout).read()
+
+
+def _api(url: str):
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "shorts-bot"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def is_green(runs: list) -> bool:
+    """Как в app/selfupdate.py: все проверки завершены, ни одна не упала и хотя бы одна успешна."""
+    return bool(runs) and all(r.get("status") == "completed" and r.get("conclusion") in ("success", "skipped", "neutral")
+                              for r in runs) and any(r.get("conclusion") == "success" for r in runs)
+
+
+def green_sha() -> str:
+    """Свежий коммит main, у которого прошли проверки GitHub. Ставим только его, как и автообновление."""
+    try:
+        for c in _api(f"{API}/commits?sha=main&per_page=10"):
+            if is_green(_api(f"{API}/commits/{c['sha']}/check-runs").get("check_runs", [])):
+                return c["sha"]
+    except Exception as e:
+        raise RuntimeError(f"не удалось проверить версию бота на GitHub ({e}). Проверь интернет и запусти "
+                           "установку ещё раз чуть позже") from None
+    raise RuntimeError("у свежих версий бота проверки ещё идут или не прошли — непроверенный код не ставлю. "
+                       "Запусти установку ещё раз минут через 10")
 
 
 def _stop_old_bot(old: Path):
@@ -88,13 +115,17 @@ def main():
     _migrate()
     DIR.mkdir(parents=True, exist_ok=True)
     step("Скачиваю бота с GitHub…")
-    with zipfile.ZipFile(io.BytesIO(get(REPO_ZIP))) as z:
+    sha = green_sha()
+    print("версия", sha[:7], "(проверки прошли)")
+    with zipfile.ZipFile(io.BytesIO(get(REPO_ZIP.format(sha=sha)))) as z:
         top = z.namelist()[0].split("/")[0]
         for name in z.namelist():
             rel = name[len(top) + 1:]
             if not rel or rel.split("/")[0] in KEEP:
                 continue
-            dst = DIR / rel
+            dst = (DIR / rel).resolve()
+            if not dst.is_relative_to(DIR.resolve()):   # «../» в архиве не должен писать за пределы папки бота
+                continue
             if name.endswith("/"):
                 dst.mkdir(parents=True, exist_ok=True)
             else:

@@ -47,13 +47,18 @@ def _get(url: str):
         return json.loads(r.read())
 
 
+def is_green(runs: list) -> bool:
+    """Проверки коммита прошли: все завершены, ни одна не упала и хотя бы одна успешна
+    (коммит, где все проверки «пропущены», проверенным не считается)."""
+    return bool(runs) and all(r.get("status") == "completed" and r.get("conclusion") in ("success", "skipped", "neutral")
+                              for r in runs) and any(r.get("conclusion") == "success" for r in runs)
+
+
 def green_sha() -> str:
     """Свежий коммит main, у которого проверки GitHub (тесты) прошли. Ставим только его:
     сломанный или непроверенный код до домашнего ПК не доезжает."""
     for c in _get(f"{API}/commits?sha=main&per_page=10"):
-        runs = _get(f"{API}/commits/{c['sha']}/check-runs").get("check_runs", [])
-        if runs and all(r["status"] == "completed" and r["conclusion"] in ("success", "skipped", "neutral")
-                        for r in runs):
+        if is_green(_get(f"{API}/commits/{c['sha']}/check-runs").get("check_runs", [])):
             return c["sha"]
     return ""
 

@@ -31,6 +31,46 @@ CALLBACKS = ("sel:", "go:", "more:", "top:", "end:", "lowq:", "menu:", "set:", "
 SESSION_CALLBACKS = ("sel:", "go:", "more:", "top:", "end:")
 MAX_JOBS = 3   # сколько его видео может ждать в очереди одновременно
 
+# сайты, ссылки на которые гостю можно присылать (и их поддомены: m.youtube.com, vt.tiktok.com…).
+# Другие адреса — в том числе адреса домашней сети (192.168.…, router.local) — бот гостю не открывает.
+GUEST_SITES = ("youtube.com", "youtu.be", "tiktok.com", "instagram.com", "vk.com", "vk.ru", "vkvideo.ru",
+               "rutube.ru", "twitch.tv", "ok.ru", "dailymotion.com", "vimeo.com", "x.com", "twitter.com",
+               "facebook.com", "fb.watch", "kick.com")
+SITES_TEXT = ("🔒 Гостю можно присылать ссылки только с видеосайтов: YouTube, TikTok, Instagram, VK, Rutube, "
+              "Twitch, OK, Dailymotion, Vimeo, X, Facebook, Kick. Или пришли видео файлом.")
+
+
+def url_allowed(url: str) -> bool:
+    """Ссылка гостя ведёт на разрешённый видеосайт: http/https, без порта и логина в адресе."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit((url or "").strip())
+        port = u.port
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    if u.scheme not in ("http", "https") or port is not None or not host:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", u.netloc):   # логин, «\\», %, пробелы, не-ASCII в адресе сайта
+        return False
+    return any(host == s or host.endswith("." + s) for s in GUEST_SITES)
+
+
+def bad_urls(urls) -> list[str]:
+    """Ссылки гостя, которые бот не откроет."""
+    return [u for u in urls if not url_allowed(u)]
+
+
+# гостю yt-dlp работает только экстракторами сайтов, без «общего» загрузчика: иначе переадресация
+# с разрешённого сайта (vk.com/away.php?to=…) увела бы бота на любой адрес, в том числе домашней сети
+YTDL_GUEST_OPTS = {"allowed_extractors": ["default", "-generic"]}
+
+
+def take_for_guest(urls: list, busy: int) -> tuple[list, list]:
+    """Пачка ссылок гостя: сколько поставить в очередь при уже занятых busy местах из MAX_JOBS."""
+    room = max(0, MAX_JOBS - busy)
+    return list(urls[:room]), list(urls[room:])
+
 HELP = ("✂️ <b>Нарезка видео в Shorts</b>\n\n"
         "Пришли видеофайл или ссылку на видео (YouTube и др.) — я найду яркие моменты и пришлю готовые "
         "клипы сюда. Выкладывать никуда не буду.\n\n"

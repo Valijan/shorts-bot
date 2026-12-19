@@ -610,6 +610,10 @@ async def _guest_gate(event) -> bool:
             if job.get("uid") not in (None, uid):
                 await event.answer("🔒 Это не твоя ссылка.", show_alert=True)
                 return False
+            if (event.data or "").startswith("lowq:go:") and guest_jobs(uid) >= guest.MAX_JOBS:
+                await event.answer(f"⏳ У тебя уже {guest.MAX_JOBS} видео в работе — нажми, когда они нарежутся.",
+                                   show_alert=True)
+                return False
         return True
     if not isinstance(event, Message):
         return False
@@ -618,6 +622,12 @@ async def _guest_gate(event) -> bool:
     doc_video = bool(m.document and (m.document.mime_type or "").startswith("video"))
     verdict = guest.message_verdict(text, bool(m.video or m.video_note or doc_video),
                                     bool(m.text and URL_RE.search(m.text)), bool(KEY_RE.search(text)))
+    bad = guest.bad_urls([fix_url(u) for u in URL_RE.findall(m.text or "")])   # качаются только ссылки из текста
+    if bad:   # адрес домашней сети или неизвестный сайт — не открываем вовсе
+        await m.answer(guest.SITES_TEXT + "\n\nНе подходит: " +
+                       ", ".join(f"<code>{html.escape(u[:80])}</code>" for u in bad[:3]),
+                       disable_web_page_preview=True)
+        return False
     if verdict == "help":
         await m.answer(guest.HELP)
         return False
@@ -3564,12 +3574,17 @@ async def on_many_links(m: Message, urls: list[str]):
     lines = (m.text or "").splitlines()
     common = parse_overrides(" ".join(ln for ln in lines if not URL_RE.search(ln)))   # общая подпись
     tp = testrun.take(m.from_user.id)   # была /test — проба только для первого видео пачки
-    added, skipped = [], []
+    added, skipped, over_limit = [], [], []
+    vids = []
     for url in urls:
         src = live.parse_source(url)
         if src and (src["platform"] == "twitch" or "/live/" in url):
             skipped.append(url)
-            continue
+        else:
+            vids.append(url)
+    if is_guest(m.from_user.id):   # гостю — не больше, чем осталось до лимита очереди
+        vids, over_limit = guest.take_for_guest(vids, guest_jobs(m.from_user.id))
+    for url in vids:
         line = next((ln for ln in lines if url in ln), "")
         over = {**common, **parse_overrides(line)}
         if tp:
@@ -3587,6 +3602,9 @@ async def on_many_links(m: Message, urls: list[str]):
             "определяю сам, клипы раскладываю по своим каналам. Ход работы — 📋 Очередь (/queue).")
     if skipped:
         text += f"\n🔴 Эфиры пропустил ({len(skipped)}): живой режим запускай отдельной ссылкой."
+    if over_limit:
+        text += (f"\n⏳ Ещё {len(over_limit)} не поставил: у тебя может быть не больше {guest.MAX_JOBS} видео "
+                 "в работе. Пришли их, когда эти нарежутся.")
     await m.answer(text)
 
 
@@ -3616,13 +3634,13 @@ async def on_link(m: Message, bot: Bot):
         return None if guest_user else await start_live(m, bot, src)
     # проверки ссылки через YouTube идут до полуминуты — сразу отвечаем, чтобы бот не «молчал»
     status = await m.answer("🔎 Смотрю ссылку…")
-    if src and src["platform"] == "youtube":
+    if src and src["platform"] == "youtube" and not guest_user:   # гостю эфиры не режем, а с куками владельца не ходим
         _, yst = await _lookup(live.yt_resolve, url, (None, "timeout"))
         if yst in ("live", "upcoming"):
             await status.edit_text(live_msg)
-            return None if guest_user or over.get("test") else await start_live(m, bot, src)
+            return None if over.get("test") else await start_live(m, bot, src)
     job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over, "uid": uid}
-    best = await _lookup(best_quality, url, 0)
+    best = await _lookup(best_quality_guest if guest_user else best_quality, url, 0)
     if best and best < 700:   # проверка ДО скачивания: не тратим время на мыльный исходник
         key = uuid.uuid4().hex[:10]
         PENDING_LOWQ[key] = job
@@ -3673,13 +3691,16 @@ def _save_lowq():
 PENDING_LOWQ: dict[str, dict] = _load_lowq()   # ссылки, ждущие ответа «качать в низком качестве?»
 
 
-def best_quality(url: str) -> int:
-    """Лучшее качество по ссылке в «p», как пишет YouTube (широкий 1280×536 — это 720p). 0 — не узнали."""
+def best_quality(url: str, for_guest: bool = False) -> int:
+    """Лучшее качество по ссылке в «p», как пишет YouTube (широкий 1280×536 — это 720p). 0 — не узнали.
+    for_guest — ссылка гостя: без куков владельца и без «общего» загрузчика."""
     try:
         from yt_dlp import YoutubeDL
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
                 "socket_timeout": 15}
-        if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
+        if for_guest:
+            opts.update(guest.YTDL_GUEST_OPTS)
+        elif cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
             opts["cookiefile"] = cfg.YTDLP_COOKIES
         with YoutubeDL(opts) as y:
             info = y.extract_info(url, download=False) or {}
@@ -3693,6 +3714,10 @@ def best_quality(url: str) -> int:
     except Exception as e:   # не смогли проверить — не мешаем, качаем как обычно
         log.info("quality check skipped: %s", e)
         return 0
+
+
+def best_quality_guest(url: str) -> int:
+    return best_quality(url, for_guest=True)
 
 
 @router.callback_query(F.data.startswith("lowq:"))
@@ -3932,7 +3957,8 @@ def _host(url: str) -> str:
     return (urlparse(url).hostname or "").lower().removeprefix("www.").removeprefix("m.")
 
 
-def ytdl(url: str, outdir: Path, progress=None) -> Path:
+def ytdl(url: str, outdir: Path, progress=None, for_guest: bool = False) -> Path:
+    """for_guest — ссылка гостя: качаем без куков владельца и без «общего» загрузчика."""
     url = fix_url(url)
     from yt_dlp import YoutubeDL
 
@@ -3967,15 +3993,18 @@ def ytdl(url: str, outdir: Path, progress=None) -> Path:
     if any(host == h or host.endswith("." + h) for h in CHUNKED_HOSTS):
         # качаем кусками по 10 МБ: если сервер замер, заново запрашивается только этот кусок
         opts["http_chunk_size"] = 10 << 20
-    if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
+    if for_guest:
+        opts.update(guest.YTDL_GUEST_OPTS)
+    elif cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
     try:
         with YoutubeDL(opts) as y:
             info = y.extract_info(url, download=False)
             if info and (info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming")):
                 # иначе yt-dlp будет «скачивать» стрим часами, пока он не закончится
-                raise RuntimeError("Это прямой эфир, а не готовое видео. Включи живой режим: "
-                                   "/live и эту ссылку (или ник канала) — клипы пойдут по ходу стрима.")
+                raise RuntimeError("Это прямой эфир, а не готовое видео. " + (
+                    "Пришли ссылку на запись или файл." if for_guest else
+                    "Включи живой режим: /live и эту ссылку (или ник канала) — клипы пойдут по ходу стрима."))
             if progress:
                 progress("⬇️ Скачиваю видео… 0%")
             if info and info.get("title"):   # по названию ИИ узнаёт фильм для подписи нарезки
@@ -4025,8 +4054,8 @@ def src_key(url: str) -> str:
 
 async def _fetch_url(job: dict, workdir: Path, progress, set_status, cache_keys: list) -> Path:
     """Скачать по ссылке — или взять уже скачанное из кэша (перерезка, та же ссылка ещё раз)."""
-    if not srccache.on():
-        return await asyncio.to_thread(ytdl, job["url"], workdir, progress)
+    if not srccache.on() or is_guest(job.get("uid")):   # гость: без кэша владельца и без его куков
+        return await asyncio.to_thread(ytdl, job["url"], workdir, progress, is_guest(job.get("uid")))
     ck = src_key(job["url"])
     srccache.IN_USE.add(ck)
     cache_keys.append(ck)
