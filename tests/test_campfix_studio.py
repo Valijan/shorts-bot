@@ -123,3 +123,24 @@ def test_wrong_channel_fails_all_with_reason(monkeypatch, tmp_path):
 
     page = P("")
     assert "не тот канал" in ytupload._studio_channel(page, "game")
+
+
+def test_studio_error_page_means_missing(clock):
+    class P(Page):
+        reloads = 0
+
+        def reload(self, **k):
+            self.reloads += 1
+
+    page = clock["page"] = P(f"{ytupload.STUDIO}/video/v1/edit", app=True, body="Произошла ошибка")
+    with pytest.raises(ytupload.StudioMissing, match="удалён или выложен на другой канал"):
+        ytupload._wait_editor(page, "v1", "game")
+    assert page.reloads == 1
+
+
+def test_skip_ids_deleted_and_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(ytupload.cfg, "DATA_DIR", tmp_path)
+    (tmp_path / "deleted.jsonl").write_text('{"id": "d1"}\nмусор\n', encoding="utf-8")
+    ytupload._skip_add("m1", "нет на канале")
+    ytupload._skip_add("m2", "удалён")
+    assert ytupload.campfix_skip_ids() == {"d1", "m1", "m2"}

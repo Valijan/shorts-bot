@@ -563,6 +563,7 @@ def set_campaign_tags(video_ids: list[str], add: str, remove: list[str], chan: s
         for k in ("done", "skipped"):
             out[k] += r[k]
         out["failed"].update(r["failed"])
+        out["missing"] = r.get("missing", {})
         out["shot"] = r.get("shot")
     return out
 
@@ -624,13 +625,62 @@ def _studio_channel(page, chan: str) -> str:
     return ""
 
 
+STUDIO_ERR_RE = re.compile(r"Произошла ошибка|Something went wrong|Oops", re.I)
+
+
+class StudioMissing(RuntimeError):
+    """Studio канала не открывает ролик: удалён или не на этом канале. Повторять бессмысленно."""
+
+
+def _skip_file() -> Path:
+    return cfg.DATA_DIR / "campfix-skip.json"
+
+
+def campfix_skip_ids() -> set[str]:
+    """Ролики, которые автоисправление больше не трогает: удалённые ботом (deleted.jsonl) и те, что
+    Studio канала не открыла («Произошла ошибка» дважды)."""
+    out = set()
+    try:
+        for ln in (cfg.DATA_DIR / "deleted.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                out.add(json.loads(ln)["id"])
+            except (ValueError, KeyError, TypeError):
+                pass
+    except OSError:
+        pass
+    try:
+        out |= set(json.loads(_skip_file().read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def _skip_add(vid: str, why: str):
+    try:
+        cur = json.loads(_skip_file().read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    cur[vid] = {"ts": time.time(), "why": why[:150]}
+    _skip_file().write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _studio_error(page) -> bool:
+    """Studio показала свою страницу ошибки («Произошла ошибка») вместо редактора."""
+    try:
+        return bool(STUDIO_ERR_RE.search(page.locator("body").inner_text(timeout=3000)))
+    except Exception:
+        return False
+
+
 def _wait_editor(page, vid: str, chan: str, wait_s: int = 60):
     """Дождаться полей названия и описания на странице ролика. Вместо слепого ожидания — смотрим, что
     случилось: слетел вход, просят подтвердить личность, Studio увела со страницы ролика (его нет на
     этом канале или он удалён), всплывашка закрыла страницу (жмём Esc). Вернуть (поле описания, поле
     названия) или RuntimeError с понятной причиной."""
     name = _chan(chan)["name"]
-    t0, last_esc, n = time.time(), time.time(), 0
+    t0, last_esc, n, reloaded = time.time(), time.time(), 0, False
     while time.time() - t0 < wait_s:
         if not _logged_in(page):
             raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {name}» в меню публикации")
@@ -647,6 +697,15 @@ def _wait_editor(page, vid: str, chan: str, wait_s: int = 60):
         n += 1
         if n % 5 == 0 and _verify_visible(page):
             raise RuntimeError(f"Google просит подтвердить личность для «{name}» — нажми «Войти: {name}»")
+        if n % 5 == 0 and _studio_error(page):
+            if reloaded:   # ошибка и после перезагрузки — Studio этого канала ролик не откроет
+                raise StudioMissing(f"Studio канала «{name}» не открывает ролик («Произошла ошибка»): "
+                                    "он удалён или выложен на другой канал")
+            reloaded = True
+            try:
+                page.reload(wait_until="domcontentloaded")
+            except Exception:
+                pass
         if time.time() - last_esc > 10:   # окно «Что нового»/подсказка поверх страницы
             try:
                 page.keyboard.press("Escape")
@@ -662,9 +721,10 @@ def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str],
                               progress=None, nick: str = "", line: str = "") -> dict:
     """Привести уже выложенные видео к одной кампании: теги этого стримера — в название и описание,
     теги ДРУГИХ стримеров — убрать (чужие теги на видео = нарушение условий обоих).
-    {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}, 'shot': скрин первого сбоя или None}"""
+    {'done': [...], 'skipped': [...] уже так, 'failed': {id: причина}, 'missing': {id: причина} — Studio
+    канала их не открывает (удалены/чужие, больше не трогаем), 'shot': скрин первого сбоя или None}"""
     from playwright.sync_api import sync_playwright
-    out = {"done": [], "skipped": [], "failed": {}, "shot": None}
+    out = {"done": [], "skipped": [], "failed": {}, "missing": {}, "shot": None}
     words = add.split()
     TB, DB = TAG_TB, TAG_DB
     with sync_playwright() as p:
@@ -711,6 +771,16 @@ def _set_campaign_tags_studio(video_ids: list[str], add: str, remove: list[str],
                     if (nick and nick.lower() not in got) or (line and line.lower() not in got):
                         raise RuntimeError("после сохранения нет ника или обязательной строки")
                     out["done"].append(vid)
+                except StudioMissing as e:
+                    why = str(e)
+                    try:
+                        if public_gone(vid, tries=1, pause=0):
+                            why = "ролик удалён с YouTube"
+                    except Exception:
+                        pass
+                    out["missing"][vid] = why[:150]
+                    _skip_add(vid, why)
+                    log.info("campfix %s: %s — больше не трогаю", vid, why)
                 except Exception as e:
                     out["failed"][vid] = _short_err(e)
                     log.warning("campfix %s: %s", vid, str(e)[:300])

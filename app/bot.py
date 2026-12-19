@@ -1338,6 +1338,8 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
     """Игровые Shorts для /campfix: весь список канала + ролики из журнала публикаций за N дней.
     [{id, title, views, pub (время выкладки из журнала или 0), dup}], ошибка списка канала."""
     chan, err = _channel_shorts_list()
+    skip = ytupload.campfix_skip_ids()   # удалённые ботом и те, что Studio канала не открывает
+    chan = [x for x in chan if x["id"] not in skip]
     by_title: dict[str, list[str]] = {}
     for x in chan:
         by_title.setdefault(_tnorm(x["title"]), []).append(x["id"])
@@ -1358,6 +1360,8 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
         # старые записи хранили ссылку на канал вместо видео — берём ВСЕ копии с таким названием
         ids = [m.group(1)] if m else by_title.get(_tnorm(t), [])
         for vid in ids:
+            if vid in skip:
+                continue
             ts = x.get("pub") or x.get("ts") or 0
             it = items.get(vid)
             if it is None:
@@ -1665,6 +1669,9 @@ async def _campfix_apply(c: CallbackQuery, uid: int, d: dict, sel: list[dict]):
             + (f"Уже были в порядке: {len(res['skipped'])}\n" if res["skipped"] else "")
             + (f"Не получилось: {len(res['failed'])}\n" if res["failed"] else "")
             + f"\nВ названии и описании теперь {html.escape(d['tags'])}, чужих тегов нет.")
+    if res.get("missing"):
+        text += ("\n\n🗑 Нет на канале, больше не трогаю:\n"
+                 + "\n".join(f"• {html.escape(title.get(k, k)[:40])}: {html.escape(v)}" for k, v in res["missing"].items()))
     if res["failed"]:
         text += "\n\n❌ Не получилось:\n" + "\n".join(f"• {html.escape(title.get(k, k)[:40])}: {html.escape(v)}"
                                                       for k, v in res["failed"].items())
@@ -2138,6 +2145,8 @@ async def campfix_auto(bot: Bot):
                                                   r["others"], "game", None, r["fix_nick"], r["line"])
                     _campfix_write(cid, sel, res)
                     line = f"• {html.escape(camp['name'])}: исправил {len(res['done'])} из {len(sel)}"
+                    if res.get("missing"):
+                        line += f", {len(res['missing'])} нет на канале (удалены) — больше не трогаю"
                     if res["failed"]:
                         line += f", не вышло {len(res['failed'])} ({html.escape(next(iter(res['failed'].values()))[:80])})"
                     out.append(line)
