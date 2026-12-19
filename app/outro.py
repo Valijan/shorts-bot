@@ -13,7 +13,8 @@ import subprocess
 from pathlib import Path
 
 from . import enc as encmod
-from . import delogo, fx, media, reframe
+from . import config as cfg
+from . import delogo, fx, media, reframe, store
 
 log = logging.getLogger(__name__)
 
@@ -80,10 +81,29 @@ def fetch_ref(key: str) -> Path | None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+USED = cfg.DATA_DIR / "music_used.json"   # имена последних треков эдита, новые в конце
+NO_REPEAT = 10                            # трек не повторяется чаще раза в столько роликов
+
+
+def recent() -> list:
+    return list(store.read_json(USED, []) or [])[-NO_REPEAT:]
+
+
+def remember(track: Path):
+    store.update_json(USED, lambda v: (list(v or []) + [track.name])[-NO_REPEAT * 3:], [])
+
+
+def by_freshness(names: list) -> list:
+    """Сначала треки, которых не было в последних роликах; среди звучавших — давние раньше свежих."""
+    rec = recent()
+    random.shuffle(names)
+    return sorted(names, key=lambda n: (rec.index(n) + 1) if n in rec else 0)
+
+
 def ref_track(mood: str) -> Path | None:
     """Трек референса под настроение сцены. Не скачался — None (дальше обычные папки музыки)."""
     keys = list(REF_BY_MOOD.get(mood) or REF_BY_MOOD["drama"])
-    random.shuffle(keys)
+    keys = [k[:-4] for k in by_freshness([f"{k}.mp3" for k in keys])]
     for k in keys:
         try:
             f = fetch_ref(k)
@@ -120,6 +140,10 @@ def plan_music(mood: str = "", track: Path | None = None) -> tuple[Path | None, 
     if not track:
         return None, 0.0, 2.0
     try:
+        remember(track)
+    except Exception as e:
+        log.warning("история треков: %s", e)
+    try:
         hot = hot_start(track) if track.parent.resolve() == REF_DIR.resolve() else 0.0
     except Exception:
         hot = 0.0
@@ -139,7 +163,10 @@ def _edit_track() -> Path | None:
     files = fx.mood_files("edit") if EDIT_DIR.is_dir() else []
     if not files:
         files = [f for m in ("tension", "action", "drama") for f in fx.mood_files(m)]
-    return random.choice(files).resolve() if files else None
+    if not files:
+        return None
+    first = by_freshness([f.name for f in files])[0]
+    return next(f for f in files if f.name == first).resolve()
 
 
 def beat_info(track: Path, start: float = 0.0) -> tuple[float, float]:
