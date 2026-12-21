@@ -145,13 +145,25 @@ def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
 _fast_off = False   # быструю модель шлюз не знает — до перезапуска всё идёт на основную
 
 
-def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
+def llm(blocks, max_tokens: int = 4000, tier: str = "smart", prefer: str = "") -> str:
     """Запрос к ИИ. blocks — строка или список блоков в формате Claude
     ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}}).
     tier="fast" — простая задача (заголовок, перевод, тип видео): дешёвая CLAUDE_MODEL_FAST, при ошибке — основная."""
-    global _fast_off
+    global _fast_off, _gem_off_until
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
+    if prefer == "gemini" and cfg.GEMINI_API_KEY and time.time() >= _gem_off_until:
+        # задача, где основной — Gemini (истории из стрима): упал — тот же запрос в Claude-посредник
+        try:
+            return _gemini(blocks, max_tokens)
+        except Exception as e:
+            if "Gemini 429" in str(e):
+                _gem_off_until = time.time() + GEM_COOLDOWN
+            if not cfg.ANTHROPIC_API_KEY:
+                raise
+            log.warning("gemini: %s — запрос ушёл в Claude (%s)", str(e)[:200],
+                        cfg.ANTHROPIC_BASE_URL or "anthropic")
+            return _anthropic(blocks, max_tokens)
     if cfg.ANTHROPIC_API_KEY and tier == "fast" and cfg.CLAUDE_MODEL_FAST and not _fast_off \
             and cfg.CLAUDE_MODEL_FAST != cfg.CLAUDE_MODEL:
         try:
@@ -168,7 +180,6 @@ def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
                 raise
             log.warning("claude (%s): %s — запрос ушёл в Gemini", cfg.ANTHROPIC_BASE_URL or "anthropic", str(e)[:200])
     if cfg.GEMINI_API_KEY:
-        global _gem_off_until
         if time.time() < _gem_off_until:   # лимит исчерпан — не ждём минутами, сразу работаем без ИИ
             raise RuntimeError("Gemini 429: лимит исчерпан, ИИ на паузе")
         try:

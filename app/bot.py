@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
+from . import ai, backfill, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, stories, ytupload, ytvod, outro
 from . import testrun
 from . import rights
 from . import config as cfg
@@ -2950,6 +2950,206 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
                      "mood": info.get("mood")})
 
 
+# ---------- 📜 Истории из записи стрима (openspec stream-stories) ----------
+
+STORY_ASK: dict = {}     # токен кнопки → исходное сообщение со ссылкой
+STORY_RUN = {"run": None}
+
+
+@router.callback_query(F.data.startswith("stv:"))
+async def on_story_ask(c: CallbackQuery, bot: Bot):
+    _, act, tok = c.data.split(":", 2)
+    m = STORY_ASK.pop(tok, None)
+    await c.answer()
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if not m:
+        return await c.message.answer("Кнопка устарела — пришли ссылку ещё раз.")
+    if act == "cut":
+        return await on_link(m, bot, skip_stories=True)
+    url = fix_url(URL_RE.findall(m.text)[0])
+    await start_stories(bot, c.message.chat.id, c.from_user.id, url)
+
+
+@router.message(Command("stories"))
+async def stories_cmd(m: Message, command: CommandObject, bot: Bot):
+    arg = (command.args or "").strip()
+    if arg.lower() in ("stop", "стоп"):
+        run = STORY_RUN["run"]
+        if run and run.is_alive():
+            run.stop()
+            return await m.answer("⏹ Разбор историй остановлен. Расшифровка сохранена — повтор продолжит с места.")
+        return await m.answer("Разбор историй и так не идёт.")
+    urls = URL_RE.findall(arg)
+    if not urls:
+        return await m.answer("📜 <b>Истории</b>: <code>/stories ссылка-на-запись-стрима</code> (Twitch или YouTube).\n"
+                              "Бот найдёт законченные сюжеты и пришлёт план с ✅/❌. Остановить: /stories stop")
+    await start_stories(bot, m.chat.id, m.from_user.id, fix_url(urls[0]))
+
+
+async def start_stories(bot: Bot, chat: int, uid: int, url: str):
+    run = STORY_RUN["run"]
+    if run and run.is_alive():
+        return await bot.send_message(chat, "Уже разбираю другой стрим:\n\n" + run.status()
+                                      + "\n\nОстановить: /stories stop")
+    msg = await bot.send_message(chat, "📜 Смотрю запись…")
+    try:
+        info = await asyncio.to_thread(stories.vod_info, url)
+    except Exception as e:
+        return await msg.edit_text(f"❌ Не открыл запись: {html.escape(str(e)[:200])}")
+    if info["is_live"] or info["dur"] < 300:
+        return await msg.edit_text("Это идёт эфир или слишком короткая запись. Для эфира — живой режим (/live).")
+    rid = stories.run_id_for(url)
+    st = stories.load(rid)
+    if not st or st.get("url") != url:
+        st = stories.new_state(url, info, stories.camp_for(get_camps(uid), info["uploader"]))
+    st.update(chat=chat, uid=uid)
+    stories.save(rid, st)
+    loop = asyncio.get_running_loop()
+
+    def on_plan(k):
+        fire(_story_plan(bot, rid, k), loop)
+
+    def on_event(text):
+        fire(bot.send_message(chat, text), loop)
+
+    run = stories.StoryRun(rid, st, on_plan, on_event)
+    STORY_RUN["run"] = run
+    run.start()
+    await msg.edit_text(run.status(), reply_markup=_story_dash_kb(run))
+    try:
+        await bot.pin_chat_message(chat, msg.message_id, disable_notification=True)
+    except Exception:
+        pass
+    asyncio.create_task(_story_dash(bot, chat, run, msg.message_id))
+
+
+def _story_dash_kb(run) -> InlineKeyboardMarkup:
+    p = "▶️ Продолжить" if run.pause_ev.is_set() else "⏸ Пауза"
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=p, callback_data="std:pause"),
+        InlineKeyboardButton(text="✖ Отменить", callback_data="std:stop")]])
+
+
+async def _story_dash(bot: Bot, chat: int, run, mid: int):
+    last = ""
+    while run.is_alive():
+        text = run.status()
+        if text != last:
+            try:
+                await bot.edit_message_text(text, chat_id=chat, message_id=mid, reply_markup=_story_dash_kb(run))
+                last = text
+            except TelegramBadRequest as e:
+                if "not found" in str(e).lower():
+                    break
+            except Exception as e:
+                log.warning("stories dash: %s", type(e).__name__)
+        await asyncio.sleep(cfg.LIVE_DASH_EVERY)
+    try:
+        await bot.edit_message_text(run.status() + "\n\n⏹ Разбор закончен.", chat_id=chat, message_id=mid)
+        await bot.unpin_chat_message(chat, message_id=mid)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("std:"))
+async def on_story_dash(c: CallbackQuery):
+    run = STORY_RUN["run"]
+    if not run or not run.is_alive():
+        await c.answer("Разбор уже закончился")
+        return await c.message.edit_reply_markup(reply_markup=None)
+    if c.data == "std:pause":
+        await c.answer("⏸ Пауза" if run.toggle_pause() else "▶️ Продолжаю")
+    else:
+        run.stop()
+        await c.answer("⏹ Остановил")
+    try:
+        await c.message.edit_text(run.status(), reply_markup=_story_dash_kb(run))
+    except TelegramBadRequest:
+        pass
+
+
+def _story_plan_kb(rid: str, k: int, st: dict) -> InlineKeyboardMarkup | None:
+    ch = st["chunks"][k]
+    if not ch.get("stories") or ch.get("sent"):
+        return None
+    rows, row = [], []
+    for i, s in enumerate(ch["stories"]):
+        row.append(InlineKeyboardButton(text=f"{'✅' if s.get('on') else '❌'} {i + 1}",
+                                        callback_data=f"stp:t:{rid}:{k}:{i}"))
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    n = sum(1 for s in ch["stories"] if s.get("on"))
+    rows.append([InlineKeyboardButton(text=f"🎬 Монтировать выбранные ({n})", callback_data=f"stp:go:{rid}:{k}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _story_plan(bot: Bot, rid: str, k: int):
+    st = stories.load(rid)
+    if not st:
+        return
+    m = await bot.send_message(st["chat"], stories.plan_text(st, k), reply_markup=_story_plan_kb(rid, k, st))
+    st["chunks"][k]["msg"] = m.message_id
+    stories.save(rid, st)
+
+
+@router.callback_query(F.data.startswith("stp:"))
+async def on_story_plan(c: CallbackQuery, bot: Bot):
+    parts = c.data.split(":")
+    act, rid, k = parts[1], parts[2], int(parts[3])
+    st = stories.load(rid)
+    if not st:
+        return await c.answer("План устарел", show_alert=True)
+    ch = st["chunks"][k]
+    if ch.get("sent"):
+        return await c.answer("Уже на монтаже")
+    if act == "t":
+        s = ch["stories"][int(parts[4])]
+        s["on"] = not s.get("on")
+        stories.save(rid, st)
+        await c.answer()
+    else:
+        chosen = [s for s in ch["stories"] if s.get("on")]
+        if not chosen:
+            return await c.answer("Ничего не выбрано", show_alert=True)
+        ch["sent"] = True
+        stories.save(rid, st)
+        await c.answer(f"🎬 На монтаж: {len(chosen)}")
+        asyncio.create_task(_story_grab(bot, st, chosen))
+    try:
+        await c.message.edit_text(stories.plan_text(st, k), reply_markup=_story_plan_kb(rid, k, st))
+    except TelegramBadRequest:
+        pass
+
+
+async def _story_grab(bot: Bot, st: dict, chosen: list[dict]):
+    """Одобренные истории: качаем только их отрезки видео и ставим в очередь монтажа целиком, с заголовком."""
+    chat, uid, key = st["chat"], st["uid"], st["key"]
+    for s in chosen:
+        workdir = cfg.DATA_DIR / "jobs" / uuid.uuid4().hex[:10]
+        workdir.mkdir(parents=True, exist_ok=True)
+        src = workdir / "source.mp4"
+        if key.startswith("tw:"):
+            ok = await asyncio.to_thread(backfill.grab, key[3:], s["start"], s["end"], src)
+        else:
+            ok = await asyncio.to_thread(ytvod.grab, key[3:], s["start"], s["end"], src)
+        if not ok:
+            shutil.rmtree(workdir, ignore_errors=True)
+            await bot.send_message(chat, f"⚠️ Не скачался отрезок «{html.escape(s['title'])}» — пропускаю.")
+            continue
+        stories.add_used(key, s["start"], s["end"])
+        status = await bot.send_message(chat, f"📜 «{html.escape(s['title'])}» — в очереди на монтаж…",
+                                        disable_notification=True)
+        await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
+                         "status_id": status.message_id, "channel": f"Twitch {st.get('nick') or ''}".strip(),
+                         "live_key": "night", "story_title": s["title"]})
+
+
 # ---------- Публикация на YouTube (через браузер на ПК) ----------
 
 OUTBOX = cfg.DATA_DIR / "outbox"
@@ -3705,12 +3905,22 @@ async def on_many_links(m: Message, urls: list[str]):
 
 
 @router.message(F.text.regexp(URL_RE, mode=RegexpMode.SEARCH))   # «фильм 3 https://…», «/film https://…»
-async def on_link(m: Message, bot: Bot):
+async def on_link(m: Message, bot: Bot, skip_stories: bool = False):
     urls = list(dict.fromkeys(fix_url(u) for u in URL_RE.findall(m.text)))
     if len(urls) > 1:
         return await on_many_links(m, urls)
     url = urls[0]
     uid, guest_user = m.from_user.id, is_guest(m.from_user.id)
+    if not skip_stories and not guest_user and stories.is_vod(url):   # запись прошедшего стрима
+        tok = uuid.uuid4().hex[:8]
+        STORY_ASK[tok] = m
+        return await m.answer(
+            "📼 Это запись прошедшего стрима. Как резать?\n"
+            "📜 <b>Истории</b> — бот сам найдёт законченные сюжеты и пришлёт план с ✅/❌.\n"
+            "✂️ <b>Обычная нарезка</b> — как раньше, всё видео целиком.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="📜 Истории", callback_data=f"stv:go:{tok}"),
+                InlineKeyboardButton(text="✂️ Обычная нарезка", callback_data=f"stv:cut:{tok}")]]))
     log.info("ссылка от %s%s: %s", uid, " (гость)" if guest_user else "", url[:80])
     src = live.parse_source(url)
     live_msg = "🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл." if guest_user \
@@ -4592,6 +4802,8 @@ async def worker(bot: Bot):
                     name = job["channel"].split(" ", 1)[-1]
                     c["text"] = f"{md['emoji']} {md['label']} · {name}" if md.get("kind") else f"🔴 Эфир {job['channel']}"
                     c["mood"] = md
+                    if job.get("story_title"):   # история из записи: заголовок-крючок уже придуман
+                        c["title"] = c["text"] = job["story_title"]
                 await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                         on_clip_factory(st, A), cancelled)
                 try:   # сам клип — уже сообщение в чате; «✅ готов» на каждый клип только засоряет
