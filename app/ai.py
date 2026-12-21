@@ -900,6 +900,16 @@ def pack_fix(p: dict) -> dict:
     return p
 
 
+def fit_tags(tags: str, must: str = "", limit: int = MAX_TAGS) -> str:
+    """Не больше limit хэштегов: сначала обязательные (теги кампании стримера), потом остальные по порядку.
+    Лишние убираем сами, а не пишем «хэштегов 7/5» под каждым клипом."""
+    out: list[str] = []
+    for t in (must or "").split() + (tags or "").split():
+        if t.startswith("#") and t.lower() not in {x.lower() for x in out}:
+            out.append(t)
+    return " ".join(out[:limit])
+
+
 def pack_check(p: dict, cover: str = "") -> str:
     """Строка проверки упаковки для Telegram: ✅ если всё в норме, ⚠️ со списком проблем."""
     d, tags = p.get("desc", ""), p.get("tags", "").split()

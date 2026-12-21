@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import config as cfg
 from . import ytvod
-from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, strongest, vod_chat
+from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, vod_chat
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ class NightRun(threading.Thread):
         self.logins, self.per, self.root = logins, per, root
         self.on_clip, self.on_event, self.busy = on_clip, on_event, busy
         self.stop_ev = threading.Event()
+        self.pause_ev = threading.Event()   # set — пауза: новые моменты не качаем, текущий клип домонтируется
         self.state, self.idx = "запускаюсь", 0
         self.results: list[str] = []
         self.clips = 0
@@ -64,6 +65,24 @@ class NightRun(threading.Thread):
 
     def stop(self):
         self.stop_ev.set()
+        self.pause_ev.clear()
+
+    def toggle_pause(self) -> bool:
+        """True — теперь на паузе."""
+        if self.pause_ev.is_set():
+            self.pause_ev.clear()
+            return False
+        self.pause_ev.set()
+        return True
+
+    def change_per(self, d: int) -> int:
+        """➖/➕: сколько клипов брать у стримера (меняется на ходу, уже сделанные не трогаем)."""
+        self.per = max(1, min(50, self.per + d))
+        return self.per
+
+    def _hold(self):
+        while self.pause_ev.is_set() and not self.stop_ev.wait(2):
+            pass
 
     def status(self) -> str:
         done = "\n".join(f"✔️ {r}" for r in self.results)
@@ -71,7 +90,8 @@ class NightRun(threading.Thread):
         q = f"\n⏳ дальше: {', '.join(left)}" if left else ""
         cur = (f"\n▶️ {self.idx + 1}/{len(self.logins)} <b>{self.logins[self.idx]}</b>: {self.state}"
                if self.idx < len(self.logins) and not self.stop_ev.is_set() else "")
-        return (f"🌙 <b>Ночной разбор</b> · клипов всего: {self.clips}"
+        pause = "\n⏸ <b>на паузе</b>" if self.pause_ev.is_set() else ""
+        return (f"🌙 <b>Ночной разбор</b> · клипов всего: {self.clips} · по {self.per} на стримера{pause}"
                 + (f"\n{done}" if done else "") + cur + q)
 
     def run(self):
@@ -124,19 +144,26 @@ class NightRun(threading.Thread):
         if not msgs:
             self.on_event(f"🌙 <b>{login}</b>: чат записи пуст. Пропускаю.")
             return 0, " — чат пуст"
-        moments = strongest(find_moments(msgs, vod["dur"], **self.det), self.per)
-        if not moments:
+        found = find_moments(msgs, vod["dur"], **self.det)
+        if not found:
             self.on_event(f"🌙 <b>{login}</b>: всплесков в чате не нашёл. Иду дальше.")
             return 0, " — всплесков нет"
-        self.on_event(f"🌙 <b>{login}</b>: самых ярких моментов: {len(moments)}, монтирую по очереди.")
+        # порядок — от самого яркого: «➖/➕» на табло меняют, сколько из них возьмём, прямо во время разбора
+        from .chatmood import rank
+        ranked = sorted(found, key=rank, reverse=True)[:50]
+        self.state = f"нашёл ярких моментов: {len(ranked)}, беру {min(self.per, len(ranked))}"
         d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
         sent = 0
-        for k, m in enumerate(moments, 1):
+        k = 0
+        while k < min(self.per, len(ranked)):
+            m = ranked[k]
+            k += 1
             self._wait_queue(2)            # не заваливаем очередь — монтаж идёт по одному
+            self._hold()
             if self.stop_ev.is_set():
                 return sent, " — остановлено"
-            self.state = f"качаю момент {k}/{len(moments)} (на {hms(m['start'])} эфира)"
+            self.state = f"качаю момент {k}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
             if (ytvod.grab if yt else grab)(vod["id"], m["start"], m["end"], out):
                 sent += 1
