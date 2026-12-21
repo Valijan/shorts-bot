@@ -148,7 +148,8 @@ MENUS = {
 }
 GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
-               "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat"}
+               "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat",
+               "q_ttl_days", "q_keep", "q_since"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
@@ -3057,7 +3058,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     if eff.get("camp_id") and content in pipeline.GAMES:
         title, desc = camp_dress(title, desc, eff)
     meta = {"title": title, "desc": desc, "adult": chk["adult"], "reasons": chk["reasons"],
-            "content": content, "chan": chan, "key": key}
+            "content": content, "chan": chan, "key": key, "made": time.time()}
     if (st or {}).get("_uid"):   # кто нарезал: кампании при публикации берём из ЕГО настроек
         meta["uid"] = st["_uid"]
     if eff.get("camp_id") and content in pipeline.GAMES:   # для отчёта по кампании и её площадок

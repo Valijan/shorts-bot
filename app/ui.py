@@ -123,7 +123,82 @@ def _meta(cid: str) -> dict:
         return {}
 
 
+def made_ts(cid: str) -> float:
+    """Когда клип сделан: «made» из меты (новые клипы), иначе время файла mp4 (клипы, лежавшие до этого)."""
+    m = _meta(cid).get("made")
+    if m:
+        return float(m)
+    try:
+        return (B.OUTBOX / f"{cid}.mp4").stat().st_mtime
+    except (OSError, AttributeError):
+        return 0.0
+
+
 PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас
+EXPIRED = cfg.DATA_DIR / "expired-day.json"   # {"day": "YYYY-MM-DD", "n": удалено по сроку за день}
+
+
+def _gint(key: str, default: int) -> int:
+    try:
+        return max(1, int(B.get_global().get(key) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _drop_queued(cids: set):
+    """Убрать клипы из очереди публикации и с диска (видео, мета, обложка)."""
+    if not cids:
+        return
+    _q_save([x for x in _q() if x[0] not in cids])
+    for c in cids:
+        for ext in ("mp4", "json", "jpg"):
+            (B.OUTBOX / f"{c}.{ext}").unlink(missing_ok=True)
+
+
+def _busy_cids() -> set:
+    return {c for c, _ in list(B.YTQ._queue)} | {PUBLISHING["cid"]}
+
+
+Q_SINCE_DEFAULT = "21.12.2026"   # «только новые»: всё нарезанное раньше — неактуально
+
+
+def since_ts() -> float:
+    """Дата отсечки (q_since, ДД.ММ.ГГГГ, 00:00 по местному времени): клипы старше неё удаляются."""
+    raw = str(B.get_global().get("q_since") or Q_SINCE_DEFAULT).strip()
+    try:
+        d = datetime.strptime(raw, "%d.%m.%Y").replace(tzinfo=timezone(timedelta(hours=cfg.TZ_OFFSET)))
+        return d.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def expire_old(now: float | None = None) -> int:
+    """Срок годности: клип в очереди публикации старше q_ttl_days (7) — удаляем. Публикуемый — не трогаем.
+    Число удалённых копим за день для сводки, отдельных сообщений не шлём."""
+    now = now or time.time()
+    ttl = _gint("q_ttl_days", 7) * 86400
+    since = since_ts()
+    busy = _busy_cids()
+    old = {c for c, _ in _q() if c not in busy and made_ts(c)
+           and (now - made_ts(c) > ttl or made_ts(c) < since)}
+    _drop_queued(old)
+    if old:
+        day = now_local().strftime("%Y-%m-%d")
+        d = store.read_json(EXPIRED, {}) or {}
+        d = {"day": day, "n": (d.get("n", 0) if d.get("day") == day else 0) + len(old)}
+        store.write_json(EXPIRED, d)
+        log.info("очередь: устарели и удалены %d клипов", len(old))
+    return len(old)
+
+
+def keep_fresh(n: int) -> int:
+    """Чистка завала по кнопке: в каждом канале оставить n самых свежих (кампании — в приоритете)."""
+    q, busy, drop = _q(), _busy_cids(), set()
+    for ch in B.CHAN_ICON:
+        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta, made_ts)
+        drop |= {c for c, _ in mine[n:] if c not in busy}
+    _drop_queued(drop)
+    return len(drop)
 
 
 async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
@@ -156,7 +231,7 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
     q.insert(pos, [cid, chat])
     _q_save(q)
     chan = B.yt_chan(cid)
-    mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta)
+    mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta, made_ts)
     n = next((k for k, x in enumerate(mine, 1) if x[0] == cid), len(mine))
     if not silent:
         await bot.send_message(chat, f"🗓 В очереди {B.CHAN_ICON[chan]}: {n}-й из {len(mine)}. "
@@ -249,6 +324,9 @@ async def _limit_watch(bot: Bot):
                                      + (f" Отложенные клипы ({n}) выкладываю сам." if n else ""))
 
 
+EXPIRE_RUN = {"t": 0.0}
+
+
 async def scheduler(bot: Bot):
     while True:
         await asyncio.sleep(60)
@@ -260,6 +338,12 @@ async def scheduler(bot: Bot):
                 asyncio.create_task(_quiet_watch(bot))
         except Exception:
             log.exception("copyright daily")
+        try:   # раз в час — срок годности клипов в очереди
+            if time.time() - EXPIRE_RUN["t"] > 3600:
+                EXPIRE_RUN["t"] = time.time()
+                expire_old()
+        except Exception:
+            log.exception("expire")
         try:   # раз в день в 22:00 — одна короткая сводка вместо уведомлений о каждой публикации
             n = now_local()
             f = cfg.DATA_DIR / "summary-day.txt"
@@ -308,7 +392,7 @@ async def _dispatch():
     now_dt = now_local()
     times, n, gap = wave_cfg()
     for chan in B.CHAN_ICON:
-        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta)
+        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta, made_ts)
         if not mine:
             continue
         paused, lim = g.get(f"pause_{chan}") == "on", ytupload.limit_until(chan)
@@ -736,6 +820,9 @@ def daily_summary() -> str:
     q = _q()
     lines = ["📊 <b>Итог дня</b>", f"✅ Вышло на YouTube сегодня: {_published_today()}"]
     lines += [_chan_line(ch, q) for ch in ("game", "kino")]
+    exp = store.read_json(EXPIRED, {}) or {}
+    if exp.get("day") == now_local().strftime("%Y-%m-%d") and exp.get("n"):
+        lines.append(f"🗑 Устарели и удалены: {exp['n']}")
     off = broken()
     if off:
         lines.append("⏸ Выключены до починки: " + ", ".join(PLAT_NAMES.get(p, p) for p in off))
@@ -1378,6 +1465,9 @@ def queue_view():
                            callback_data=f"ui:q_pause:{ch}"))
             sched_rows.append(row)
     rows = list(sched_rows)
+    keep = _gint("q_keep", 30)
+    if sched_mode() == "waves" and any(sum(1 for c, _ in _q() if B.yt_chan(c) == ch) > keep for ch in B.CHAN_ICON):
+        rows.append([Btn(text=f"🧹 Оставить {keep} свежих", callback_data="ui:q_keep")])
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
     if any(x[2] in ("sched", "retry") for x in rc) or B.YTQ.qsize():
@@ -1696,13 +1786,27 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "q_next":   # выпустить следующий ролик канала вне волны
         ch = parts[2]
         q = _q()
-        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta)
+        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta, made_ts)
         if not mine:
             return await c.answer("Очередь канала пуста")
         cid, chat = mine[0]
         _q_save([x for x in q if x[0] != cid])   # вне волны: расписание волн не трогаем
         await B.YTQ.put((cid, chat))
         await c.answer("Выкладываю следующий")
+        await show(c, queue_view())
+        return
+    elif act == "q_keep":   # чистка завала — только после подтверждения
+        keep = _gint("q_keep", 30)
+        q = _q()
+        extra = sum(max(0, sum(1 for c, _ in q if B.yt_chan(c) == ch) - keep) for ch in B.CHAN_ICON)
+        await c.answer()
+        return await show(c, (f"🧹 В каждом канале останутся {keep} самых свежих клипов, "
+                              f"удалю {extra}. Это необратимо.", kb(
+                                  [Btn(text=f"✅ Удалить {extra}", callback_data="ui:q_keep_ok"),
+                                   Btn(text="Отмена", callback_data="ui:queue")])))
+    elif act == "q_keep_ok":
+        n = keep_fresh(_gint("q_keep", 30))
+        await c.answer(f"Удалено: {n}", show_alert=True)
         await show(c, queue_view())
         return
     elif act == "q_pause":
