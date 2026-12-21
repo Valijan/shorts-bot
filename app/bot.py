@@ -2679,7 +2679,8 @@ async def _live_clip(bot: Bot, uid: int, chat: int, sess, path: Path, info: dict
     mood = chatmood.describe(info.get("mood"))
     status = await bot.send_message(chat, f"{head} — {info['users']} чел. за 10 с "
                                           f"(обычно ~{info['norm']:.0f})."
-                                          + (f"\n{html.escape(mood)}" if mood else "") + "\nМонтирую клип…")
+                                          + (f"\n{html.escape(mood)}" if mood else "") + "\nМонтирую клип…",
+                                  disable_notification=True)
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
                      "status_id": status.message_id, "channel": ch, "live_key": sess.key,
                      "mood": info.get("mood")})
@@ -2778,7 +2779,7 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
     await bot.send_message(chat, f"🌙 {why or 'Разбор прошедших стримов'}: {html.escape(', '.join(logins))} — "
                                  f"по {per} клипов, "
                                  "по очереди.\nТабло ниже обновляется само. Остановить: /night stop")
-    dash = await bot.send_message(chat, night_dash_text(run))
+    dash = await bot.send_message(chat, night_dash_text(run), reply_markup=night_kb(run))
     try:
         await bot.pin_chat_message(chat, dash.message_id, disable_notification=True)
     except Exception:
@@ -2868,6 +2869,40 @@ async def vod_auto(bot: Bot):
         await asyncio.sleep(1200)
 
 
+def night_kb(run) -> InlineKeyboardMarkup:
+    """Кнопки под табло разбора: передумал — меньше/больше клипов, пауза, отмена."""
+    p = "▶️ Продолжить" if run.pause_ev.is_set() else "⏸ Пауза"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=p, callback_data="nd:pause"),
+         InlineKeyboardButton(text="✖ Отменить", callback_data="nd:stop")],
+        [InlineKeyboardButton(text="➖ Меньше клипов", callback_data="nd:less"),
+         InlineKeyboardButton(text="➕ Больше клипов", callback_data="nd:more")]])
+
+
+@router.callback_query(F.data.startswith("nd:"))
+async def on_night_dash(c: CallbackQuery, bot: Bot):
+    run = NIGHT["run"]
+    if not run or not run.is_alive():
+        await c.answer("Разбор уже закончился")
+        return await c.message.edit_reply_markup(reply_markup=None)
+    act = c.data.split(":")[1]
+    if act == "pause":
+        await c.answer("⏸ Пауза — текущий клип домонтирую" if run.toggle_pause() else "▶️ Продолжаю")
+    elif act in ("less", "more"):
+        n = run.change_per(-1 if act == "less" else 1)
+        await c.answer(f"Беру по {n} клип(ов) на стримера")
+    elif act == "stop":
+        res = stop_night()
+        await c.answer("⏹ Остановил")
+        await c.message.edit_text(run.status() + "\n\n⏹ Отменено." + (f"\n{html.escape(res)}" if res else ""))
+        await mark_dropped(bot)
+        return
+    try:
+        await c.message.edit_text(night_dash_text(run), reply_markup=night_kb(run))
+    except TelegramBadRequest:
+        pass
+
+
 def night_dash_text(run) -> str:
     now = time.strftime("%H:%M:%S", time.gmtime(time.time() + cfg.TZ_OFFSET * 3600))
     return f"{run.status()}\n\n{work_line()}\n\n<i>обновлено {now}</i>"
@@ -2879,7 +2914,7 @@ async def _night_dash(bot: Bot, chat: int, run, mid: int):
         text = night_dash_text(run)
         if text != last:
             try:
-                await bot.edit_message_text(text, chat_id=chat, message_id=mid)
+                await bot.edit_message_text(text, chat_id=chat, message_id=mid, reply_markup=night_kb(run))
                 last = text
             except TelegramBadRequest as e:
                 if "not found" in str(e).lower():
@@ -2906,7 +2941,8 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
     mood = chatmood.describe(info.get("mood"))
     status = await bot.send_message(chat, f"🌙 <b>{html.escape(login)}</b>: момент на {fmt_hms(info['at'])} эфира — "
                                           f"{info['users']} чел. за 10 с (обычно ~{info['norm']:.0f})."
-                                          + (f"\n{html.escape(mood)}" if mood else "") + "\nВ очереди на монтаж…")
+                                          + (f"\n{html.escape(mood)}" if mood else "") + "\nВ очереди на монтаж…",
+                                  disable_notification=True)
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
                      "status_id": status.message_id, "channel": (f"YouTube {login[3:]}" if login.startswith("yt:")
                                                                else f"Twitch {login}"), "live_key": "night",
@@ -3011,7 +3047,10 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             t = p["title"].strip()
             title = (t if "#shorts" in t.lower() else f"{t} #shorts")[:100]
             body = re.sub(r"(\s*#\S+)+\s*$", "", p["desc"]).strip()   # хэштеги — один раз, ниже
-            desc = f"{body}\n\n{p['tags']}\nTG: @qwertyu_zxc".strip()
+            ptags = p["tags"]
+            if content in pipeline.GAMES:   # теги стримера — первыми, всего не больше 5
+                ptags = ai.fit_tags(ptags, pipeline._with_detected(st, A).get("camp_tags", ""))
+            desc = f"{body}\n\n{ptags}\nTG: @qwertyu_zxc".strip()
         except Exception as e:
             log.warning("yt text: %s", e)
     eff = pipeline._with_detected(st, A) if st is not None else {}
@@ -3069,9 +3108,11 @@ def meta_chan(meta: dict) -> str:
 
 
 def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
-    t = ("📤 Выложить (18+)" if adult else "📤 Выложить") + " → " + CHAN_ICON[yt_chan(cid)]
+    ch = yt_chan(cid)
+    t = ("📤 Выложить (18+)" if adult else "📤 Выложить") + " → " + CHAN_ICON[ch][:1] + " " + chan_name(ch)
     rows = [[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
-             InlineKeyboardButton(text="✖️", callback_data=f"ytno:{cid}")]]
+             InlineKeyboardButton(text="🗑", callback_data=f"ytno:{cid}")],
+            details_row(cid)]
     try:   # ошибся с типом/моментом — перерезать то же видео без повторной ссылки
         m = json.loads((OUTBOX / f"{cid}.json").read_text())
         if m.get("src_url") or m.get("src_tg"):
@@ -3079,6 +3120,19 @@ def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
     except (OSError, ValueError):
         pass
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def chan_name(chan: str) -> str:
+    """Название YouTube-канала, куда уйдёт клип (на кнопке видно, куда именно)."""
+    try:
+        return ytupload.CHANNELS[chan]["name"]
+    except Exception:
+        return CHAN_ICON.get(chan, chan)
+
+
+def details_row(cid: str) -> list:
+    """«📋 Детали»: название, описание, теги и обложка — по кнопке, а не простынёй под каждым клипом."""
+    return [InlineKeyboardButton(text="📋 Детали", callback_data=f"ui:det:{cid}")]
 
 
 def recut_row(cid: str) -> list:
@@ -4167,6 +4221,7 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     p = dict(pub_text(r, st, segments, lang))
     if game and st.get("camp_id"):
         p["title"], p["desc"] = camp_dress(p["title"], p["desc"], st)
+        p["tags"] = ai.fit_tags(p.get("tags", ""), st.get("camp_tags", ""))
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>\n"
@@ -4176,6 +4231,40 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
         body += (f"\n\n💰 {html.escape(camp['name'])}: просмотры в течение {html.escape(camp.get('window') or '—')}, "
                  f"выплаты — {html.escape(camp.get('contact') or '—')}")
     return (head + body)[:1024]
+
+
+def short_caption(cid: str, r: dict) -> str:
+    """Подпись клипа в две строки: название, длина и канал. Простыня текста — по кнопке «📋 Детали»."""
+    try:
+        meta = json.loads((OUTBOX / f"{cid}.json").read_text())
+    except (OSError, ValueError):
+        meta = {}
+    title = re.sub(r"\s*#\S+", "", meta.get("title") or r.get("title") or r.get("text") or "Клип").strip()
+    dur = int(round(float(r.get("dur") or (r["end"] - r["start"]))))
+    ch = meta.get("chan") or yt_chan(cid)
+    who = f" · {meta['camp']}" if meta.get("camp") else ""
+    return (f"<b>{html.escape(title[:90])}</b>\n⏱ {dur} с · {CHAN_ICON[ch][:1]} {html.escape(chan_name(ch))}"
+            f"{html.escape(who)}")[:1024]
+
+
+async def send_details(bot: Bot, chat: int, cid: str):
+    """Кнопка «📋 Детали»: название и описание (нажми — скопируется) + обложка."""
+    mf = OUTBOX / f"{cid}.json"
+    if not mf.exists():
+        await bot.send_message(chat, "Клип уже вышел или удалён — деталей больше нет.")
+        return
+    meta = json.loads(mf.read_text())
+    text = (f"📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
+            f"<code>{html.escape(meta.get('title', ''))}</code>\nОписание:\n"
+            f"<code>{html.escape(meta.get('desc', ''))}</code>")
+    jpg = OUTBOX / f"{cid}.jpg"
+    if jpg.exists() and len(text) <= 1024:
+        try:
+            await bot.send_photo(chat, FSInputFile(jpg), caption=text)
+            return
+        except Exception as e:
+            log.warning("детали с обложкой: %s", e)
+    await bot.send_message(chat, text[:4000])
 
 
 def take_owner_first(job: dict) -> dict:
@@ -4314,11 +4403,17 @@ async def worker(bot: Bot):
                 kb = yt_kb(yt["id"], yt["adult"])
             elif not guest_clip and not st.get("_src_name"):   # эфиры не перерезаем: там кусок, а не видео
                 kb = recut_only_kb(A, r.get("title") or r.get("text") or "", clip_key(r, A, st))
+            if yt:
+                # один клип — одно сообщение: название и 1 строка, остальное (описание, теги, обложка) — «📋 Детали»
+                cap = short_caption(yt["id"], r)
+                if not (kb and any(b.callback_data == f"ui:det:{yt['id']}" for row in kb.inline_keyboard for b in row)):
+                    rows = (kb.inline_keyboard if kb else []) + [details_row(yt["id"])]
+                    kb = InlineKeyboardMarkup(inline_keyboard=rows)
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
                                  duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
-            if r.get("cover") and Path(r["cover"]).exists():   # обложка — сразу под клипом
+            if not yt and r.get("cover") and Path(r["cover"]).exists():   # с публикацией обложка — в «Деталях»
                 try:   # Telegram иногда не переваривает картинку — это не повод ронять всю нарезку
                     await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")
                 except Exception as e:
@@ -4498,7 +4593,10 @@ async def worker(bot: Bot):
                     c["mood"] = md
                 await asyncio.to_thread(pipeline.render, src, workdir, st, A, clips, progress,
                                         on_clip_factory(st, A), cancelled)
-                await set_status(f"✅ Клип из эфира <b>{html.escape(job['channel'])}</b> готов.", force=True)
+                try:   # сам клип — уже сообщение в чате; «✅ готов» на каждый клип только засоряет
+                    await bot.delete_message(chat, sid_msg)
+                except Exception:
+                    await set_status(f"✅ Клип из эфира <b>{html.escape(job['channel'])}</b> готов.", force=True)
             elif job["type"] == "digest":
                 await _do_digest(bot, job, progress, set_status)
             else:

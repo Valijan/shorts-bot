@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton as Btn, InlineKeyboardMarkup, KeyboardButton,
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup, KeyboardButton,
                            Message, ReplyKeyboardMarkup)
 
 from . import config as cfg
@@ -37,6 +37,7 @@ SCHED_LABELS = {"waves": "волнами", "now": "сразу"}
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
 RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
 PUBLOG = cfg.DATA_DIR / "publog.jsonl"
+BROKEN = cfg.DATA_DIR / "plat_broken.json"   # площадки, выключенные после сбоя: {"ig": {"t": unix, "why": текст}}
 SCHED_NEXT = cfg.DATA_DIR / "sched_next.json"   # по каналу: {"wave": ключ волны, "sent": вышло в ней, "last": unix}
 AWAIT: dict[int, str] = {}          # ждём от пользователя текст: ник стримера, ссылку на канал, ник на видео
 AUTO = {"key": None}                 # какой эфир запустил автопилот
@@ -259,6 +260,16 @@ async def scheduler(bot: Bot):
                 asyncio.create_task(_quiet_watch(bot))
         except Exception:
             log.exception("copyright daily")
+        try:   # раз в день в 22:00 — одна короткая сводка вместо уведомлений о каждой публикации
+            n = now_local()
+            f = cfg.DATA_DIR / "summary-day.txt"
+            if n.hour == 22 and (f.read_text() if f.exists() else "") != n.strftime("%Y-%m-%d"):
+                f.write_text(n.strftime("%Y-%m-%d"))
+                chat = B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
+                if chat:
+                    await bot.send_message(chat, daily_summary(), disable_notification=True)
+        except Exception:
+            log.exception("daily summary")
         try:   # канал вышел из суточного лимита — говорим владельцу один раз
             await _limit_watch(bot)
         except Exception:
@@ -411,6 +422,42 @@ def legacy_groups(metas: dict) -> tuple[dict, list]:
     return groups, bad
 
 
+def plain_error(p: str, err: str) -> str:
+    """Ошибка площадки простым русским языком: что случилось и что делать. Без технических логов."""
+    e = (err or "").lower()
+    name = PLAT_NAMES.get(p, p)
+    if "создать" in e or "вёрстк" in e or "верстк" in e:
+        return (f"{name} поменял вид страницы — бот не находит, куда нажать. "
+                "Это чинится в коде бота: напиши Claude «почини Instagram».")
+    if any(x in e for x in ("err_timed_out", "err_connection", "timeout", "net::", "не удается", "unreachable")):
+        extra = " TikTok в Узбекистане заблокирован — без VPN не откроется." if p == "tt" else ""
+        return f"{name} не открылся (нет связи с сайтом).{extra}"
+    if any(x in e for x in ("login", "войд", "вход", "session", "сесси", "авториз")):
+        return f"{name}: аккаунт вышел. Войди заново: ⚙️ Настройки → 🔑 Аккаунты."
+    first = (err or "неизвестная ошибка").splitlines()[0][:120]
+    return f"{name}: не получилось выложить ({first})."
+
+
+def broken() -> dict:
+    return store.read_json(BROKEN, {}) or {}
+
+
+def mark_broken(p: str, err: str) -> bool:
+    """Площадка сломалась — выключаем её до починки. True, если выключили только что (пишем один раз)."""
+    b = broken()
+    if p in b:
+        return False
+    b[p] = {"t": time.time(), "why": plain_error(p, err)}
+    store.write_json(BROKEN, b)
+    return True
+
+
+def unbreak(p: str):
+    b = broken()
+    b.pop(p, None)
+    store.write_json(BROKEN, b)
+
+
 async def publish(bot: Bot, cid: str, chat: int):
     PUBLISHING["cid"] = cid
     try:
@@ -446,6 +493,9 @@ async def _publish(bot: Bot, cid: str, chat: int):
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
+    # TikTok выключен (заблокирован в Узбекистане), сломанные площадки — до починки; YouTube — всегда
+    off = broken()
+    plats = [p for p in plats if p == "yt" or (p != "tt" or g.get("tt_on")) and p not in off] or ["yt"]
     if not meta.get("expect") and not meta.get("qa_ok") and not meta.get("done") and meta.get("content"):
         # клип нарезан до появления проверки (в очереди их много, на части — старый неправильный знак):
         # требования берём из текущих настроек того, кто нарезал
@@ -547,18 +597,23 @@ async def _publish(bot: Bot, cid: str, chat: int):
             elif p == "yt":
                 note += " · с обложкой" if res.get("thumb") else (
                     f" · ⚠️ без обложки: Studio пишет «{html.escape(res['thumb_why'])}»" if res.get("thumb_why")
-                    else " · ⚠️ без обложки (снимок: data/yt-shots/thumb_fail.png)")
+                    else " · ⚠️ обложка не встала — YouTube взял кадр из видео")
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
+        elif p != "yt" and not res.get("limit"):
+            # Instagram/TikTok упал: площадку выключаем до починки и пишем ОДИН раз, а не под каждым клипом.
+            # Клип при этом не «застревает» — YouTube отработал как обычно.
+            log.warning("%s: %s (снимок: %s)", p, res.get("error"), res.get("shot"))
+            if mark_broken(p, res.get("error", "")):
+                await bot.send_message(
+                    chat, f"⏸ <b>{PLAT_NAMES[p]} выключен.</b>\n{html.escape(plain_error(p, res.get('error', '')))}\n\n"
+                          "Клипы туда пока не отправляю, YouTube работает как обычно. Когда починим — нажми кнопку.",
+                    reply_markup=kb([Btn(text=f"▶️ Включить {PLAT_NAMES[p]} снова", callback_data=f"ui:plat_on:{p}")]))
         else:
             failed.append(p)
             limited = res.get("limit") or limited
-            lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(res['error'])}")
-            if res.get("shot") and not res.get("limit"):
-                try:
-                    await bot.send_photo(chat, FSInputFile(res["shot"]), caption=f"Ошибка {PLAT_NAMES[p]} — пришли Claude")
-                except Exception as e:
-                    log.warning("снимок ошибки не отправлен: %s", e)
+            why = res["error"] if res.get("limit") else plain_error(p, res["error"])
+            lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
     if failed and limited and failed == ["yt"] and sched_mode() == "waves":
         # лимит YouTube при равномерной выкладке: клип первым обратно в очередь своего канала,
         # канал ждёт снятия лимита, второй канал продолжает выходить
@@ -587,7 +642,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             markup = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🔑 Подтвердить личность (окно на ПК)",
                                                                 callback_data=f"ytlogin:{chan}")]]
                                           + markup.inline_keyboard)
-        await msg.edit_text("\n".join(lines) + "\n\nКлип сохранён — после подтверждения повтори кнопкой.",
+        await msg.edit_text("\n".join(lines) + "\n\nКлип не потерян — лежит в очереди. Повтори кнопкой ниже.",
                             reply_markup=markup)
     else:
         # кнопка «🔁 Перерезать» под клипом должна работать и после выхода: исходник и ссылка на ролик
@@ -674,6 +729,23 @@ def _chan_line(ch: str, q: list) -> str:
     else:
         when = f"след. в {eta(ch, 1)}"
     return f"{B.CHAN_ICON[ch]}: в очереди {n} · {when}"
+
+
+def daily_summary() -> str:
+    """Сводка дня: сколько вышло, что в очереди, какие площадки выключены. Деньги — в 💵 Деньги."""
+    q = _q()
+    lines = ["📊 <b>Итог дня</b>", f"✅ Вышло на YouTube сегодня: {_published_today()}"]
+    lines += [_chan_line(ch, q) for ch in ("game", "kino")]
+    off = broken()
+    if off:
+        lines.append("⏸ Выключены до починки: " + ", ".join(PLAT_NAMES.get(p, p) for p in off))
+    try:
+        last = store.read_json(EARN_LAST, {}) or {}
+        if last.get("total"):
+            lines.append(f"💵 Заработок по последнему расчёту: {last['total']}")
+    except Exception:
+        pass
+    return "\n".join(lines)
 
 
 def _published_today() -> int:
@@ -1422,6 +1494,13 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     parts = c.data.split(":")
     act, uid = parts[1], c.from_user.id
     AWAIT.pop(uid, None)
+    if act == "det":
+        await c.answer()
+        return await B.send_details(bot, c.message.chat.id, parts[2])
+    if act == "plat_on":
+        unbreak(parts[2])
+        await c.answer(f"{PLAT_NAMES.get(parts[2], parts[2])} снова включён")
+        return await c.message.edit_reply_markup(reply_markup=None)
     if act == "home":
         await show(c, home_view())
     elif act == "more":
