@@ -46,3 +46,12 @@ def test_keep_fresh_per_channel(monkeypatch, tmp_path):
     q = _setup(monkeypatch, tmp_path, ages, chan=lambda c: "game" if c[0] == "g" else "kino")
     assert ui.keep_fresh(2) == 4
     assert sorted(x[0] for x in q["v"]) == ["g0", "g1", "k0", "k1"]
+
+
+def test_cutoff_only_new(monkeypatch, tmp_path):
+    q = _setup(monkeypatch, tmp_path, {"a": 0, "b": 0})
+    cut = ui.since_ts()
+    made = {"a": cut - 3 * 86400, "b": cut + 10 * 3600}   # 18.12 и 21.12 10:00
+    monkeypatch.setattr(ui, "_meta", lambda c: {"made": made[c]})
+    assert ui.expire_old(now=cut + 86400) == 1
+    assert [x[0] for x in q["v"]] == ["b"]

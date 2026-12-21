@@ -149,7 +149,7 @@ MENUS = {
 GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
                "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat",
-               "q_ttl_days", "q_keep"}
+               "q_ttl_days", "q_keep", "q_since"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),

@@ -159,13 +159,28 @@ def _busy_cids() -> set:
     return {c for c, _ in list(B.YTQ._queue)} | {PUBLISHING["cid"]}
 
 
+Q_SINCE_DEFAULT = "21.12.2026"   # «только новые»: всё нарезанное раньше — неактуально
+
+
+def since_ts() -> float:
+    """Дата отсечки (q_since, ДД.ММ.ГГГГ, 00:00 по местному времени): клипы старше неё удаляются."""
+    raw = str(B.get_global().get("q_since") or Q_SINCE_DEFAULT).strip()
+    try:
+        d = datetime.strptime(raw, "%d.%m.%Y").replace(tzinfo=timezone(timedelta(hours=cfg.TZ_OFFSET)))
+        return d.timestamp()
+    except ValueError:
+        return 0.0
+
+
 def expire_old(now: float | None = None) -> int:
     """Срок годности: клип в очереди публикации старше q_ttl_days (7) — удаляем. Публикуемый — не трогаем.
     Число удалённых копим за день для сводки, отдельных сообщений не шлём."""
     now = now or time.time()
     ttl = _gint("q_ttl_days", 7) * 86400
+    since = since_ts()
     busy = _busy_cids()
-    old = {c for c, _ in _q() if c not in busy and made_ts(c) and now - made_ts(c) > ttl}
+    old = {c for c, _ in _q() if c not in busy and made_ts(c)
+           and (now - made_ts(c) > ttl or made_ts(c) < since)}
     _drop_queued(old)
     if old:
         day = now_local().strftime("%Y-%m-%d")
