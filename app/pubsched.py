@@ -117,10 +117,24 @@ def upcoming(now: datetime, state: dict, times: list, n: int, gap: int, count: i
     return out
 
 
-def order(items: list, meta_of) -> list:
-    """Порядок выхода: сначала клипы кампаний (пока идёт учёт просмотров), потом остальные —
-    в порядке очереди. Сортировка устойчивая: части одной сцены фильма не перемешиваются."""
-    return sorted(items, key=lambda it: 0 if meta_of(it[0]).get("camp") else 1)
+def order(items: list, meta_of, made_of=None) -> list:
+    """Порядок выхода: сначала клипы кампаний (пока идёт учёт просмотров), потом остальные.
+    С made_of (время создания клипа) — от свежих к старым: новая нарезка не ждёт неделями за завалом.
+    Части одной сцены фильма идут подряд и по порядку частей (время серии — по самой ранней части)."""
+    if made_of is None:
+        return sorted(items, key=lambda it: 0 if meta_of(it[0]).get("camp") else 1)
+    metas = {it[0]: meta_of(it[0]) for it in items}
+    made = {it[0]: made_of(it[0]) for it in items}
+    group: dict = {}
+    for c, m in metas.items():
+        if m.get("series"):
+            group[m["series"]] = min(group.get(m["series"], made[c]), made[c])
+
+    def key(it):
+        m = metas[it[0]]
+        t = group[m["series"]] if m.get("series") else made[it[0]]
+        return (0 if m.get("camp") else 1, -t, m.get("series") or "", m.get("part", 0))
+    return sorted(items, key=key)
 
 
 def per_day(times: list, n: int) -> int:
