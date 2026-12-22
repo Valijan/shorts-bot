@@ -1184,7 +1184,15 @@ def _env_set(key: str, value: str):
     path = Path(__file__).resolve().parent.parent / ".env"
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     lines = [ln for ln in lines if not ln.startswith(key + "=")] + [f"{key}={value}"]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp = path.with_name(".env.tmp")   # сразу целиком: выключился ПК посреди записи — старый .env остаётся
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     os.environ[key] = value
 
 

@@ -134,6 +134,19 @@ def made_ts(cid: str) -> float:
         return 0.0
 
 
+def side_only(meta: dict) -> bool:
+    """Клипу осталась только соцсеть (Instagram/TikTok): на YouTube он уже вышел или туда и не шёл.
+    Такие клипы не занимают слоты YouTube — у них свой счёт в волне."""
+    left = [p for p in meta.get("only") or [] if p not in (meta.get("done") or [])]
+    return bool(left) and "yt" not in left
+
+
+def chan_queue(chan: str, q: list | None = None) -> list:
+    """Клипы канала, которые ждут выхода на YouTube, в порядке выхода."""
+    return pubsched.order([x for x in (_q() if q is None else q)
+                           if B.yt_chan(x[0]) == chan and not side_only(_meta(x[0]))], _meta, made_ts)
+
+
 PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас
 EXPIRED = cfg.DATA_DIR / "expired-day.json"   # {"day": "YYYY-MM-DD", "n": удалено по сроку за день}
 
@@ -195,7 +208,7 @@ def keep_fresh(n: int) -> int:
     """Чистка завала по кнопке: в каждом канале оставить n самых свежих (кампании — в приоритете)."""
     q, busy, drop = _q(), _busy_cids(), set()
     for ch in B.CHAN_ICON:
-        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta, made_ts)
+        mine = chan_queue(ch, q)
         drop |= {c for c, _ in mine[n:] if c not in busy}
     _drop_queued(drop)
     return len(drop)
@@ -231,7 +244,11 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
     q.insert(pos, [cid, chat])
     _q_save(q)
     chan = B.yt_chan(cid)
-    mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta, made_ts)
+    if side_only(me):
+        if not silent:
+            await bot.send_message(chat, "🗓 Поставил в очередь: выйдет в ближайшую волну.")
+        return
+    mine = chan_queue(chan, q)
     n = next((k for k, x in enumerate(mine, 1) if x[0] == cid), len(mine))
     if not silent:
         await bot.send_message(chat, f"🗓 В очереди {B.CHAN_ICON[chan]}: {n}-й из {len(mine)}. "
@@ -240,7 +257,7 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
 
 def q_counts() -> str:
     q = _q()
-    return " · ".join(f"{B.CHAN_ICON[ch]} {sum(1 for c, _ in q if B.yt_chan(c) == ch)}" for ch in B.CHAN_ICON)
+    return " · ".join(f"{B.CHAN_ICON[ch]} {len(chan_queue(ch, q))}" for ch in B.CHAN_ICON)
 
 
 def _retry_load() -> list:
@@ -378,10 +395,16 @@ async def _dispatch():
     q = _q()
     if not q:
         return
+    lost = {c for c, _ in q if not (B.OUTBOX / f"{c}.mp4").exists()} - _busy_cids()
+    if lost:   # файла уже нет — выкладывать нечего, слот волны на такой клип не тратим
+        log.info("очередь: убрал %d клипов без видеофайла", len(lost))
+        _drop_queued(lost)
+        q = _q()
     if sched_mode() == "now":   # расписание выключили — выкладываем всё, что ждало
-        for cid, chat in q:
+        ready = [x for x in q if side_ready(_meta(x[0]))]
+        _q_save([x for x in q if x not in ready])
+        for cid, chat in ready:
             await B.YTQ.put((cid, chat))
-        _q_save([])
         return
     g, now = B.get_global(), time.time()
     nxt = _next_load()
@@ -392,23 +415,24 @@ async def _dispatch():
     now_dt = now_local()
     times, n, gap = wave_cfg()
     for chan in B.CHAN_ICON:
-        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == chan], _meta, made_ts)
-        if not mine:
+        if g.get(f"pause_{chan}") == "on" or chan in publishing:   # канал стоит или ещё выкладывает прошлый ролик
             continue
-        paused, lim = g.get(f"pause_{chan}") == "on", ytupload.limit_until(chan)
-        if paused or lim > now or chan in publishing:   # канал стоит или ещё выкладывает прошлый ролик
-            continue
-        st = _state(nxt, chan)
-        key = pubsched.due(now_dt, st, times, n, gap)
-        if not key:
-            continue
-        cid, chat = mine[0]
-        q = [x for x in q if x[0] != cid]
-        _q_save(q)
-        nxt[chan] = pubsched.after_send(st, key, now_dt.timestamp())
-        changed = True
-        DISPATCHED[cid] = chan
-        await B.YTQ.put((cid, chat))
+        side = [x for x in q if B.yt_chan(x[0]) == chan and side_only(_meta(x[0])) and side_ready(_meta(x[0]))]
+        # слоты YouTube и соцсетей считаются отдельно: клип «только Instagram» не отнимает выход на YouTube
+        for slot, mine in ((chan, [] if ytupload.limit_until(chan) > now else chan_queue(chan, q)),
+                           (f"{chan}_side", pubsched.order(side, _meta, made_ts))):
+            st = _state(nxt, slot)
+            key = pubsched.due(now_dt, st, times, n, gap) if mine else None
+            if not key:
+                continue
+            cid, chat = mine[0]
+            q = [x for x in q if x[0] != cid]
+            _q_save(q)
+            nxt[slot] = pubsched.after_send(st, key, now_dt.timestamp())
+            changed = True
+            DISPATCHED[cid] = slot
+            await B.YTQ.put((cid, chat))
+            break   # по одному ролику канала за раз, второй счёт — в следующую минуту
     if changed:
         store.write_json(SCHED_NEXT, nxt)
 
@@ -422,7 +446,18 @@ def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = ""
         f.write(json.dumps(x, ensure_ascii=False) + "\n")
 
 
-DISPATCHED: dict = {}   # клипы, выпущенные _dispatch по слоту расписания (cid → канал)
+DISPATCHED: dict = {}   # клипы, выпущенные _dispatch по слоту расписания (cid → чей слот)
+
+
+def _give_back(cid: str):
+    """Клип, выпущенный по расписанию, не вышел — его слот достаётся следующему."""
+    slot = DISPATCHED.pop(cid, None)
+    if slot:
+        nxt = _next_load()
+        nxt[slot] = pubsched.give_back(_state(nxt, slot))
+        store.write_json(SCHED_NEXT, nxt)
+
+
 LEGACY = cfg.DATA_DIR / "qa_legacy.json"   # старые клипы, не прошедшие проверку: {"cids": [...], "msg": {chat: id}}
 
 
@@ -526,14 +561,36 @@ def broken() -> dict:
     return store.read_json(BROKEN, {}) or {}
 
 
-def mark_broken(p: str, err: str) -> bool:
-    """Площадка сломалась — выключаем её до починки. True, если выключили только что (пишем один раз)."""
-    b = broken()
-    if p in b:
+PROBE_H = 3   # через сколько часов после сбоя площадки пробуем её сами; дальше вдвое реже, но не реже раза в сутки
+
+
+def next_probe(p: str) -> float:
+    """Когда сломанную площадку пора попробовать снова (unix); 0 — она не выключена."""
+    x = broken().get(p)
+    return float(x.get("t") or 0) + min(24, PROBE_H * 2 ** min(int(x.get("n") or 0), 5)) * 3600 if x else 0.0
+
+
+def plat_ready(p: str) -> bool:
+    """Можно ли сейчас выкладывать на площадку. Сломанную пускаем одним клипом, когда пришло время пробы."""
+    if p == "yt":
+        return True
+    if p == "tt" and not B.get_global().get("tt_on"):   # TikTok выключен (заблокирован в Узбекистане)
         return False
-    b[p] = {"t": time.time(), "why": plain_error(p, err)}
+    return next_probe(p) <= time.time()
+
+
+def side_ready(meta: dict) -> bool:
+    """Есть ли куда выложить клип прямо сейчас: клип «только Instagram» ждёт, пока Instagram выключен."""
+    return not side_only(meta) or any(plat_ready(p) for p in meta["only"] if p not in (meta.get("done") or []))
+
+
+def mark_broken(p: str, err: str) -> bool:
+    """Площадка сломалась — выключаем её до следующей пробы. True, если выключили только что (пишем один раз)."""
+    b = broken()
+    old = b.get(p)
+    b[p] = {"t": time.time(), "why": plain_error(p, err), "n": int(old.get("n") or 0) + 1 if old else 0}
     store.write_json(BROKEN, b)
-    return True
+    return not old
 
 
 def unbreak(p: str):
@@ -577,9 +634,14 @@ async def _publish(bot: Bot, cid: str, chat: int):
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
     plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
-    # TikTok выключен (заблокирован в Узбекистане), сломанные площадки — до починки; YouTube — всегда
-    off = broken()
-    plats = [p for p in plats if p == "yt" or (p != "tt" or g.get("tt_on")) and p not in off] or ["yt"]
+    if not side_ready(meta):   # клип только для соцсети, а она выключена: ждёт в очереди, на YouTube не уходит
+        _give_back(cid)
+        _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
+        await bot.send_message(chat, f"⏸ «{html.escape(meta['title'][:60])}» ждёт в очереди: "
+                                     f"{', '.join(PLAT_NAMES[p] for p in plats if p != 'yt')} сейчас не работает.",
+                               disable_notification=True)
+        return
+    plats = [p for p in plats if plat_ready(p)] or ["yt"]   # выключенные площадки пропускаем, YouTube — всегда
     if not meta.get("expect") and not meta.get("qa_ok") and not meta.get("done") and meta.get("content"):
         # клип нарезан до появления проверки (в очереди их много, на части — старый неправильный знак):
         # требования берём из текущих настроек того, кто нарезал
@@ -599,10 +661,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             # и сразу освобождаем слот канала — следующий клип выйдет без пропуска
             meta.update(approved=False, qa=qr["problems"])
             mf.write_text(json.dumps(meta, ensure_ascii=False))
-            if DISPATCHED.pop(cid, None):   # слот занял именно этот клип по расписанию — отдаём следующему
-                nxt = _next_load()
-                nxt[chan] = pubsched.give_back(_state(nxt, chan))
-                store.write_json(SCHED_NEXT, nxt)
+            _give_back(cid)
             await _legacy_hold(bot, chat, cid, meta)
             return
         if not qr["ok"]:
@@ -632,7 +691,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
     msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
                                        f"({ytupload.CHANNELS[chan]['name']})…",
                                  disable_notification=True)   # по расписанию 20 в сутки — без звука
-    lines, failed, limited = [], [], 0.0
+    lines, failed, waiting, limited = [], [], [], 0.0   # waiting — соцсети, которые сейчас не приняли клип
     for p in plats:
         if p in meta.get("done", []):   # уже вышло в прошлой попытке (бот упал на следующей площадке)
             lines.append(f"✅ {PLAT_NAMES[p]}: уже опубликовано раньше")
@@ -684,32 +743,41 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     else " · ⚠️ обложка не встала — YouTube взял кадр из видео")
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
+            if p in broken():   # проба удалась
+                unbreak(p)
+                lines.append(f"▶️ {PLAT_NAMES[p]} снова работает — включил обратно.")
         elif p != "yt" and not res.get("limit"):
             # Instagram/TikTok упал: площадку выключаем до починки и пишем ОДИН раз, а не под каждым клипом.
             # Клип при этом не «застревает» — YouTube отработал как обычно.
             log.warning("%s: %s (снимок: %s)", p, res.get("error"), res.get("shot"))
+            waiting.append(p)
             if mark_broken(p, res.get("error", "")):
                 await bot.send_message(
                     chat, f"⏸ <b>{PLAT_NAMES[p]} выключен.</b>\n{html.escape(plain_error(p, res.get('error', '')))}\n\n"
-                          "Клипы туда пока не отправляю, YouTube работает как обычно. Когда починим — нажми кнопку.",
+                          f"YouTube работает как обычно. Сам попробую снова через {PROBE_H} ч одним клипом: "
+                          "получится — включу обратно. Не хочешь ждать — нажми кнопку.",
                     reply_markup=kb([Btn(text=f"▶️ Включить {PLAT_NAMES[p]} снова", callback_data=f"ui:plat_on:{p}")]))
         else:
             failed.append(p)
             limited = res.get("limit") or limited
             why = res["error"] if res.get("limit") else plain_error(p, res["error"])
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
+    if waiting and not failed and side_only(meta):   # клип только для соцсети: не теряем, ждёт следующей пробы
+        _give_back(cid)
+        _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
+        await msg.edit_text("\n".join(lines + [f"⏸ {PLAT_NAMES[p]} не принял клип — вернул в очередь, "
+                                               "попробую позже." for p in waiting]))
+        return
     if failed and limited and failed == ["yt"] and sched_mode() == "waves":
         # лимит YouTube при равномерной выкладке: клип первым обратно в очередь своего канала,
         # канал ждёт снятия лимита, второй канал продолжает выходить
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         _q_save([[cid, chat]] + [x for x in _q() if x[0] != cid])
-        nxt = _next_load()
-        if DISPATCHED.pop(cid, None):
-            nxt[chan] = pubsched.give_back(_state(nxt, chan))
-        store.write_json(SCHED_NEXT, nxt)
-        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: выйдет первым "
-                            f"в ближайшей волне после снятия лимита (~{eta(chan, 1)}).")
+        _give_back(cid)
+        pos = next((k for k, x in enumerate(chan_queue(chan), 1) if x[0] == cid), 1)
+        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: {pos}-й, "
+                            f"выйдет после снятия лимита (~{eta(chan, pos)}).")
         return
     if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
         meta["only"] = failed
@@ -801,7 +869,7 @@ EARN_LAST = cfg.DATA_DIR / "earn_last.json"   # итог последнего р
 
 
 def _chan_line(ch: str, q: list) -> str:
-    n = sum(1 for c, _ in q if B.yt_chan(c) == ch)
+    n = len(chan_queue(ch, q))
     g = B.get_global()
     lim = ytupload.limit_until(ch)
     if g.get(f"pause_{ch}") == "on":
@@ -825,7 +893,7 @@ def daily_summary() -> str:
         lines.append(f"🗑 Устарели и удалены: {exp['n']}")
     off = broken()
     if off:
-        lines.append("⏸ Выключены до починки: " + ", ".join(PLAT_NAMES.get(p, p) for p in off))
+        lines.append("⏸ Не работают, пробую снова сам: " + ", ".join(PLAT_NAMES.get(p, p) for p in off))
     try:
         last = store.read_json(EARN_LAST, {}) or {}
         if last.get("total"):
@@ -1449,7 +1517,7 @@ def queue_view():
         nxt_all = _next_load()
         lines.append(f"\n🌊 <b>Выкладка волнами</b>: {pubsched.fmt_times(times)}, по {wn} через {gap} мин")
         for ch in B.CHAN_ICON:
-            n = sum(1 for c, _ in q if B.yt_chan(c) == ch)
+            n = len(chan_queue(ch, q))
             paused = g.get(f"pause_{ch}") == "on"
             lim = ytupload.limit_until(ch)
             plan = pubsched.upcoming(now_local(), _state(nxt_all, ch), times, wn, gap, min(n, wn), lim) if n else []
@@ -1466,7 +1534,7 @@ def queue_view():
             sched_rows.append(row)
     rows = list(sched_rows)
     keep = _gint("q_keep", 30)
-    if sched_mode() == "waves" and any(sum(1 for c, _ in _q() if B.yt_chan(c) == ch) > keep for ch in B.CHAN_ICON):
+    if sched_mode() == "waves" and any(len(chan_queue(ch)) > keep for ch in B.CHAN_ICON):
         rows.append([Btn(text=f"🧹 Оставить {keep} свежих", callback_data="ui:q_keep")])
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
@@ -1786,7 +1854,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "q_next":   # выпустить следующий ролик канала вне волны
         ch = parts[2]
         q = _q()
-        mine = pubsched.order([x for x in q if B.yt_chan(x[0]) == ch], _meta, made_ts)
+        mine = chan_queue(ch, q)
         if not mine:
             return await c.answer("Очередь канала пуста")
         cid, chat = mine[0]
@@ -1798,10 +1866,10 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "q_keep":   # чистка завала — только после подтверждения
         keep = _gint("q_keep", 30)
         q = _q()
-        extra = sum(max(0, sum(1 for c, _ in q if B.yt_chan(c) == ch) - keep) for ch in B.CHAN_ICON)
+        extra = sum(max(0, len(chan_queue(ch, q)) - keep) for ch in B.CHAN_ICON)
         await c.answer()
-        return await show(c, (f"🧹 В каждом канале останутся {keep} самых свежих клипов, "
-                              f"удалю {extra}. Это необратимо.", kb(
+        return await show(c, (f"🧹 В каждом канале останутся {keep} клипов: сначала кампании, потом самые свежие. "
+                              f"Удалю {extra}. Это необратимо.", kb(
                                   [Btn(text=f"✅ Удалить {extra}", callback_data="ui:q_keep_ok"),
                                    Btn(text="Отмена", callback_data="ui:queue")])))
     elif act == "q_keep_ok":

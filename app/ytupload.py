@@ -1138,11 +1138,14 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         if attempt == 0:
                             page.wait_for_timeout(2000)
                             continue
-                        try:
+                        res["thumb_why"] = _thumb_hint(page)
+                        try:   # плитки обложки обычно ниже края окна — на снимке их должно быть видно
+                            page.locator("ytcp-thumbnails-compact-editor-uploader").first.scroll_into_view_if_needed(
+                                timeout=3000)
                             page.screenshot(path=str(shot_dir / "thumb_fail.png"))
                         except Exception:
                             pass
-                        res["thumb_why"] = _thumb_hint(page)
+                        log.warning("обложка (%s): подсказка Studio: %s", chan, res["thumb_why"] or "нет")
             else:
                 log.info("обложки нет: %s", thumb)
             _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",

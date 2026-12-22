@@ -82,8 +82,8 @@ def test_post_clicked_but_no_picker(create_ok):
 
 def test_no_create_button(monkeypatch):
     monkeypatch.setattr(social, "_ig_open_create", lambda page: False)
-    with pytest.raises(RuntimeError, match="не нашёл кнопку «Создать»"):
-        social._ig_open_picker(_Page())
+    with pytest.raises(RuntimeError, match="не нашёл кнопку «Создать».*Главная, Reels"):
+        social._ig_open_picker(_Page(panel=["Главная", "Reels"]))
 
 
 def test_timeout_becomes_short_step_reason(monkeypatch):

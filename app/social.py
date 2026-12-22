@@ -170,18 +170,19 @@ def _ig_open_create(page) -> bool:
 IG_POST_WORDS = ["Публикация", "Post"]
 
 
-def _mark_ig_post(page) -> list:
+def _mark_ig_post(page, panel_only: bool = False) -> list:
     """В новом Instagram «Создать» не открывает окно сразу, а раскрывает в боковой панели подменю
     «Публикация / Прямой эфир / Реклама». Помечает видимый пункт «Публикация». [] — нашёл; иначе —
     видимые подписи панели, чтобы в ошибке было видно, что там на самом деле.
     Видимость важна: в странице есть скрытые элементы с тем же текстом, и `.first` попадал на них."""
-    return page.evaluate("""(words) => {
+    return page.evaluate("""([words, panelOnly]) => {
         document.querySelectorAll('[data-sb-post]').forEach(e => e.removeAttribute('data-sb-post'));
         const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
             return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
         const own = e => (e.innerText || e.textContent || '').trim();
-        const hits = [...document.querySelectorAll('span, div, a, [role="link"], [role="button"], [role="menuitem"]')]
+        let hits = [...document.querySelectorAll('span, div, a, [role="link"], [role="button"], [role="menuitem"]')]
             .filter(e => words.includes(own(e)) && vis(e) && !e.closest('div[role="dialog"]'));
+        if (panelOnly) hits = hits.filter(e => e.getBoundingClientRect().left < 260);
         // самый глубокий элемент с этим текстом, кликаем по ссылке/кнопке вокруг него
         const hit = hits.find(e => !hits.some(o => o !== e && e.contains(o)));
         if (hit) {
@@ -192,7 +193,7 @@ def _mark_ig_post(page) -> list:
         return [...document.querySelectorAll('a, [role="link"], [role="button"]')]
             .filter(e => vis(e) && e.getBoundingClientRect().left < 260)
             .map(own).filter(t => t && t.length < 30).slice(0, 14);
-    }""", IG_POST_WORDS) or []
+    }""", [IG_POST_WORDS, panel_only]) or []
 
 
 # поле выбора файла окна «Создание публикации»; не любое input[type=file] страницы
@@ -211,12 +212,16 @@ def _ig_open_picker(page):
     """«Создать» → (если раскрылось подменю) «Публикация» → в странице появляется поле выбора файла."""
     seen: list = []
     for attempt in range(2):
-        if not _ig_open_create(page):
-            raise RuntimeError("не нашёл кнопку «Создать» — Instagram сменил вёрстку, нужен скрин")
-        page.wait_for_timeout(1500)
-        if _ig_file_input(page, 2500):   # старый вид: окно «Создание публикации» открылось сразу
-            return
-        seen = _mark_ig_post(page)
+        if _ig_open_create(page):
+            page.wait_for_timeout(1500)
+            if _ig_file_input(page, 2500):   # старый вид: окно «Создание публикации» открылось сразу
+                return
+            seen = _mark_ig_post(page)
+        else:   # с декабря 2026 кнопки «Создать» нет: «Публикация» сразу в панели, под строкой «Создать новое»
+            seen = _mark_ig_post(page, panel_only=True)
+            if seen:
+                raise RuntimeError("не нашёл кнопку «Создать» — Instagram сменил вёрстку. В панели: "
+                                   + ", ".join(seen)[:200])
         if not seen:
             try:
                 page.locator("[data-sb-post]").first.click(timeout=5000)

@@ -1,6 +1,7 @@
 """Работа с видео: анализ, поиск склеек, громкость, трекинг лица, рендер 9:16."""
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -98,14 +99,20 @@ def loudness_per_sec(path: Path) -> np.ndarray:
          "-f", "s16le", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    vals = []
+    vals, hung = [], threading.Event()
+    guard = threading.Timer(FFMPEG_TIMEOUT, lambda: (hung.set(), proc.kill()))   # завис — не держим очередь вечно
+    guard.daemon = True
+    guard.start()
     while True:
         buf = proc.stdout.read(sr * 2)
         if not buf:
             break
         a = np.frombuffer(buf, dtype=np.int16).astype(np.float32)
         vals.append(float(np.sqrt(np.mean(a * a))) + 1e-3)
+    guard.cancel()
     proc.wait()
+    if hung.is_set():
+        raise RuntimeError(f"ffmpeg завис на замере громкости: не закончил за {FFMPEG_TIMEOUT // 60} мин")
     if not vals:
         return np.zeros(1)
     return 20 * np.log10(np.array(vals) / 32768)

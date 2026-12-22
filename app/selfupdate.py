@@ -6,6 +6,7 @@
 """
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,13 +28,16 @@ def _rotate_log():
             old.unlink(missing_ok=True)
             log.rename(old)
         except OSError:
-            # на Windows bot.log держит открытым start_bot.bat (вывод «>>» в него) — переименовать нельзя.
-            # Копируем и обрезаем: cmd дописывает в конец файла, так что дальше лог пишется с нуля
+            # на Windows bot.log держит открытым start_bot.bat (вывод «>>» в него) — ни переименовать,
+            # ни открыть на запись нельзя. Копируем и обрезаем через свой же вывод: это и есть bot.log
             try:
-                import shutil
                 shutil.copyfile(log, old)
-                with open(log, "r+b") as f:
-                    f.truncate(0)
+                fd = sys.stdout.fileno()
+                if not os.path.samestat(os.fstat(fd), log.stat()):
+                    raise OSError("вывод идёт не в bot.log")
+                sys.stdout.flush()
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)   # иначе следующая строка легла бы на старое место, после нулей
             except OSError as e:
                 print("лог не обрезан (занят):", e)
 

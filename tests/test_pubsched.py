@@ -1,5 +1,6 @@
 """Выкладка волнами: слоты 12:00/12:20…, тишина между волнами, сгоревшая волна, лимит, пауза, перезапуск."""
 import asyncio
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,7 +88,11 @@ def _setup(tmp_path, monkeypatch, q, chans, limits=None, settings=None, now=None
         async def put(self, x):
             put.append(x)
     g = {"sched": "waves", **(settings or {})}
-    ui.B = SimpleNamespace(get_global=lambda: g, YTQ=Q(), yt_chan=lambda c: chans[c],
+    for c in chans:
+        (tmp_path / f"{c}.mp4").write_bytes(b"x")
+        os.utime(tmp_path / f"{c}.mp4", (1, 1))   # одного возраста: порядок — как в очереди
+    monkeypatch.setattr(ui, "BROKEN", tmp_path / "broken.json")
+    ui.B = SimpleNamespace(get_global=lambda: g, OUTBOX=tmp_path, YTQ=Q(), yt_chan=lambda c: chans[c],
                            CHAN_ICON={"game": "🎮 игры", "kino": "🎥 кино"})
     ui.PUBLISHING["cid"] = None
     return store, put
