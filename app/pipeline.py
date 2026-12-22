@@ -422,6 +422,9 @@ def analyze(src: Path, st: dict, progress) -> dict:
     не распознают речь и не смотрят сцены заново."""
     extra = {k: st.get(k) for k in ANALYSIS_KEYS}
     extra["ranges"] = bool(st.get("ranges"))
+    if st.get("ranges") and st.get("asr", "fast") == "fast" and st.get("pick") != "seq":
+        # речь распознана только в этих кусках (speech_windows) — для других таймкодов анализ не годится
+        extra["ranges"] = [[float(a), float(b)] for a, b in st["ranges"]]
     extra["camps"] = sorted(st.get("_camps") or {})
     A = srccache.load_analysis(src, extra)
     if A is not None:
@@ -1019,6 +1022,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
              "film": st.get("film") or film_name(A) or A.get("src_title", ""), "cover": cov,
+             "cover_text": cover.cover_text(c) if cov else "",
              "game_name": A.get("game", ""), "pattern": c.get("pattern", ""),
              "dur": round(pi["duration"], 2),
              "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"],
