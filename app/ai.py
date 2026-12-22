@@ -63,11 +63,15 @@ def transcribe(path, progress=None, content: str = "auto", model: str = "") -> d
 def _load_audio(path) -> np.ndarray:
     """Звук 16 кГц моно через ffmpeg (без PyAV — у него ломается совместимость)."""
     import subprocess
+    from .media import FFMPEG_TIMEOUT
 
-    raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
-         "-f", "s16le", "-"], capture_output=True, check=True,
-    ).stdout
+    try:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+             "-f", "s16le", "-"], capture_output=True, check=True, timeout=FFMPEG_TIMEOUT,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ffmpeg завис на чтении звука: не закончил за {FFMPEG_TIMEOUT // 60} мин") from None
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
