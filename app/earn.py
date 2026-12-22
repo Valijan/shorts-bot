@@ -127,7 +127,7 @@ def _info(vid: str, client: str = "") -> dict:
     return {"views": int(i.get("view_count") or 0), "views_raw": i.get("view_count"),
             "dur": float(i.get("duration") or 0),
             "title": i.get("title") or "", "desc": i.get("description") or "",
-            "ts": float(i.get("timestamp") or 0)}
+            "ts": float(i.get("timestamp") or 0), "privacy": i.get("availability") or ""}
 
 
 def owners() -> dict:
@@ -494,12 +494,16 @@ def _infos(ids: list[str], progress=None) -> dict:
     def one(vid):
         try:
             i = _info(vid)
-            if i["views"] and not i["dur"]:   # при частых запросах YouTube не отдаёт длину и дату — спросить иначе
-                i = _info(vid, "mweb")
-            return vid, i
         except Exception as e:
             log.warning("review %s: %s", vid, e)
             return vid, None
+        if i["views"] and not i["dur"]:   # при частых запросах YouTube не отдаёт длину и дату — спросить иначе
+            try:
+                more = _info(vid, "mweb")   # первый ответ не теряем: берём только то, чего в нём не было
+                i = {**i, **{k: more[k] for k in ("dur", "ts", "privacy") if not i.get(k) and more.get(k)}}
+            except Exception as e:
+                log.warning("review %s (повтор): %s", vid, e)
+        return vid, i
     out = {}
     with ThreadPoolExecutor(3) as ex:
         for k, (vid, i) in enumerate(ex.map(one, ids), 1):
@@ -526,7 +530,7 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
         titles.setdefault(v, o.get("title", ""))
     tags = (c.get("tags") or "").split()   # открываем только ролики этого стримера: на весь канал YouTube
     mine = [v for v, t in titles.items()   # отвечает «слишком много запросов»
-            if own.get(v, {}).get("camp") == cid or not t or any(_has(x, t) for x in tags)]
+            if own.get(v, {}).get("camp") == cid or (not t and v not in own) or any(_has(x, t) for x in tags)]
     infos = _infos(mine, progress)
     rates, win = parse_rates(c.get("rates") or c.get("raw") or ""), window_days(c)
     first = min((need for need, _ in rates), default=0)
@@ -536,7 +540,7 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
         if vid in infos and not (i["dur"] or i["views"]):   # удалён: yt-dlp иногда отдаёт пустышку вместо ошибки
             i = None
         if not i and vid in mine:
-            lost += (o or {}).get("camp") == cid
+            lost += 1
             continue
         key = title_key(i["title"] if i else title)
         seen[key] = seen.get(key, 0) + 1

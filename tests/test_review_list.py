@@ -51,7 +51,7 @@ def test_only_good_clips_sorted(channel):
     camps = channel({"a": clip("Первый хороший", 900), "b": clip("Второй хороший", 30000),
                      "short": clip("Короткий ролик", 1600, dur=13), "few": clip("Почти без просмотров", 8),
                      "notag": clip("Без тегов совсем", 700, tags=""), "gone": None,
-                     "stub": clip("youtube video", 0, dur=0), "hid": clip("Закрытый ролик", 500, privacy="private")})
+                     "stub": clip("youtube video", 0, dur=0), "hid": clip("Закрытый ролик", 500, privacy="unlisted")})
     r = earn.review_list(camps, "o")
     assert ids(r) == ["b", "a"]
     why = {t.split(" #")[0].strip(): w for t, _, w in r["skip"]}
@@ -95,6 +95,31 @@ def test_unknown_length_is_asked_again_then_flagged(channel, monkeypatch):
     monkeypatch.setattr(earn, "_info", lambda vid, client="":
                         {**info(vid), "dur": answers.pop(0)} if vid == "a" else info(vid))
     assert "короче 15" in earn.review_list(camps, "o")["skip"][0][2]
+
+
+def test_failed_retry_keeps_first_answer(channel, monkeypatch):
+    camps = channel({"a": clip("Длина не пришла", 60000, dur=0)})
+    info = earn._info
+    for second in (None, {"title": "", "desc": "", "views": 0, "dur": 0.0, "ts": 0.0}):
+        def ask(vid, client="", second=second):
+            if not client:
+                return info(vid)
+            if second is None:
+                raise RuntimeError("429")
+            return second
+        monkeypatch.setattr(earn, "_info", ask)
+        r = earn.review_list(camps, "o")
+        assert ids(r) == ["a"] and r["lost"] == 0 and "длина" in r["items"][0]["hand"][0]
+
+
+def test_unopened_clip_outside_journal_is_reported(channel, monkeypatch):
+    camps = channel({"a": clip("Выложен руками", 900)}, own={"z": {"camp": "x", "ts": 0}})
+
+    def down(vid, client=""):
+        raise RuntimeError("429")
+    monkeypatch.setattr(earn, "_info", down)
+    r = earn.review_list(camps, "o")
+    assert r["lost"] == 1 and "Не открылись" in earn.review_note(CAMP, r, time.time())
 
 
 def test_opens_only_this_streamers_clips(channel, monkeypatch):
