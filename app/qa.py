@@ -62,6 +62,8 @@ def check(path: Path, expect: dict) -> dict:
         probs.append(f"короче 15 с ({dur:.0f} с) — стримеры такие не засчитывают")
     if not info.get("audio"):
         probs.append("нет звука")
+    elif (mute := media.silence(path)) > max(media.MUTE_MAX, dur * 0.15):
+        probs.append(f"{mute:.0f} с из {dur:.0f} без звука")
     imgs = frames(path, dur)
     if imgs and _dark(imgs):
         probs.append("чёрный экран")

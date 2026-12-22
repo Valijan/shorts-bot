@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import config as cfg
 from . import ytvod
-from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, vod_chat
+from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, muted_spans, vod_chat, with_sound
 
 log = logging.getLogger(__name__)
 
@@ -152,6 +152,16 @@ class NightRun(threading.Thread):
             mark()
             self.on_event(f"🌙 <b>{login}</b>: всплесков в чате не нашёл. Иду дальше.")
             return 0, " — всплесков нет"
+        muted = 0
+        if not yt:   # Twitch вырезает звук под чужой музыкой — такие моменты вышли бы немыми
+            self.state = "проверяю, где в записи есть звук"
+            ok = with_sound(found, muted_spans(vod["id"]))
+            muted, found = len(found) - len(ok), ok
+        if muted:
+            self.on_event(f"🔇 <b>{login}</b>: пропускаю моментов: {muted} — Twitch вырезал в них звук из-за музыки.")
+        if not found:
+            mark()
+            return 0, " — во всех моментах вырезан звук"
         # порядок — от самого яркого: «➖/➕» на табло меняют, сколько из них возьмём, прямо во время разбора
         from .chatmood import rank
         ranked = sorted(found, key=rank, reverse=True)[:50]
@@ -159,8 +169,9 @@ class NightRun(threading.Thread):
         d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
         sent = 0
-        k = 0
-        while k < min(self.per, len(ranked)):
+        k = fails = 0
+        # немой или нескачанный момент места не занимает: берём следующий, но не больше 10 лишних попыток
+        while sent < self.per and k < min(self.per + 10, len(ranked)):
             m = ranked[k]
             k += 1
             self._wait_queue(2)            # не заваливаем очередь — монтаж идёт по одному
@@ -168,14 +179,19 @@ class NightRun(threading.Thread):
             if self.stop_ev.is_set():
                 mark()
                 return sent, " — остановлено"
-            self.state = f"качаю момент {k}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
+            self.state = f"качаю момент {sent + 1}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
             if (ytvod.grab if yt else grab)(vod["id"], m["start"], m["end"], out):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"]}, login)
+                fails = 0
                 if sent == 1:
                     mark()
+            else:
+                fails += 1
+                if fails >= 5:   # похоже, дело не в моментах, а в сети — не перебираем всю запись
+                    break
         self.state = "домонтирую последние клипы"
         self._wait_queue(0)                # к следующему стримеру — только когда очередь пуста
         return sent, ""

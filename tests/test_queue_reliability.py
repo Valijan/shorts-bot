@@ -188,6 +188,7 @@ def _night(monkeypatch, tmp_path, chat, grab=True):
     run = night.NightRun(["a"], 2, tmp_path / "n", lambda *a: marks.append("клип"), lambda *a: None, lambda: 0,
                          on_vod=lambda *a: marks.append("разобрано"),
                          vods={"a": {"id": "v1", "dur": 4000, "live": False, "ago": 10}})
+    monkeypatch.setattr(night, "muted_spans", lambda vid: [])
     monkeypatch.setattr(night, "vod_chat", chat)
     monkeypatch.setattr(night, "grab", lambda *a: grab)
     monkeypatch.setattr(night, "find_moments", lambda *a, **k: [{"start": 1, "end": 2}, {"start": 5, "end": 6}])

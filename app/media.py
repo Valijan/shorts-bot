@@ -1,6 +1,7 @@
 """Работа с видео: анализ, поиск склеек, громкость, трекинг лица, рендер 9:16."""
 import json
 import logging
+import re
 import subprocess
 import threading
 import time
@@ -74,6 +75,16 @@ def quiet(cmd, timeout: int = 120, text: bool = False):
         log.warning("%s завис: не ответил за %d с", Path(str(cmd[0])).stem, timeout)
         empty = "" if text else b""
         return subprocess.CompletedProcess(cmd, 124, empty, empty)
+
+
+MUTE_MAX = 3.0   # столько секунд тишины в моменте — уже брак
+
+
+def silence(path: Path, db: int = -70) -> float:
+    """Сколько секунд в файле ничего не слышно (куски от 2 с). Тише −70 дБ — звука нет, а не тихая сцена."""
+    r = quiet(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path), "-vn", "-map", "0:a:0?",
+               "-af", f"silencedetect=n={db}dB:d=2", "-f", "null", "-"], text=True)
+    return sum(float(x) for x in re.findall(r"silence_duration: ([\d.]+)", r.stderr or ""))
 
 
 STALL = 600   # столько секунд ffmpeg может не отдавать ни одного кадра

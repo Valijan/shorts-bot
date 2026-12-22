@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
+from .media import MUTE_MAX, silence
 from .live import BOTS, SEG, UA, WARMUP, WIN, Detector
 
 log = logging.getLogger(__name__)
@@ -189,6 +190,46 @@ def strongest(moments: list[dict], limit: int) -> list[dict]:
     return sorted(top, key=lambda m: m["start"])
 
 
+def parse_muted(playlist: str) -> list[tuple[float, float]]:
+    """Куски записи, где Twitch вырезал звук (музыка с правами): в списке файлов они «…-muted»."""
+    out, t, d = [], 0.0, 0.0
+    for line in playlist.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            try:
+                d = float(line[8:].split(",")[0])
+            except ValueError:
+                d = 0.0
+        elif line and not line.startswith("#"):
+            if "muted" in line.rsplit("/", 1)[-1]:
+                if out and t - out[-1][1] < 0.5:
+                    out[-1] = (out[-1][0], t + d)
+                else:
+                    out.append((t, t + d))
+            t, d = t + d, 0.0
+    return out
+
+
+def muted_spans(vid: str) -> list[tuple[float, float]]:
+    """Где в записи нет звука. Не узнали — пусто: тишину поймает проверка скачанного куска (grab)."""
+    try:
+        r = subprocess.run(["streamlink", "--stream-url", f"https://www.twitch.tv/videos/{vid}", cfg.LIVE_QUALITY],
+                           capture_output=True, text=True, timeout=90)
+        url = r.stdout.strip()
+        if r.returncode != 0 or not url.startswith("https://"):
+            raise RuntimeError((r.stderr or r.stdout)[-200:])
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as f:
+            return parse_muted(f.read().decode("utf-8", "replace"))
+    except Exception as e:
+        log.warning("vod %s: не узнал, где вырезан звук: %s", vid, e)
+        return []
+
+
+def with_sound(moments: list[dict], spans: list[tuple[float, float]]) -> list[dict]:
+    """Моменты, которые не задевают куски без звука."""
+    return [m for m in moments if not any(m["start"] < b and m["end"] > a for a, b in spans)]
+
+
 def _start_time(path: Path) -> float | None:
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
@@ -224,6 +265,10 @@ def grab(vid: str, a: float, b: float, out: Path) -> bool:
     raw.unlink(missing_ok=True)
     if r.returncode != 0:
         log.warning("grab cut failed: %s", r.stderr[-300:])
+        return False
+    if (quiet := silence(out)) > MUTE_MAX:
+        log.warning("grab %s %s: %.0f с без звука — момент пропускаю", vid, hms(a), quiet)
+        out.unlink(missing_ok=True)
         return False
     return out.exists() and out.stat().st_size > 0
 
@@ -279,16 +324,19 @@ class Backfill(threading.Thread):
             self.on_event(f"⏪ <b>{self.label}</b>: чат записи пуст — моменты в начале эфира найти не по чему.")
             return
         all_m = find_moments(msgs, upto, **self.det)
+        if all_m:
+            all_m = with_sound(all_m, muted_spans(vod["id"]))
         moments = strongest(all_m, cfg.LIVE_BACKFILL_MAX)
         self.found = len(moments)
         if not moments:
-            self.state = "в начале эфира всплесков не было"
-            self.on_event(f"⏪ <b>{self.label}</b>: за первые {hms(upto)} всплесков в чате не было.")
+            self.state = "в начале эфира подходящих моментов не было"
+            self.on_event(f"⏪ <b>{self.label}</b>: за первые {hms(upto)} подходящих моментов не было.")
             return
         extra = f" (из {len(all_m)} взял самые сильные)" if len(all_m) > len(moments) else ""
         self.on_event(f"⏪ <b>{self.label}</b>: за первые {hms(upto)} нашёл моментов: {len(moments)}{extra}. "
                       "Монтирую по порядку.")
-        for m in moments:
+        spare = 10
+        for m in moments:   # список может дорасти: вместо немого момента берём запасной
             while self.busy() > 2 and not self.stop.wait(5):
                 pass   # не заваливаем очередь: живые моменты не должны ждать долго
             if self.stop.is_set():
@@ -301,6 +349,10 @@ class Backfill(threading.Thread):
                     self.on_clip(out, {**m, "at": m["start"]})
                 except Exception:
                     log.exception("on_clip")
+            elif spare > 0:   # немой или нескачанный кусок: вместо него — следующий по силе
+                spare -= 1
+                rest = [x for x in all_m if x not in moments]
+                moments += strongest(rest, 1)
         self.state = f"начало эфира разобрано: {self.sent} клипов"
 
 
