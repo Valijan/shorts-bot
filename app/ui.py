@@ -656,7 +656,7 @@ def social_left(meta: dict, chan: str) -> list:
 
 def can_ig(meta: dict, chan: str) -> bool:
     """Показывать ли под клипом «В Instagram»: не 18+, ещё не там, кампания стримера не против."""
-    if meta.get("adult") or "ig" in (meta.get("done") or []) + (meta.get("skip") or []):
+    if meta.get("rights") or meta.get("adult") or "ig" in (meta.get("done") or []) + (meta.get("skip") or []):
         return False
     return not meta.get("camp") or not meta.get("only") or "ig" in meta["only"]
 
@@ -670,7 +670,8 @@ def send_to_ig(cid: str) -> tuple[str, str]:
         return "", "Клип уже вышел или удалён. Вышедшие можно отправить так: 📤 Публикация → 📲 Старые клипы"
     chan = B.meta_chan(meta)
     if not can_ig(meta, chan):
-        return "", ("18+ в Instagram не выкладываю" if meta.get("adult") else "Этот клип в Instagram уже отправлен"
+        return "", ("YouTube нашёл в клипе чужой контент — в Instagram не отправляю" if meta.get("rights")
+                    else "18+ в Instagram не выкладываю" if meta.get("adult") else "Этот клип в Instagram уже отправлен"
                     if "ig" in (meta.get("done") or []) + (meta.get("skip") or [])
                     else "Кампания этого стримера не разрешает Instagram")
     if cid in _busy_cids():
@@ -777,6 +778,53 @@ async def publish(bot: Bot, cid: str, chat: int):
         PUBLISHING["cid"] = None
 
 
+async def _rights_stop(bot: Bot, chat: int, cid: str, meta: dict, mf: Path, res: dict):
+    """Проверка YouTube нашла чужой контент: клип остаётся у владельца, на другие площадки тоже не идёт."""
+    block = res["rights"] == "block"
+    meta.update(approved=False, rights=res["rights"],
+                qa=["YouTube заблокирует: авторские права" if block else "YouTube нашёл чужой контент"])
+    for k in ("qa_ok", "rights_ok"):
+        meta.pop(k, None)
+    mf.write_text(json.dumps(meta, ensure_ascii=False))
+    _give_back(cid)
+    film = clip_film(meta["title"]) if meta.get("content") == "movie" and "|" in meta["title"] else ""
+    text = (f"🛡 <b>Не выложил «{html.escape(meta['title'][:60])}»</b>\n"
+            + ("YouTube до публикации нашёл чужой контент и заблокировал бы ролик."
+               if block else "YouTube до публикации нашёл чужой контент. Ролик будет виден, но доход уйдёт правообладателю.")
+            + ("" if res.get("again") else "\nЧерновик удалил." if res.get("draft_deleted") else "\nЧерновик остался в Studio — удали его там."))
+    if film:
+        text += f"\n\nБольше не резать и не выкладывать: <code>/banfilm {html.escape(film)}</code>"
+    row = [] if block else [Btn(text="📤 Выложить всё равно", callback_data=f"ui:qa_ok:{cid}")]
+    try:
+        await bot.send_message(chat, text, reply_markup=kb(row) if row else None)
+    except Exception:   # клип уже отложен и виден в «Публикации»: обычный «Повторить» тут только навредит
+        log.exception("%s: сообщение о правах не ушло", cid)
+
+
+def clip_film(title: str) -> str:
+    """Фильм из названия клипа «крючок | Фильм #теги»."""
+    return re.sub(r"\s*#.*$", "", title.rsplit("|", 1)[-1]).strip()
+
+
+def _hold_ban(mf: Path, meta: dict, ban: str):
+    meta.update(approved=False, qa=[f"«{ban}» в списке /banfilm"])
+    meta.pop("qa_ok", None)
+    mf.write_text(json.dumps(meta, ensure_ascii=False))
+
+
+def hold_banned() -> int:
+    """Фильм запретили: его готовые клипы убираем из очереди разом. Возвращает, сколько их."""
+    held, busy = set(), _busy_cids()
+    for mf in B.OUTBOX.glob("*.json"):
+        meta = store.read_json(mf, {}) or {}
+        if mf.stem not in busy and meta.get("content") == "movie" and (ban := B.film_banned(clip_film(meta.get("title", "")))):
+            _hold_ban(mf, meta, ban)
+            held.add(mf.stem)
+    if held:   # только из очереди: сами файлы остаются
+        _q_save([x for x in _q() if x[0] not in held])
+    return len(held)
+
+
 async def _publish(bot: Bot, cid: str, chat: int):
     f, mf = B.OUTBOX / f"{cid}.mp4", B.OUTBOX / f"{cid}.json"
     if not f.exists():
@@ -785,6 +833,15 @@ async def _publish(bot: Bot, cid: str, chat: int):
     meta = json.loads(mf.read_text())
     g = B.get_global()
     chan = B.meta_chan(meta)
+    if meta.get("content") == "movie" and (ban := B.film_banned(clip_film(meta.get("title", "")))):
+        # фильм запретили уже после нарезки: клип не выкладываем и слот канала не тратим
+        _hold_ban(mf, meta, ban)
+        _give_back(cid)
+        await bot.send_message(chat, f"🚫 Не выложил «{html.escape(meta.get('title', '')[:60])}»: "
+                                     f"«{html.escape(ban)}» в списке /banfilm.", disable_notification=True)
+        return
+    if meta.get("rights") and not meta.get("rights_ok"):   # уже проверяли: не загружаем второй раз, ждём решения
+        return await _rights_stop(bot, chat, cid, meta, mf, {"rights": meta["rights"], "again": True})
     if meta.get("camp"):   # условия кампании стримера: без обязательных тегов просмотры не засчитают
         # кампании того, кто нарезал клип; у старых клипов uid нет — как раньше, владелец
         main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
@@ -922,7 +979,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             try:
                 res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
                                               g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg",
-                                              on_publish=sent)
+                                              on_publish=sent, **({"rights_ok": True} if meta.get("rights_ok") else {}))
             except Exception as e:   # браузер занят или не открылся
                 log.warning("youtube: %s", e)
                 res = {"ok": False, "error": str(e)[:300], "published": bool(meta.get("yt_sent"))}
@@ -945,6 +1002,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0)
         if res.get("thumb_off"):
             await _thumb_off(bot, chat, chan, res)
+        if p == "yt" and res.get("rights"):   # YouTube сам нашёл чужое до публикации — клип не вышел, канал цел
+            return await _rights_stop(bot, chat, cid, meta, mf, res)
         if p == "yt" and res.get("ok"):
             try:   # запоминаем: этот клип этого видео уже на канале — повторно не выкладываем
                 B.note_published(meta.get("key", ""), res.get("url", ""))
@@ -992,6 +1051,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
             item["url"] = item["url"] or res.get("url") or ""
             if res.get("private_fallback"):
                 item["marks"].append("18+ не нашёл — загрузил приватно")
+            if res.get("rights_unknown"):
+                item["marks"].append("права YouTube проверить не успел")
             if res.get("no_desc"):
                 item["marks"].append("без описания")
             if p == "yt" and not res.get("thumb") and not res.get("dup"):
@@ -1754,7 +1815,7 @@ def set_view(uid: int, kino: bool = False):
              for k, t in (("square", "Кадр фильма: квадрат"), ("full", "📱 Весь экран"))]
     cov = [Btn(text=("✅ " if st.get("cover", "on") == k else "") + t, callback_data=f"ui:s:cover:{k}")
            for k, t in (("on", "🖼 Обложка: вкл"), ("off", "выкл"))]
-    bed = [Btn(text=("✅ " if st.get("movie_music", "on") == k else "") + t, callback_data=f"ui:s:movie_music:{k}")
+    bed = [Btn(text=("✅ " if st.get("movie_music", "off") == k else "") + t, callback_data=f"ui:s:movie_music:{k}")
            for k, t in (("on", "🎵 Тихий бит под сценой: вкл"), ("off", "выкл"))]
     if kino:   # всё, что касается только фильмов, — отдельным экраном
         return ("🎥 <b>Настройки для фильмов</b>",
@@ -2282,6 +2343,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         if not meta:
             return await c.answer("Клип уже удалён", show_alert=True)
         meta["qa_ok"] = True
+        if meta.get("rights") == "claim":   # блокировку пропустить нельзя
+            meta.pop("rights")
+            meta["rights_ok"] = True
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer("Поставил в очередь на выкладку")
