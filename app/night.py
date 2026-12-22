@@ -169,7 +169,7 @@ class NightRun(threading.Thread):
         d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
         sent = 0
-        k = 0
+        k = fails = 0
         # немой или нескачанный момент места не занимает: берём следующий, но не больше 10 лишних попыток
         while sent < self.per and k < min(self.per + 10, len(ranked)):
             m = ranked[k]
@@ -185,8 +185,13 @@ class NightRun(threading.Thread):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"]}, login)
+                fails = 0
                 if sent == 1:
                     mark()
+            else:
+                fails += 1
+                if fails >= 5:   # похоже, дело не в моментах, а в сети — не перебираем всю запись
+                    break
         self.state = "домонтирую последние клипы"
         self._wait_queue(0)                # к следующему стримеру — только когда очередь пуста
         return sent, ""

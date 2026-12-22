@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
+from .media import MUTE_MAX, silence
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +124,10 @@ def grab(vid: str, a: float, b: float, out: Path) -> bool:
         return False
     if r.returncode != 0:   # файл мог остаться недокачанным — не отдаём его
         log.warning("yt grab %s %.0f: %s", vid, a, (r.stderr or r.stdout)[-300:])
+        out.unlink(missing_ok=True)
+        return False
+    if out.exists() and (quiet := silence(out)) > MUTE_MAX:
+        log.warning("yt grab %s %.0f: %.0f с без звука — момент пропускаю", vid, a, quiet)
         out.unlink(missing_ok=True)
         return False
     return out.exists() and out.stat().st_size > 0

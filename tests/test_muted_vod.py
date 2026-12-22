@@ -114,3 +114,30 @@ def test_clip_with_cut_out_sound_is_not_published(tmp_path, monkeypatch):
     bad = qa.check(_video(tmp_path / "a.mp4", "if(lt(t,12),0,1)"), exp)
     assert not bad["ok"] and any("без звука" in p for p in bad["problems"])
     assert qa.check(_video(tmp_path / "b.mp4", "1"), exp)["ok"]
+
+
+def test_catching_up_takes_a_spare_moment_instead_of_a_silent_one(monkeypatch, tmp_path):
+    import threading
+    all_m = [{"start": float(t), "end": t + 30.0} for t in (600, 1200, 1800)]
+    got = []
+    monkeypatch.setattr(backfill, "current_vod", lambda login: {"id": "1", "elapsed": 4000})
+    monkeypatch.setattr(backfill, "vod_chat", lambda *a, **k: ["x"])
+    monkeypatch.setattr(backfill, "find_moments", lambda *a, **k: all_m)
+    monkeypatch.setattr(backfill, "muted_spans", lambda vid: [])
+    monkeypatch.setattr(backfill, "strongest", lambda ms, n: ms[:n])
+    monkeypatch.setattr(backfill.cfg, "LIVE_BACKFILL_MAX", 2)
+    monkeypatch.setattr(backfill, "grab", lambda vid, a, b, out: a != 600)
+    backfill.Backfill("a", "A", tmp_path, threading.Event(), lambda p, m: got.append(m["at"]), lambda t: None)._run()
+    assert got == [1200, 1800]
+
+
+def test_network_failure_does_not_walk_the_whole_recording(monkeypatch, tmp_path):
+    tried = []
+    monkeypatch.setattr(night, "vod_chat", lambda *a, **k: ["x"])
+    monkeypatch.setattr(night, "muted_spans", lambda vid: [])
+    monkeypatch.setattr(night, "grab", lambda vid, a, b, out: tried.append(a))
+    monkeypatch.setattr(night, "find_moments", lambda *a, **k: [{"start": i, "end": i + 1} for i in range(40)])
+    monkeypatch.setattr("app.chatmood.rank", lambda m: 0)
+    night.NightRun(["a"], 10, tmp_path / "n", None, lambda t: None, lambda: 0,
+                   vods={"a": {"id": "v", "dur": 4000, "live": False, "ago": 1}}).run()
+    assert len(tried) == 5

@@ -77,6 +77,9 @@ def quiet(cmd, timeout: int = 120, text: bool = False):
         return subprocess.CompletedProcess(cmd, 124, empty, empty)
 
 
+MUTE_MAX = 3.0   # столько секунд тишины в моменте — уже брак
+
+
 def silence(path: Path, db: int = -70) -> float:
     """Сколько секунд в файле ничего не слышно (куски от 2 с). Тише −70 дБ — звука нет, а не тихая сцена."""
     r = quiet(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path), "-vn", "-map", "0:a:0?",

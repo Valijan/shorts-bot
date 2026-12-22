@@ -18,14 +18,13 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
-from .media import silence
+from .media import MUTE_MAX, silence
 from .live import BOTS, SEG, UA, WARMUP, WIN, Detector
 
 log = logging.getLogger(__name__)
 
 GQL = "https://gql.twitch.tv/gql"
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # публичный ID сайта twitch.tv — работает без входа
-MUTE_MAX = 3.0   # столько секунд тишины в моменте — уже брак
 TAIL = 120.0   # последние 2 минуты записи ещё не выложены — их уже ловит живой режим
 
 Q_STREAM = ("query($l:String!){user(login:$l){stream{id createdAt archiveVideo{id}}"
@@ -336,7 +335,8 @@ class Backfill(threading.Thread):
         extra = f" (из {len(all_m)} взял самые сильные)" if len(all_m) > len(moments) else ""
         self.on_event(f"⏪ <b>{self.label}</b>: за первые {hms(upto)} нашёл моментов: {len(moments)}{extra}. "
                       "Монтирую по порядку.")
-        for m in moments:
+        spare = 10
+        for m in moments:   # список может дорасти: вместо немого момента берём запасной
             while self.busy() > 2 and not self.stop.wait(5):
                 pass   # не заваливаем очередь: живые моменты не должны ждать долго
             if self.stop.is_set():
@@ -349,6 +349,10 @@ class Backfill(threading.Thread):
                     self.on_clip(out, {**m, "at": m["start"]})
                 except Exception:
                     log.exception("on_clip")
+            elif spare > 0:   # немой или нескачанный кусок: вместо него — следующий по силе
+                spare -= 1
+                rest = [x for x in all_m if x not in moments]
+                moments += strongest(rest, 1)
         self.state = f"начало эфира разобрано: {self.sent} клипов"
 
 
