@@ -348,7 +348,7 @@ def _scene_faces(src: Path, a: float, b: float, info: dict) -> list[dict]:
     return out
 
 
-def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
+def film_faces(src: Path, info: dict, cache: dict, progress=None) -> list[dict]:
     """Лица по ВСЕМУ фильму — по ключевым кадрам (декодер их отдаёт почти даром, это быстро даже
     на 2-часовом фильме). Считаем один раз на задачу и держим в cache."""
     if "film_faces" in cache:
@@ -377,6 +377,8 @@ def film_faces(src: Path, info: dict, cache: dict) -> list[dict]:
                     if len(buf) < size:
                         break
                     frames.append(len(frames))
+                    if progress and len(frames) % 100 == 0:   # заодно даёт отменить долгий поиск по сезону
+                        progress(len(frames))
                     fr = np.frombuffer(buf, dtype=np.uint8).reshape(H, W, 3)
                     if len(frames) <= 6000 or len(frames) % 2 == 0:   # очень частые ключевые кадры — через один
                         out.append((len(frames) - 1, _faces_in(fr, yunet, rec)))
@@ -453,6 +455,8 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
         hero, cand = None, scene   # без распознавания — просто самые крупные лица сцены
     else:
         clusters = sorted(_cluster(scene), key=lambda c: -sum(x["w"] ** 2 for x in c[1]))
+        if cache.get("hero_feat") is not None:   # владелец выбрал героя сезона — эдит про него
+            clusters.sort(key=lambda c: float(np.dot(c[0], np.asarray(cache["hero_feat"]))) <= 0.5)
         if rank >= len(clusters):
             return []
         hero = clusters[rank]
