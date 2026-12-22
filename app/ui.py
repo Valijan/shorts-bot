@@ -101,7 +101,7 @@ def _next_load() -> dict:
 def _fmt_ts(ts: float) -> str:
     n = now_local()
     t = datetime.fromtimestamp(ts, n.tzinfo)
-    if ts <= time.time():
+    if t <= n:
         return "сейчас"
     return t.strftime("%H:%M") + ("" if t.date() == n.date() else " завтра" if (t.date() - n.date()).days == 1
                                   else t.strftime(" %d.%m"))
