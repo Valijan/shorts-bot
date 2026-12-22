@@ -16,7 +16,7 @@ from app import bot as B, earn, ytapi  # noqa: E402
 D = 86400
 TAGS = "#oneshotmlbb #ваншотмлбб"
 CAMP = {"name": "Oneshot", "label": "TWITCH: Oneshotmlbb", "tags": TAGS, "min_len": 15, "window": "2 недели",
-        "rates": "50 000 — 1 000 ₽\n100 000 — 3 000 ₽", "contact": "@boss"}
+        "rates": "50 000 — 1 000 ₽\n100 000 — 3 000 ₽", "contact": "@boss", "sum_views": True}
 
 
 def clip(title, views, age=2, dur=20.0, tags=TAGS, **kw):
@@ -133,11 +133,21 @@ def test_opens_only_this_streamers_clips(channel, monkeypatch):
 
 
 def test_per_clip_rates(channel):
-    camp = {**CAMP, "sum_views": False}
+    camp = {k: v for k, v in CAMP.items() if k != "sum_views"}   # по умолчанию — за каждый ролик
     r = earn.review_list(channel({"a": clip("Большой ролик", 60000), "b": clip("Малый ролик", 40000)}, camp=camp), "o")
-    assert ids(r) == ["a"] and "меньше 50 000" in r["skip"][0][2]
+    assert ids(r) == ["a"] and [x[0] for x in r["below"]] == [40000] and not r["skip"]
     note = earn.review_note(camp, r, time.time())
-    assert "1 000 ₽" in note and "по сумме" not in note
+    assert "1 000 ₽" in note and "по сумме" not in note and "не хватает 10 000" in note
+
+
+def test_list_and_report_agree_when_snapshot_gap(channel):
+    camp, now = {k: v for k, v in CAMP.items() if k != "sum_views"}, time.time()
+    camps = channel({"a": clip("Был перерыв", 60000, age=20), "b": clip("Замеров не было", 120000, age=20)},
+                    snaps={"a": [[now - 9 * D, 48000]]}, camp=camp)
+    r = earn.review_list(camps, "o")
+    assert {x["id"]: x["sure"] for x in r["items"]} == {"a": True, "b": False}
+    assert abs(r["items"][1]["views"] - 52000) <= 1 and "<b>до 4 000 ₽" in earn.review_note(camp, r, now)
+    assert "не знает" in earn.review_note({**camp, "rates": ""}, r, now)
 
 
 def test_note_sum_and_deadline(channel):
