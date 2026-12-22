@@ -42,6 +42,8 @@ class Bot:
 def p(monkeypatch, tmp_path):
     monkeypatch.setattr(panel, "PANEL", tmp_path / "panel.json")
     monkeypatch.setattr(panel, "DAY", tmp_path / "day.json")
+    monkeypatch.setattr(panel.cfg, "ALLOWED_USERS", {7})
+    monkeypatch.setattr(panel, "INFLIGHT", set())
     for n in ("AWAY", "LAST", "RETRY_PIN"):
         monkeypatch.setattr(panel, n, {})
     bot, s = Bot(), {"text": "режу 10%"}
@@ -128,7 +130,7 @@ def test_blocked_chat_is_not_hammered(p):
 
 
 def _item(i, **k):
-    return {"t": "12:00", "icon": "🎮", "title": f"Клип <{i}>", "url": f"https://y/{i}", "plats": ["YouTube"],
+    return {"id": f"c{i}", "t": "12:00", "icon": "🎮", "title": f"Клип <{i}>", "url": f"https://y/{i}", "plats": ["YouTube"],
             "marks": [], **k}
 
 
@@ -145,6 +147,126 @@ def test_one_message_per_day(p):
     p.bot.msgs.pop(102)   # удалили — придёт заново, со всем списком
     asyncio.run(panel.published(p.bot, 7, "d2", _item(4)))
     assert "Вышло сегодня: 2" in p.bot.msgs[103]
+
+
+def test_same_clip_on_second_platform_is_one_row(p):
+    async def run():
+        await panel.published(p.bot, 7, "d1", _item(1, plats=["Instagram"], url=""))
+        await panel.published(p.bot, 7, "d1", _item(1))
+    asyncio.run(run())
+    t = p.bot.msgs[101]
+    assert "Вышло сегодня: 1" in t and "Instagram, YouTube" in t and "https://y/1" in t
+
+
+def test_only_owners_private_chat_is_live(p, monkeypatch):
+    """Группа и человек, у которого забрали доступ, живую Главную не получают."""
+    panel.store.write_json(panel.PANEL, {"7": {"pin": 1}, "8": {"top": 2}, "-5": {"top": 3}})
+    p.bot.msgs = {1: "", 2: "", 3: ""}
+    p.go()
+    assert p.bot.msgs == {1: "режу 10%", 2: "", 3: ""} and set(panel._load(panel.PANEL)) == {"7"}
+
+    async def answer(text, **k):
+        return await p.bot.send_message(-5, text)
+    asyncio.run(panel.open_home(SimpleNamespace(answer=answer, bot=p.bot), p.view))
+    assert "-5" not in panel._load(panel.PANEL)
+    asyncio.run(panel.refresh(p.bot, p.view, -5))
+    assert p.bot.log.count(("pin", 102)) == 0
+
+
+def test_one_bad_chat_does_not_stop_others(p, monkeypatch):
+    monkeypatch.setattr(panel.cfg, "ALLOWED_USERS", {6, 7})
+    panel.store.write_json(panel.PANEL, {"6": {"top": 1}, "7": {"pin": 2}})
+    p.bot.msgs = {1: "", 2: ""}
+    real = p.bot.edit_message_text
+
+    async def edit(text, chat_id, **k):
+        if chat_id == 6:
+            raise panel.TelegramForbiddenError(method=None, message="bot was blocked by the user")
+        await real(text, chat_id, **k)
+    p.bot.edit_message_text = edit
+    p.go()
+    assert p.bot.msgs[2] == "режу 10%" and set(panel._load(panel.PANEL)) == {"7"}
+
+
+def test_full_disk_does_not_repeat_home(p, monkeypatch):
+    def full(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(panel.store, "write_json", full)
+    for _ in range(3):
+        try:
+            p.go()
+        except OSError:
+            pass
+    assert len(p.bot.msgs) == 1
+
+
+def test_section_opened_during_refresh_wins(p):
+    p.go()
+    p.s["text"] = "новое"
+    real = p.bot.edit_message_text
+
+    async def slow(*a, **k):
+        await asyncio.sleep(0.2)
+        await real(*a, **k)
+    p.bot.edit_message_text = slow
+
+    async def handler(event, d):
+        p.bot.msgs[101] = "очередь"
+
+    async def run():
+        t = asyncio.create_task(panel.refresh(p.bot, p.view, 7))
+        await asyncio.sleep(0.05)
+        await panel.nav(handler, SimpleNamespace(data="ui:queue", message=SimpleNamespace(
+            message_id=101, chat=SimpleNamespace(id=7))), {})
+        await t
+    asyncio.run(run())
+    assert p.bot.msgs[101] == "очередь" and (7, 101) not in panel.LAST
+    panel.AWAY[(7, 101)] -= panel.AWAY_BACK
+    p.go()
+    assert p.bot.msgs[101] == "новое"
+
+
+def test_back_to_home_in_another_message_makes_it_live(p):
+    p.go()
+    p.bot.msgs[55] = "режу 10%"
+
+    async def handler(event, d):
+        pass
+    ev = SimpleNamespace(data="ui:home", bot=p.bot, message=SimpleNamespace(message_id=55, chat=SimpleNamespace(id=7)))
+    asyncio.run(panel.nav(handler, ev, {}))
+    p.s["text"] = "режу 90%"
+    p.go()
+    assert p.bot.msgs == {101: "режу 90%", 55: "режу 90%"}
+
+
+def test_publish_crash_names_the_clip(p, monkeypatch, tmp_path):
+    from app import bot as B
+    kb = []
+
+    async def crash(*a):
+        raise RuntimeError("браузер занят")
+
+    async def send(chat, text, reply_markup=None, **k):
+        kb.append(reply_markup)
+        p.bot.msgs[len(kb)] = text
+        raise RuntimeError("telegram")   # и сообщение не ушло — очередь публикаций всё равно живёт
+
+    async def run():
+        q = asyncio.Queue()
+        monkeypatch.setattr(B, "YTQ", q)
+        q.put_nowait(("a", 7))
+        q.put_nowait(("a", 7))
+        t = asyncio.create_task(B.yt_worker(p.bot))
+        await asyncio.wait_for(q.join(), 10)
+        t.cancel()
+    (tmp_path / "a.json").write_text('{"title": "Bitva"}')
+    (tmp_path / "a.mp4").write_bytes(b"x")
+    monkeypatch.setattr(B, "OUTBOX", tmp_path)
+    monkeypatch.setattr(B, "yt_kb", lambda *a: "повтор")
+    monkeypatch.setattr(B.ui, "publish", crash)
+    p.bot.send_message = send
+    asyncio.run(run())
+    assert len(kb) == 2 and kb[0] == "повтор" and "Bitva" in p.bot.msgs[1] and "браузер занят" in p.bot.msgs[1]
 
 
 def test_long_day_fits_into_message():

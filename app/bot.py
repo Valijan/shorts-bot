@@ -3278,7 +3278,15 @@ async def yt_worker(bot: Bot):
             await ui.publish(bot, cid, chat)
         except Exception as e:
             log.exception("publish worker")
-            await bot.send_message(chat, f"❌ Публикация: {html.escape(str(e)[:200])}")
+            meta = store.read_json(OUTBOX / f"{cid}.json", {}) or {}
+            left = bool(meta) and (OUTBOX / f"{cid}.mp4").exists()
+            try:
+                await bot.send_message(chat, f"❌ Не выложил «{html.escape((meta.get('title') or cid)[:80])}»: "
+                                             f"{html.escape(str(e)[:200])}"
+                                             + ("\n\nКлип не потерян — повтори кнопкой." if left else ""),
+                                       reply_markup=yt_kb(cid, bool(meta.get("adult"))) if left else None)
+            except Exception:   # Telegram недоступен — остальные клипы всё равно выкладываем
+                log.exception("publish worker: сообщение не ушло")
         finally:
             YTQ.task_done()
 
@@ -4453,15 +4461,19 @@ async def worker(bot: Bot):
                 if not (kb and any(b.callback_data == f"ui:det:{yt['id']}" for row in kb.inline_keyboard for b in row)):
                     rows = (kb.inline_keyboard if kb else []) + [details_row(yt["id"])]
                     kb = InlineKeyboardMarkup(inline_keyboard=rows)
-                if yt["block"]:
+                if yt["block"]:   # short_caption короткая — строка влезает всегда
                     cap += ("\n🔞 Похоже на откровенный контент (" + html.escape(", ".join(yt["reasons"])[:200])
                             + "). Сам публиковать не стал — реши кнопкой ниже.")
-            if r.get("yt_dup"):
-                cap += "\n♻️ Уже выложен на YouTube, второй раз не загружаю: " + html.escape(r["yt_dup"])
+            dup = ("\n♻️ Уже выложен на YouTube, второй раз не загружаю: " + html.escape(r["yt_dup"])
+                   if r.get("yt_dup") else "")
+            if len(cap) + len(dup) <= 1024:   # длиннее Telegram не примет, и упала бы вся нарезка
+                cap, dup = cap + dup, ""
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
                                  duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
                                  request_timeout=600, reply_markup=kb)
+            if dup:
+                await bot.send_message(chat, dup.strip(), disable_web_page_preview=True)
             if not yt and r.get("cover") and Path(r["cover"]).exists():   # с публикацией обложка — в «Деталях»
                 try:   # Telegram иногда не переваривает картинку — это не повод ронять всю нарезку
                     await bot.send_photo(chat, FSInputFile(r["cover"]), caption="🖼 Обложка к клипу")

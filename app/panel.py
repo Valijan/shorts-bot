@@ -4,7 +4,7 @@ import html
 import logging
 import time
 
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramMigrateToChat
 
 from . import config as cfg
 from . import store
@@ -18,6 +18,7 @@ AWAY_BACK = 600                       # ушли с Главной в друго
 AWAY: dict[tuple, float] = {}         # (чат, сообщение) → когда там открыли другой раздел
 LAST: dict[tuple, str] = {}           # (чат, сообщение) → что там сейчас написано
 RETRY_PIN: dict[int, float] = {}      # чат, куда закрепить не вышло → когда пробовать снова
+INFLIGHT: set[tuple] = set()          # Главные, которые правятся прямо сейчас
 MAX_TEXT = 3800
 
 
@@ -27,78 +28,109 @@ def _load(path) -> dict:
 
 def _gone(e: Exception) -> bool:
     t = str(e).lower()
-    return "not found" in t or "can't be edited" in t or "message_id_invalid" in t
+    return any(x in t for x in ("not found", "can't be edited", "message_id_invalid", "no text in the message"))
+
+
+def _mine(chat: int, owner: int = 0) -> bool:
+    """Живая Главная — только в личке владельца: там заработок и очередь. Группа и бывший доступ — мимо."""
+    return chat > 0 and (chat == owner or chat in cfg.ALLOWED_USERS)
 
 
 async def nav(handler, event, data):
     """Нажатие под Главной: открыли другой раздел в том же сообщении — пока не затираем его обновлением."""
     msg = getattr(event, "message", None)
-    if msg:
-        key = (msg.chat.id, msg.message_id)
-        if key[1] in (_load(PANEL).get(str(key[0])) or {}).values():
-            LAST.pop(key, None)
-            if event.data == "ui:home":
-                AWAY.pop(key, None)
-            else:
-                AWAY[key] = time.time()
-    return await handler(event, data)
+    if not msg:
+        return await handler(event, data)
+    key = (msg.chat.id, msg.message_id)
+    home, known = event.data == "ui:home", key[1] in (_load(PANEL).get(str(key[0])) or {}).values()
+    if known:
+        if home:
+            AWAY.pop(key, None)
+        else:
+            AWAY[key] = time.time()
+        for _ in range(30):   # правка Главной уже в пути — пусть дойдёт первой, иначе затрёт раздел
+            if key not in INFLIGHT:
+                break
+            await asyncio.sleep(0.1)
+        LAST.pop(key, None)
+    res = await handler(event, data)
+    if home and not known and _mine(key[0]):   # «Назад» привёл на Главную в другом сообщении — теперь живое оно
+        await _set_top(event.bot, *key)
+    return res
+
+
+async def _set_top(bot, chat: int, mid: int):
+    """Открытая Главная одна: запомнить новую, прошлую убрать."""
+    d = _load(PANEL)
+    st = d.setdefault(str(chat), {})
+    old, st["top"] = st.get("top"), mid
+    store.write_json(PANEL, d)
+    if not old or old == mid:
+        return
+    for x in (AWAY, LAST):
+        x.pop((chat, old), None)
+    try:
+        await bot.delete_message(chat, old)
+    except Exception:   # старше 48 часов Telegram удалить не даёт — хотя бы не показываем устаревшее
+        try:
+            await bot.edit_message_text("🏠 Главная — ниже, в последнем сообщении.", chat_id=chat, message_id=old)
+        except Exception:
+            pass
 
 
 async def open_home(m, view):
     """Главная по кнопке: новая внизу чата, прошлая открытая убирается, закреплённая остаётся."""
     text, markup = view()
     msg = await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
-    chat, d = msg.chat.id, _load(PANEL)
-    st = d.setdefault(str(chat), {})
-    old, st["top"] = st.get("top"), msg.message_id
-    store.write_json(PANEL, d)
-    LAST[(chat, msg.message_id)] = text
-    if old:
-        for x in (AWAY, LAST):
-            x.pop((chat, old), None)
-        try:
-            await m.bot.delete_message(chat, old)
-        except Exception:   # старше 48 часов Telegram удалить не даёт — хотя бы не показываем устаревшее
-            try:
-                await m.bot.edit_message_text("🏠 Главная — ниже, в последнем сообщении.", chat_id=chat, message_id=old)
-            except Exception:
-                pass
+    if _mine(msg.chat.id):
+        LAST[(msg.chat.id, msg.message_id)] = text
+        await _set_top(m.bot, msg.chat.id, msg.message_id)
 
 
 async def refresh(bot, view, owner: int = 0):
     """Один проход: закрепить Главную владельцу, если её нет, и обновить все живые Главные."""
     d = _load(PANEL)
-    if owner and not (d.get(str(owner)) or {}).get("pin") and RETRY_PIN.get(owner, 0) <= time.time():
-        text, markup = view()
+    text, markup = view()   # один раз на проход: читает файлы всей очереди
+    if _mine(owner, owner) and not (d.get(str(owner)) or {}).get("pin") and RETRY_PIN.get(owner, 0) <= time.time():
+        RETRY_PIN[owner] = time.time() + 3600   # не вышло отправить или записать — следующая попытка через час
         try:
             msg = await bot.send_message(owner, text, reply_markup=markup, disable_web_page_preview=True,
                                          disable_notification=True)
-        except Exception as e:   # чат закрыт или бот заблокирован — не долбим каждую минуту
-            RETRY_PIN[owner] = time.time() + 3600
+        except Exception as e:   # чат закрыт или бот заблокирован
             log.warning("Главная не закрепилась: %s", e)
         else:
             d = _load(PANEL)
             d.setdefault(str(owner), {})["pin"] = msg.message_id
             store.write_json(PANEL, d)
+            RETRY_PIN.pop(owner, None)
             LAST[(owner, msg.message_id)] = text
             try:
                 await bot.pin_chat_message(owner, msg.message_id, disable_notification=True)
             except Exception as e:
                 log.warning("закрепить Главную: %s", e)
     for chat, st in _load(PANEL).items():
+        if not _mine(int(chat), owner):   # доступ убрали — больше ничего не показываем
+            _forget(chat)
+            continue
         for kind, mid in list(st.items()):
             key = (int(chat), mid)
             if time.time() - AWAY.get(key, 0) < AWAY_BACK:
                 continue
             AWAY.pop(key, None)
-            text, markup = view()
             if LAST.get(key) == text:
                 continue
+            INFLIGHT.add(key)
             try:
                 await bot.edit_message_text(text, chat_id=key[0], message_id=mid, reply_markup=markup,
                                             disable_web_page_preview=True)
-                LAST[key] = text
-            except (TelegramBadRequest, TelegramForbiddenError) as e:
+                if key not in AWAY:   # пока правка шла, могли открыть раздел
+                    LAST[key] = text
+            except (TelegramForbiddenError, TelegramMigrateToChat) as e:
+                log.warning("Главная в чате %s больше не нужна: %s", chat, e)
+                RETRY_PIN[key[0]] = time.time() + 3600
+                _forget(chat)
+                break
+            except TelegramBadRequest as e:
                 if "not modified" in str(e):
                     LAST[key] = text
                 elif _gone(e):   # сообщение удалили: закреплённое появится заново, открытое — забываем
@@ -109,6 +141,16 @@ async def refresh(bot, view, owner: int = 0):
                     LAST.pop(key, None)
                 else:
                     log.warning("Главная: %s", e)
+            except Exception as e:   # сбой в одном чате не мешает остальным
+                log.warning("Главная: %s", e)
+            finally:
+                INFLIGHT.discard(key)
+
+
+def _forget(chat: str):
+    d = _load(PANEL)
+    if d.pop(chat, None) is not None:
+        store.write_json(PANEL, d)
 
 
 async def loop(bot, view, owner, busy):
@@ -146,7 +188,13 @@ async def published(bot, chat: int, day: str, item: dict, warn: list | None = No
     x = d.get(str(chat)) or {}
     if x.get("day") != day:
         x = {"day": day, "mid": 0, "items": [], "warn": []}
-    x["items"].append(item)
+    same = next((i for i in x["items"] if i.get("id") == item["id"]), None)
+    if same:   # тот же клип дошёл до второй площадки — дополняем его строку
+        same["plats"] += [p for p in item["plats"] if p not in same["plats"]]
+        same["marks"] += [m for m in item["marks"] if m not in same["marks"]]
+        same["url"] = same["url"] or item["url"]
+    else:
+        x["items"].append(item)
     x["warn"] += [w for w in warn or [] if w not in x["warn"]][:max(0, 5 - len(x["warn"]))]
     d[str(chat)] = x
     store.write_json(DAY, d)   # сначала на диск: строка не потеряется, даже если Telegram недоступен

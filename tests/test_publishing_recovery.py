@@ -289,6 +289,30 @@ def test_success_goes_to_day_message_and_failure_speaks(box, monkeypatch):
     assert "<b>c</b>" in box.sent[-1] and "Клип не потерян" in box.sent[-1] and (box.dir / "c.mp4").exists()
 
 
+def test_retries_do_not_repeat_the_clip_in_day_message(box, monkeypatch):
+    """Instagram принял, TikTok нет: клип пробуется снова, но в списке дня он один и без ложного «вышло»."""
+    box.glob["tt_on"] = True
+    box.add("r1", {"only": ["ig", "tt"]})
+    box.q.clear()
+    monkeypatch.setattr(ui, "plat_ready", lambda p, chan="": True)
+    monkeypatch.setattr(ui.social, "upload", lambda p, *a: {"ok": p == "ig", "url": "", "shot": None, "error": "x"})
+    for _ in range(3):
+        asyncio.run(ui._publish(box.bot, "r1", 1))
+    day = [t for t in box.sent if "Вышло сегодня" in t]
+    assert len(day) == 1 and "Вышло сегодня: 1" in day[0] and "TikTok" not in day[0]
+    box.add("r2", {"only": ["ig", "tt"], "done": ["ig"]})   # ig не подтвердил публикацию — вышедшим не считаем
+    asyncio.run(ui._publish(box.bot, "r2", 1))
+    assert len([t for t in box.sent if "Вышло сегодня" in t]) == 1
+
+
+def test_clip_being_published_needs_no_decision(box):
+    box.add("a")
+    box.q.clear()
+    assert [s for _, _, s in ui.ready_clips()] == ["wait"]
+    ui.PUBLISHING["cid"] = "a"
+    assert [s for _, _, s in ui.ready_clips()] == ["busy"]
+
+
 def test_telegram_failure_after_upload_is_not_a_publish_failure(box, monkeypatch):
     async def boom(*a, **k):
         raise RuntimeError("telegram")

@@ -746,7 +746,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
         mf.write_text(json.dumps(meta, ensure_ascii=False))
     # что идёт сейчас, видно на Главной; вышло — строка в сообщении дня; отдельно пишем только о проблемах
     lines, failed, waiting, limited = [], [], [], 0.0   # waiting — соцсети, которые сейчас не приняли клип
-    item = {"t": now_local().strftime("%H:%M"), "icon": B.CHAN_ICON[chan].split()[0], "title": meta["title"],
+    item = {"id": cid, "t": now_local().strftime("%H:%M"), "icon": B.CHAN_ICON[chan].split()[0], "title": meta["title"],
             "url": "", "plats": [], "marks": []}
     warn, tell = [], False   # tell — владельцу надо проверить самому
 
@@ -762,8 +762,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 log.warning("сообщение дня: %s", e)
     for p in plats:
         if p in meta.get("done", []):   # уже вышло в прошлой попытке (бот упал на следующей площадке)
-            lines.append(f"✅ {PLAT_NAMES[p]}: уже опубликовано раньше")
-            item["plats"].append(PLAT_NAMES[p])
+            lines.append(f"✅ {PLAT_NAMES[p]}: уже отправлял раньше")
             continue
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
@@ -849,11 +848,11 @@ async def _publish(bot: Bot, cid: str, chat: int):
             limited = res.get("limit") or limited
             why = res["error"] if res.get("limit") else plain_error(p, res["error"])
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
+    await to_day()
     if waiting and not failed and side:   # клип только для соцсети: не теряем, ждёт следующей пробы
         _give_back(cid)
         _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
         log.info("%s: %s не принял клип — вернул в очередь", cid, ", ".join(waiting))
-        await to_day()
         if tell:
             await say()
         return
@@ -895,7 +894,6 @@ async def _publish(bot: Bot, cid: str, chat: int):
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
-        await to_day()
         if tell or not item["plats"]:   # надо проверить профиль или клип не вышел нигде — об этом говорим
             await say()
 
@@ -1531,7 +1529,10 @@ HELP = ("❓ <b>Как пользоваться</b>\n\n"
 
 async def live_home(bot: Bot):
     """Закреплённая Главная обновляется сама: чаще, пока бот режет или выкладывает."""
-    await panel.loop(bot, home_view, lambda: B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0),
+    def owner() -> int:   # автопилот могли включить в группе — Главную с заработком туда не шлём
+        chat = B.get_global().get("auto_chat") or 0
+        return chat if chat > 0 else next(iter(cfg.ALLOWED_USERS), 0)
+    await panel.loop(bot, home_view, owner,
                      lambda: bool(B.STATE.get("job") or PUBLISHING["cid"]))
 
 
@@ -1558,7 +1559,7 @@ def _ago(ts: float) -> str:
 def ready_clips() -> list[tuple[str, dict, str]]:
     """Клипы в «исходящих»: (id, meta, состояние). Опубликованные оттуда удаляются — значит здесь
     всё, что ещё не вышло."""
-    sched = {c for c, _ in _q()}
+    sched, busy = {c for c, _ in _q()}, _busy_cids()
     retry = {x[0]: x[2] for x in _retry_load()}
     out = []
     for mf in sorted(B.OUTBOX.glob("*.json"), key=lambda f: f.stat().st_mtime) if B.OUTBOX.exists() else []:
@@ -1570,7 +1571,9 @@ def ready_clips() -> list[tuple[str, dict, str]]:
         except Exception:
             continue
         meta["_ts"] = mf.stat().st_mtime
-        if cid in sched:
+        if cid in busy:   # уже отдан в публикацию — решать по нему нечего
+            state = "busy"
+        elif cid in sched:
             state = "sched"
         elif cid in retry:
             state = "retry"
@@ -1615,7 +1618,7 @@ def queue_view():
         if len(wait) > 10:
             lines.append(f"…и ещё {len(wait) - 10}")
     rc = ready_clips()
-    names = {"wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
+    names = {"busy": "⬆️ выкладываются сейчас", "wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
              "adult": "🔞 похоже на 18+, ждут твоего решения"}
     if rc:
         lines.append(f"\n📦 <b>Нарезаны, но не опубликованы ({len(rc)}):</b>")
