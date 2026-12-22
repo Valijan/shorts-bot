@@ -89,6 +89,24 @@ def prune_stale(root: Path, names: set) -> list:
     return gone
 
 
+PIP_RETRY = ROOT / "data" / "pip_retry"   # есть файл — библиотеки не доустановились, пробуем при каждом запуске
+
+
+def install_libs() -> bool:
+    PIP_RETRY.parent.mkdir(parents=True, exist_ok=True)
+    PIP_RETRY.touch()
+    try:
+        code = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")],
+                              timeout=1800).returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        code = e
+    if code != 0:
+        print("⚠️ pip не доустановил библиотеки (", code, ") — повторю при следующем запуске, см. лог выше")
+        return False
+    PIP_RETRY.unlink(missing_ok=True)
+    return True
+
+
 def update() -> bool:
     if HOLD.exists():
         print("обновление с GitHub на паузе (data/hold_update) — работаю на локальном коде")
@@ -132,10 +150,7 @@ def update() -> bool:
         prune_stale(ROOT, {n[len(top) + 1:] for n in z.namelist()})
     if (ROOT / "requirements.txt").read_bytes() != old_req:
         print("requirements.txt изменился — доустанавливаю библиотеки")
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(ROOT / "requirements.txt")],
-                           timeout=1800)
-        if r.returncode != 0:
-            print("⚠️ pip не доустановил библиотеки (код", r.returncode, ") — бот может не запуститься, см. лог выше")
+        install_libs()
     print("обновлено с GitHub до", sha[:7])
     return True
 
@@ -156,7 +171,11 @@ def repair_cv2():
 
 if __name__ == "__main__":
     _rotate_log()
+    before = PIP_RETRY.stat().st_mtime_ns if PIP_RETRY.exists() else 0
     update()
+    if before and PIP_RETRY.exists() and PIP_RETRY.stat().st_mtime_ns == before:   # update() сам не пробовал
+        print("библиотеки в прошлый раз не доустановились — пробую снова")
+        install_libs()
     try:
         repair_cv2()
     except Exception as e:

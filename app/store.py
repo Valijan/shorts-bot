@@ -28,6 +28,29 @@ def read_json(path, default=None):
     return default
 
 
+_SEEN: dict = {}   # файл → (время, размер, данные): экраны меню читают одни и те же клипы десятки раз
+
+
+def read_cached(path) -> dict:
+    """Словарь из файла; не изменился — без повторного чтения. Файла нет или он битый — пусто."""
+    path = str(path)
+    try:
+        st = os.stat(path)
+        old = _SEEN.get(path)
+        if old and old[:2] == (st.st_mtime_ns, st.st_size):
+            return dict(old[2])
+        with open(path, encoding="utf-8") as f:
+            data = dict(json.load(f))
+    except (OSError, ValueError, TypeError):
+        _SEEN.pop(path, None)
+        return {}
+    if abs(time.time() - st.st_mtime) > 2:   # только что записанный могут тут же переписать — такой не запоминаем
+        if len(_SEEN) > 1000:
+            _SEEN.clear()
+        _SEEN[path] = (st.st_mtime_ns, st.st_size, data)
+    return dict(data)
+
+
 def write_json(path, data, **dumps_kw):
     path = Path(path)
     text = json.dumps(data, **dumps_kw)

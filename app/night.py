@@ -127,8 +127,9 @@ class NightRun(threading.Thread):
         if not vod or vod["dur"] < 300:
             self.on_event(f"🌙 <b>{login}</b>: записи эфира нет (стример не сохраняет трансляции). Пропускаю.")
             return 0, " — записи нет"
-        if not vod["live"] and self.on_vod:
-            self.on_vod(login, vod["id"])   # разобранную запись сами второй раз не режем
+        def mark():   # разобранную запись сами второй раз не режем; ошибка или перезапуск до первого клипа — повторим
+            if not vod["live"] and self.on_vod:
+                self.on_vod(login, vod["id"])
         when = "идёт сейчас" if vod["live"] else f"закончился {_ago(vod['ago'])}"
         self.state = f"читаю чат записи ({hms(vod['dur'])})"
         self.on_event(f"🌙 {self.idx + 1}/{len(self.logins)} <b>{login}</b>: эфир {hms(vod['dur'])}, {when}. "
@@ -140,12 +141,15 @@ class NightRun(threading.Thread):
         msgs = (ytvod.vod_chat(vod["id"]) if yt
                 else vod_chat(vod["id"], vod["dur"], self.stop_ev, progress=prog))
         if self.stop_ev.is_set():
+            mark()
             return 0, " — остановлено"
         if not msgs:
+            mark()
             self.on_event(f"🌙 <b>{login}</b>: чат записи пуст. Пропускаю.")
             return 0, " — чат пуст"
         found = find_moments(msgs, vod["dur"], **self.det)
         if not found:
+            mark()
             self.on_event(f"🌙 <b>{login}</b>: всплесков в чате не нашёл. Иду дальше.")
             return 0, " — всплесков нет"
         # порядок — от самого яркого: «➖/➕» на табло меняют, сколько из них возьмём, прямо во время разбора
@@ -162,6 +166,7 @@ class NightRun(threading.Thread):
             self._wait_queue(2)            # не заваливаем очередь — монтаж идёт по одному
             self._hold()
             if self.stop_ev.is_set():
+                mark()
                 return sent, " — остановлено"
             self.state = f"качаю момент {k}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
@@ -169,6 +174,8 @@ class NightRun(threading.Thread):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"]}, login)
+                if sent == 1:
+                    mark()
         self.state = "домонтирую последние клипы"
         self._wait_queue(0)                # к следующему стримеру — только когда очередь пуста
         return sent, ""
