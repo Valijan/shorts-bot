@@ -43,7 +43,7 @@ def font() -> str:
     if _FONT is None:
         import subprocess
         try:
-            out = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
+            out = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=60).stdout
         except Exception:
             out = ""
         own = cfg.FONTS_DIR and (Path(cfg.FONTS_DIR) / "Montserrat-Black.ttf").exists()
@@ -232,6 +232,23 @@ def _words_from_segments(segments):
     return out
 
 
+def one_line(words):
+    """Слова строго по очереди: повтор одного и того же слова (его распознали дважды на стыке кусков) убираем,
+    а слово гаснет не позже, чем начинается следующее, — две строки не ложатся друг на друга."""
+    out = []
+    for w in sorted(words, key=lambda w: w["s"]):
+        norm = _clean_word(w["w"]).lower()
+        if any(_clean_word(p["w"]).lower() == norm and w["s"] < p["e"] - 0.02 for p in out[-6:]):
+            continue
+        out.append(dict(w))
+    for a, b in zip(out, out[1:]):
+        if b["s"] - a["s"] < 0.06:   # начались одновременно — второе чуть позже, иначе первое не показать
+            b["s"] = a["s"] + 0.06
+            b["e"] = max(b["e"], b["s"] + 0.06)
+        a["e"] = min(a["e"], b["s"])
+    return out
+
+
 def build_ass(path, segments, start: float, end: float, title: str = "",
               word_level: bool = True, upper: bool = True, overlay=None, mute=None,
               style=None, labels=None):
@@ -256,7 +273,8 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     if mute:  # во время озвучки показываем её текст вместо оригинальных реплик
         words = [w for w in words if not any(a < (w["s"] + w["e"]) / 2 < b for a, b in mute)]
     if overlay:
-        words = sorted(words + [dict(w, voice=True) for w in overlay], key=lambda w: w["s"])
+        words = words + [dict(w, voice=True) for w in overlay]
+    words = one_line(words)
     lines = []
     show_title = st.get("title", "hook")
     if show_title in (True, "on") and title and not labels:
