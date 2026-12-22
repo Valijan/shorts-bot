@@ -99,7 +99,7 @@ def _load_snap() -> dict:
         return {}
 
 
-def _info(vid: str) -> dict:
+def _info(vid: str, client: str = "") -> dict:
     """Название, описание, длина, просмотры ролика. Нужны только данные, не видео: если YouTube не отдаёт
     форматы (бывает без входа), yt-dlp раньше падал на «Requested format is not available» и ролик
     считался «не открылся», хотя данные были."""
@@ -120,6 +120,8 @@ def _info(vid: str) -> dict:
             "ignore_no_formats_error": True, "socket_timeout": 30, "extractor_retries": 3}
     if cfg.YTDLP_COOKIES and Path(cfg.YTDLP_COOKIES).exists():
         opts["cookiefile"] = cfg.YTDLP_COOKIES
+    if client:
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
     with YoutubeDL(opts) as y:
         i = y.extract_info(f"https://www.youtube.com/shorts/{vid}", download=False)
     return {"views": int(i.get("view_count") or 0), "views_raw": i.get("view_count"),
@@ -208,11 +210,17 @@ def snapshot(camps: dict, progress=None) -> int:
 
 def channel_shorts(limit: int = 1000, chan: str = "game") -> list[str]:
     """Все Shorts канала (id), новые первыми — не только то, что выложил бот."""
+    return [vid for vid, _ in channel_titles(limit, chan)]
+
+
+def channel_titles(limit: int = 1000, chan: str = "game") -> list[tuple[str, str]]:
+    """Все Shorts канала одним запросом: (id, название), новые первыми."""
     from yt_dlp import YoutubeDL
     from . import ytupload
     url = f"https://www.youtube.com/channel/{ytupload.CHANNELS[chan]['id']}/shorts"
     with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": limit, "skip_download": True}) as y:
-        return [e["id"] for e in (y.extract_info(url, download=False).get("entries") or []) if e.get("id")]
+        return [(e["id"], e.get("title") or "")
+                for e in (y.extract_info(url, download=False).get("entries") or []) if e.get("id")]
 
 
 def _has(tag: str, text: str) -> bool:
@@ -469,8 +477,180 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     return "\n\n".join(out), total
 
 
+# ---------- 📄 список роликов стримера на проверку и выплату ----------
+REVIEW_MIN = 50   # меньше просмотров — в список не берём: на сумму не влияет, а менеджеру лишняя ссылка
+
+
+def _infos(ids: list[str], progress=None) -> dict:
+    """Данные роликов разом: YouTube API пачками, без него — yt-dlp в 3 потока. Не открылся — нет в ответе."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import ytapi
+    if ytapi.available("game"):
+        try:
+            return ytapi.info("game", ids)
+        except Exception as e:
+            log.warning("review: ytapi: %s — по одному", e)
+
+    def one(vid):
+        try:
+            i = _info(vid)
+            if i["views"] and not i["dur"]:   # при частых запросах YouTube не отдаёт длину и дату — спросить иначе
+                i = _info(vid, "mweb")
+            return vid, i
+        except Exception as e:
+            log.warning("review %s: %s", vid, e)
+            return vid, None
+    out = {}
+    with ThreadPoolExecutor(3) as ex:
+        for k, (vid, i) in enumerate(ex.map(one, ids), 1):
+            if progress and k % 10 == 0 and k < len(ids):   # чаще Telegram не даёт править сообщение
+                progress(f"📄 Ролик {k}/{len(ids)}…")
+            if i:
+                out[vid] = i
+    return out
+
+
+def review_list(camps: dict, cid: str, progress=None) -> dict:
+    """Ролики стримера, которые можно отдать менеджеру на выплату, по тем же правилам, что и report().
+    → {"items": [{id, title, views, now, pub, hand, sure}], "skip": [(название, просмотры, причина)],
+       "low": сколько роликов меньше REVIEW_MIN, "lost": сколько не открылось, "journal_only": bool,
+       "other": сколько клипов стримера в TikTok/Instagram}"""
+    snap, own, c = _load_snap(), owners(), camps[cid]
+    journal_only = False
+    try:
+        titles = dict(channel_titles()[::-1])   # старые первыми: повтором считается более поздний
+    except Exception as e:
+        log.warning("review: список канала: %s", e)
+        titles, journal_only = {}, True
+    for v, o in own.items():
+        titles.setdefault(v, o.get("title", ""))
+    tags = (c.get("tags") or "").split()   # открываем только ролики этого стримера: на весь канал YouTube
+    mine = [v for v, t in titles.items()   # отвечает «слишком много запросов»
+            if own.get(v, {}).get("camp") == cid or not t or any(_has(x, t) for x in tags)]
+    infos = _infos(mine, progress)
+    rates, win = parse_rates(c.get("rates") or c.get("raw") or ""), window_days(c)
+    first = min((need for need, _ in rates), default=0)
+    items, skip, seen, low, lost = [], [], {}, 0, 0
+    for vid, title in titles.items():
+        i, o = infos.get(vid), own.get(vid)
+        if vid in infos and not (i["dur"] or i["views"]):   # удалён: yt-dlp иногда отдаёт пустышку вместо ошибки
+            i = None
+        if not i and vid in mine:
+            lost += (o or {}).get("camp") == cid
+            continue
+        key = title_key(i["title"] if i else title)
+        seen[key] = seen.get(key, 0) + 1
+        if not i or detect_camp(i, camps, o) != cid:
+            continue
+        chk = check(i, cid, camps, o, dup=seen[key] > 1 and not is_generic(key))
+        pub = i.get("ts") or (o or {}).get("ts") or time.time()
+        views, how = i["views"], "exact"
+        if chk["closed"]:
+            views, how = views_at(snap.get(vid, []), pub + win * 86400, i["views"])
+        views = views or 0
+        why = chk["fix"] + chk["manual"]
+        req = camp_req(c)   # без длины check() условие по длине пропускает — это надо сказать владельцу
+        hand = chk["hand"] + (["длина, YouTube её не отдал"] if not i["dur"] and (req["min_len"] or req.get("max_len"))
+                              else []) + ([] if i.get("ts") or (o or {}).get("ts") else ["дата выхода"])
+        if i.get("privacy") not in (None, "", "public"):
+            why.append("открыт не для всех")
+        if not why and c.get("sum_views", True) is False and views < first:
+            why.append(f"меньше {_n(first)} просмотров")
+        if why:
+            skip.append((i["title"], views, "; ".join(why)))
+        elif views < REVIEW_MIN:
+            low += 1
+        else:
+            items.append({"id": vid, "title": i["title"], "views": views, "pub": pub, "hand": hand,
+                          "sure": how != "high", "closed": chk["closed"]})
+    items.sort(key=lambda x: -x["views"])
+    skip.sort(key=lambda x: -x[1])
+    return {"items": items, "skip": skip, "low": low, "lost": lost, "journal_only": journal_only,
+            "other": _count_other(cid)}
+
+
+def _count_other(cid: str) -> int:
+    n = 0
+    try:
+        lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for ln in lines:
+        try:
+            x = json.loads(ln)
+        except ValueError:
+            continue
+        n += bool(x.get("plat") in ("tt", "ig") and x.get("ok") and x.get("camp") == cid)
+    return n
+
+
+def _day(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone(timedelta(hours=cfg.TZ_OFFSET))).strftime("%d.%m")
+
+
+def review_text(c: dict, items: list[dict], now: float) -> str:
+    """Сообщение менеджеру (обычный текст, без разметки)."""
+    from . import ytupload
+    out = [f"Привет! Нарезки {c['name']}, YouTube Shorts, канал {ytupload.CHANNELS['game']['name']}.",
+           f"Роликов: {len(items)}, просмотров вместе: {_n(sum(x['views'] for x in items))} (на {_day(now)}).",
+           "Проверьте, пожалуйста, на выплату.", ""]
+    out += [f"{k}. https://youtube.com/shorts/{x['id']} — {_n(x['views'])}{'' if x['sure'] else ' сейчас'}, "
+            f"вышел {_day(x['pub'])}" for k, x in enumerate(items, 1)]
+    return "\n".join(out)
+
+
+def review_note(c: dict, r: dict, now: float) -> str:
+    """Сводка владельцу (HTML): ставка, что проверить самому, что не вошло и почему."""
+    import html
+    items, rates, win = r["items"], parse_rates(c.get("rates") or c.get("raw") or ""), window_days(c)
+    summed = c.get("sum_views", True) is not False
+    out = []
+    if items:
+        total = sum(x["views"] for x in items)
+        if summed:
+            pay, first = payout(total, rates), min((need for need, _ in rates), default=0)
+            out.append(f"💰 {_n(total)} просм. → <b>{_n(pay)} ₽</b>" if pay else
+                       f"💰 {_n(total)} просм." + (f" — до первой ставки не хватает <b>{_n(first - total)}</b>"
+                                                  if first else ""))
+            out.append("❗ Это сумма всех роликов. Если ещё не договорился, спроси менеджера, считает ли он по сумме.")
+        else:
+            out.append(f"💰 За каждый ролик отдельно: <b>{_n(sum(payout(x['views'], rates) for x in items))} ₽</b>")
+        ends = sorted(e for x in items if not x["closed"] and (e := x["pub"] + win * 86400) - now <= 3 * 86400)
+        if ends:
+            out.append(f"⏳ Отправь скорее: у {len(ends)} рол. срок учёта закончится за 3 дня, первый — {_day(ends[0])}.")
+        done = sum(x["closed"] for x in items)
+        if done:
+            out.append(f"📅 У {done} рол. срок учёта уже закончился. Если их уже оплачивали, убери из списка.")
+        if not all(x["sure"] for x in items):
+            out.append("❔ Где стоит «сейчас», просмотров на конец срока бот не знает — могло быть меньше.")
+        hand: dict[str, list] = {}
+        for k, x in enumerate(items, 1):
+            for h in x["hand"]:
+                hand.setdefault(h, []).append(k)
+        for h, nums in hand.items():
+            out.append(f"✋ Проверь сам: {html.escape(h)} — "
+                       + ("все ролики" if len(nums) == len(items) else "№ " + ", ".join(map(str, nums))))
+    if r["skip"]:
+        out.append(f"\n❌ <b>Не вошли: {len(r['skip'])}</b>")
+        out += [f"• {html.escape(t[:40])} ({_n(v)}) — {html.escape(why)}" for t, v, why in r["skip"][:15]]
+        if len(r["skip"]) > 15:
+            out.append(f"…и ещё {len(r['skip']) - 15}")
+        out.append("Теги и описание исправит /campfix.")
+    if r["low"]:
+        out.append(f"▫️ Меньше {REVIEW_MIN} просмотров: {r['low']} — не включил.")
+    if r["lost"]:
+        out.append(f"🗑 Не открылись на YouTube: {r['lost']}.")
+    if r["other"]:
+        out.append(f"📱 В TikTok/Instagram ещё клипов: {r['other']} — в списке их нет, ссылки добавь сам.")
+    if r["journal_only"]:
+        out.append("⚠️ Список канала не открылся: здесь только ролики из журнала бота.")
+    return "\n".join(out)
+
+
 # ---------- 🧹 дубли на канале ----------
-GENERIC_T = {"моментсострима", "моментизфильма", "топ5моментов"}   # одинаковые названия у разных клипов
+# названия, которые бот сам ставит разным клипам (запасные из ai.py), — не повтор
+GENERIC_T = {"моментсострима", "моментизфильма", "топ5моментов", "моментизкаткивmlbb",
+             "моментизкаткивpubgmobile", "лучшиймоментфильма"}
 
 
 def title_key(t: str) -> str:
