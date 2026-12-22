@@ -828,17 +828,9 @@ async def on_camp(c: CallbackQuery):
     elif act == "earn":
         await c.answer()
         return await _earnings(c.message.chat.id, c.from_user.id, c.bot)
-    elif act == "rep" and cid in camps:   # ссылки на выложенные клипы — отправить менеджеру на выплату
-        from . import earn   # ролик — одному стримеру: по последней привязке
-        rows = [{"ts": v["ts"], "url": f"https://youtube.com/shorts/{v['id']}"} for v in earn.campaign_videos(cid)]
-        if not rows:
-            await c.message.answer(f"📄 По кампании «{html.escape(camps[cid]['name'])}» опубликованных клипов пока нет.")
-        else:
-            body = "\n".join(f"{time.strftime('%d.%m', time.localtime(x['ts']))} {x['url']}" for x in rows[-40:])
-            await c.message.answer(f"📄 <b>{html.escape(camps[cid]['name'])}</b> — клипов: {len(rows)}\n"
-                                   f"Скопируй и отправь {html.escape(camps[cid].get('contact') or 'менеджеру')}:\n"
-                                   f"<code>{html.escape(body)}</code>", disable_web_page_preview=True)
-        return await c.answer()
+    elif act == "rep" and cid in camps:   # готовый список роликов — отправить менеджеру на выплату
+        await c.answer()
+        return await _review_list(c.message.chat.id, camps, cid, c.bot)
     elif act == "add":
         await c.message.answer("Отправь <code>/addcampaign</code> и сразу ниже вставь объявление блогера.")
         return await c.answer()
@@ -1322,7 +1314,6 @@ CAMPFIX: dict[int, dict] = {}
 CAMPFIX_PAGE = 8          # роликов на странице (у Telegram лимит ~100 кнопок на сообщение)
 CAMPFIX_DAYS = 60         # сколько дней журнала публикаций смотрим
 _MOVIE_T = re.compile(r"(?i)часть \d|\| фильм|#фильм|#кино")
-_GENERIC_T = {"моментсострима", "моментизфильма", "топ5моментов"}   # одинаковые названия — не дубли
 
 
 def _tnorm(t: str) -> str:
@@ -1355,6 +1346,7 @@ def _channel_shorts_list(limit: int = 200) -> tuple[list[dict], str]:
 def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
     """Игровые Shorts для /campfix: весь список канала + ролики из журнала публикаций за N дней.
     [{id, title, views, pub (время выкладки из журнала или 0), dup}], ошибка списка канала."""
+    from . import earn
     chan, err = _channel_shorts_list()
     skip = ytupload.campfix_skip_ids()   # удалённые ботом и те, что Studio канала не открывает
     chan = [x for x in chan if x["id"] not in skip]
@@ -1395,7 +1387,7 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
         cnt[k] = cnt.get(k, 0) + 1
     for it in out:
         k = _tnorm(it["title"])
-        it["dup"] = cnt[k] > 1 and len(k) >= 8 and k not in _GENERIC_T and not re.fullmatch(r"часть\d+", k)
+        it["dup"] = cnt[k] > 1 and not earn.is_generic(k)
     return out, err
 
 
@@ -1911,9 +1903,42 @@ async def _earnings(chat: int, uid: int, bot: Bot):
     await _safe_edit(msg, parts[0])
     for p in parts[1:]:
         await bot.send_message(chat, p, disable_web_page_preview=True)
-    await bot.send_message(chat, "Две копии одного клипа на канале (после сбоя загрузки) — найти и убрать лишние:",
-                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+    rows = [[InlineKeyboardButton(text=f"📄 Список для {c['name'][:30]}", callback_data=f"camp:rep:{cid}")]
+            for cid, c in get_camps(uid).items()]
+    await bot.send_message(chat, ("📄 — готовое сообщение менеджеру стримера: ссылки и просмотры.\n" if rows else "")
+                           + "🧹 — найти и убрать копии одного клипа (бывают после сбоя загрузки).",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows + [[
                                InlineKeyboardButton(text="🧹 Дубли", callback_data="dup:scan")]]))
+
+
+async def _review_list(chat: int, camps: dict, cid: str, bot: Bot):
+    """📄 Ролики стримера на проверку: сообщение менеджеру (копируется нажатием) и отдельно сводка владельцу."""
+    from . import earn
+    camp = camps[cid]
+    name = html.escape(camp["name"])
+    msg = await bot.send_message(chat, f"📄 {name}: проверяю ролики на YouTube…")
+    loop = asyncio.get_running_loop()
+    prog = lambda t: asyncio.run_coroutine_threadsafe(_safe_edit(msg, t), loop)
+    try:
+        r = await asyncio.to_thread(earn.review_list, camps, cid, prog)
+    except Exception as e:
+        log.exception("review list")
+        return await _safe_edit(msg, f"📄 {name}: список не собрался — {html.escape(str(e)[:150])}")
+    now = time.time()
+    if r["items"]:
+        await _safe_edit(msg, f"📄 <b>{name}</b>: роликов {len(r['items'])}. Нажми на текст ниже, он скопируется, "
+                              f"и отправь {html.escape(camp.get('contact') or 'менеджеру')}.")
+        cur = ""
+        for ln in [*earn.review_text(camp, r["items"], now).split("\n"), None]:
+            if cur and (ln is None or len(cur) + len(ln) > 3800):
+                await bot.send_message(chat, f"<pre>{html.escape(cur.strip())}</pre>", disable_web_page_preview=True)
+                cur = ""
+            cur += (ln or "") + "\n"
+    else:
+        await _safe_edit(msg, f"📄 <b>{name}</b>: отправлять пока нечего.")
+    note = earn.review_note(camp, r, now).strip()
+    if note:
+        await send_long(bot, chat, "👤 <b>Только для тебя</b>\n" + note)
 
 
 async def send_long(bot: Bot, chat: int, text: str, first=None):
