@@ -14,6 +14,11 @@ from .ytupload import _click_first, _context
 
 log = logging.getLogger(__name__)
 
+
+class Unconfirmed(RuntimeError):
+    """Кнопка публикации нажата, но сайт её не подтвердил: клип мог выйти, повторять его самим нельзя."""
+
+
 SITES = {
     "tt": {"name": "TikTok", "login": "https://www.tiktok.com/login", "home": "https://www.tiktok.com/",
            "upload": "https://www.tiktok.com/tiktokstudio/upload", "cookie": "sessionid", "domain": "tiktok.com"},
@@ -106,6 +111,15 @@ def _tiktok(page, path: Path, caption: str):
             raise RuntimeError("TikTok не дал опубликовать: видео не догрузилось за 15 минут")
         page.wait_for_timeout(3000)
     btn.click()
+    try:
+        _tiktok_confirm(page)
+    except Unconfirmed:
+        raise
+    except Exception as e:   # кнопка уже нажата: что бы ни случилось дальше, клип мог выйти
+        raise Unconfirmed("TikTok не подтвердил публикацию") from e
+
+
+def _tiktok_confirm(page):
     page.wait_for_timeout(3000)
     _click_first(page, ["button:has-text('Опубликовать сейчас')", "button:has-text('Post now')"], 3000)
     # успех — только когда TikTok сам это подтвердил (сообщение или переход к списку роликов)
@@ -118,7 +132,7 @@ def _tiktok(page, path: Path, caption: str):
         except Exception:
             pass
         page.wait_for_timeout(3000)
-    raise RuntimeError("TikTok не подтвердил публикацию за 2 минуты — проверь профиль вручную, прежде чем повторять")
+    raise Unconfirmed("TikTok не подтвердил публикацию за 2 минуты — проверь профиль вручную, прежде чем повторять")
 
 
 IG_POPUP_BTNS = ["button:has-text('Не сейчас')", "button:has-text('Not Now')", "button:has-text('Not now')",
@@ -190,9 +204,10 @@ def _mark_ig_post(page, panel_only: bool = False) -> list:
                 .setAttribute('data-sb-post', '1');
             return [];
         }
-        return [...document.querySelectorAll('a, [role="link"], [role="button"]')]
+        const names = [...document.querySelectorAll('a, [role="link"], [role="button"]')]
             .filter(e => vis(e) && e.getBoundingClientRect().left < 260)
             .map(own).filter(t => t && t.length < 30).slice(0, 14);
+        return names.length ? names : ['подписей нет'];
     }""", [IG_POST_WORDS, panel_only]) or []
 
 
@@ -251,6 +266,8 @@ def _instagram(page, path: Path, caption: str):
     try:
         _instagram_steps(page, path, caption, st)
     except Exception as e:
+        if st.get("shared"):   # «Поделиться» уже нажато: что бы ни случилось дальше, клип мог выйти
+            raise Unconfirmed("Instagram не подтвердил публикацию") from e
         if isinstance(e, RuntimeError) and "Timeout" not in str(e):
             raise   # наши причины уже понятные
         raise _ig_step(st["step"], e) from e
@@ -294,6 +311,7 @@ def _instagram_steps(page, path: Path, caption: str, st: dict):
                                "button:has-text('Поделиться')", "button:has-text('Share')",
                                "text=/^Поделиться$/", "text=/^Share$/"], 10000):
         raise RuntimeError("не нажимается «Поделиться»")
+    st["shared"] = True
     t0 = time.time()   # загрузка Reels идёт прямо в окне — ждём подтверждения
     while time.time() - t0 < 900:
         try:
@@ -308,19 +326,25 @@ def _instagram_steps(page, path: Path, caption: str, st: dict):
 
 
 def upload(key: str, path: Path, caption: str, chan: str = "game") -> dict:
-    """{'ok', 'url', 'error', 'shot'}"""
+    """{'ok', 'url', 'error', 'shot', 'unsure'}; unsure — кнопка нажата, но публикация не подтверждена"""
     from playwright.sync_api import sync_playwright
-    res = {"ok": False, "url": "", "error": "", "shot": None}
-    with sync_playwright() as p:
-        ctx = _context(p, headless=True, chan=chan)
-        page = ctx.new_page()
-        try:
-            (_tiktok if key == "tt" else _instagram)(page, path, caption)
-            res["ok"] = True
-        except Exception as e:
+    res = {"ok": False, "url": "", "error": "", "shot": None, "unsure": False}
+    page = None
+    try:
+        with sync_playwright() as p:
+            ctx = _context(p, headless=True, chan=chan)
+            try:
+                page = ctx.new_page()
+                (_tiktok if key == "tt" else _instagram)(page, path, caption)
+                res["ok"] = True
+            except Exception as e:
+                res["unsure"] = isinstance(e, Unconfirmed)
+                _fail(page, res, e, key)
+            finally:
+                ctx.close()
+    except Exception as e:   # браузер не открылся или не закрылся: клип не должен выпасть из очереди
+        if not res["ok"] and not res["error"]:
             _fail(page, res, e, key)
-        finally:
-            ctx.close()
     return res
 
 

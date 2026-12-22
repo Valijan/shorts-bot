@@ -1190,7 +1190,14 @@ def _env_set(key: str, value: str):
             f.write("\n".join(lines) + "\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for i in range(5):   # файл на миг занят антивирусом или редактором
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if i == 4:
+                    raise
+                time.sleep(0.2)
     finally:
         tmp.unlink(missing_ok=True)
     os.environ[key] = value

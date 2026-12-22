@@ -58,8 +58,8 @@ def box(monkeypatch, tmp_path):
     return SimpleNamespace(q=q, put=put, sent=sent, glob=glob, add=add, bot=Bot(), dir=tmp_path)
 
 
-def _break(hours_ago, n=0):
-    ui.store.write_json(ui.BROKEN, {"ig": {"t": time.time() - hours_ago * 3600, "why": "x", "n": n}})
+def _break(hours_ago, n=0, key="ig.game"):
+    ui.store.write_json(ui.BROKEN, {key: {"t": time.time() - hours_ago * 3600, "why": "x", "n": n}})
 
 
 def test_instagram_only_clip_has_its_own_slot(box):
@@ -104,18 +104,20 @@ def test_probe_gets_rarer(box):
     now = time.time()
     for n, h in ((0, 3), (1, 6), (2, 12), (3, 24), (9, 24)):
         _break(0, n)
-        assert ui.next_probe("ig") - now == pytest.approx(h * 3600, abs=60)
-    ui.unbreak("ig")
-    assert ui.next_probe("ig") == 0 and ui.plat_ready("ig")
+        assert ui.next_probe("ig", "game") - now == pytest.approx(h * 3600, abs=60)
+    ui.unbreak("ig", "game")
+    assert ui.next_probe("ig", "game") == 0 and ui.plat_ready("ig", "game")
     assert not ui.plat_ready("tt")   # TikTok выключен настройкой
 
 
-def _publish(box, monkeypatch, cid, ig_ok):
+def _publish(box, monkeypatch, cid, ig_ok, unsure=False):
     calls = []
     monkeypatch.setattr(ui.ytupload, "upload", lambda *a: calls.append("yt") or
                         {"ok": True, "url": "https://youtube.com/shorts/x", "thumb": True})
     monkeypatch.setattr(ui.social, "upload", lambda p, *a: calls.append(p) or
-                        {"ok": ig_ok, "url": "", "error": "" if ig_ok else "не нашёл кнопку «Создать»"})
+                        {"ok": ig_ok, "url": "", "unsure": unsure,
+                         "error": "" if ig_ok else "Instagram не подтвердил публикацию" if unsure
+                         else "не нашёл кнопку «Создать»"})
     asyncio.run(ui._publish(box.bot, cid, 1))
     return calls
 
@@ -132,7 +134,7 @@ def test_failed_probe_keeps_clip(box, monkeypatch):
     _break(4)
     assert _publish(box, monkeypatch, "r1", False) == ["ig"]
     assert box.q == [["r1", 1]] and (box.dir / "r1.mp4").exists()
-    assert ui.broken()["ig"]["n"] == 1 and not ui.plat_ready("ig")
+    assert ui.broken()["ig.game"]["n"] == 1 and not ui.plat_ready("ig", "game")
 
 
 def test_successful_probe_turns_instagram_on(box, monkeypatch):
@@ -149,6 +151,133 @@ def test_broken_instagram_does_not_stop_youtube(box, monkeypatch):
     _break(1)
     assert _publish(box, monkeypatch, "c1", True) == ["yt"]
     assert not (box.dir / "c1.mp4").exists()
+
+
+def test_unconfirmed_post_is_never_repeated(box, monkeypatch):
+    """«Поделиться» нажато, подтверждения нет: клип мог выйти — в очередь он не возвращается."""
+    box.add("r1", {"only": ["ig"]})
+    box.q.clear()   # _dispatch вынимает клип из очереди до выкладки
+    assert _publish(box, monkeypatch, "r1", False, unsure=True) == ["ig"]
+    assert box.q == [] and not (box.dir / "r1.mp4").exists()
+    assert "проверь профиль" in box.sent[-1] and not ui.plat_ready("ig", "game")
+
+
+def test_error_after_share_is_unconfirmed(monkeypatch):
+    def steps(page, path, caption, st):
+        st["shared"] = shared
+        raise Exception("Target closed")
+    monkeypatch.setattr(social, "_instagram_steps", steps)
+    shared = True
+    with pytest.raises(social.Unconfirmed):
+        social._instagram(None, None, "")
+    shared = False
+    with pytest.raises(RuntimeError) as e:
+        social._instagram(None, None, "")
+    assert not isinstance(e.value, social.Unconfirmed)
+
+
+def test_tiktok_crash_after_publish_is_unconfirmed(monkeypatch):
+    from unittest.mock import MagicMock
+    page = MagicMock(url="https://www.tiktok.com/tiktokstudio/upload")
+    btn = page.locator.return_value.first
+    btn.is_enabled.return_value, btn.get_attribute.return_value = True, "false"
+    monkeypatch.setattr(social, "_tiktok_confirm", lambda p: (_ for _ in ()).throw(Exception("Target closed")))
+    with pytest.raises(social.Unconfirmed):
+        social._tiktok(page, Path("x.mp4"), "")
+    btn.click.side_effect = Exception("не нажалась")
+    with pytest.raises(Exception) as e:
+        social._tiktok(page, Path("x.mp4"), "")
+    assert not isinstance(e.value, social.Unconfirmed)
+
+
+def test_busy_browser_is_an_ordinary_failure(monkeypatch):
+    """Браузер не открылся — обычная ошибка, а не исключение: клип останется в очереди."""
+    from contextlib import nullcontext
+
+    from playwright import sync_api
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: nullcontext())
+    monkeypatch.setattr(social, "_context", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("браузер занят")))
+    monkeypatch.setattr(social, "_fail", lambda page, res, e, key: res.update(error=str(e)))
+    res = social.upload("ig", Path("x.mp4"), "")
+    assert not res["ok"] and not res["unsure"] and res["error"] == "браузер занят"
+
+
+def test_slot_returns_when_social_fails(box, monkeypatch):
+    for ready, hours in ((True, 4), (False, 1)):   # проба не удалась; площадка выключилась, пока клип ждал
+        box.q.clear()
+        box.add("r1", {"only": ["ig"]})
+        _break(hours)
+        ui.store.write_json(ui.SCHED_NEXT, {"game_side": {"wave": "w", "sent": 1, "last": 5}})
+        ui.DISPATCHED["r1"] = "game_side"
+        _publish(box, monkeypatch, "r1", False)
+        assert ui._next_load()["game_side"]["sent"] == 0 and not ui.DISPATCHED
+
+
+def test_accounts_break_separately(box):
+    ui.mark_broken("ig", "x", "game")
+    assert not ui.plat_ready("ig", "game") and ui.plat_ready("ig", "kino")
+    ui.unbreak("ig", "kino")
+    assert not ui.plat_ready("ig", "game")
+    _break(1, key="ig")   # старая запись без канала — про оба аккаунта
+    assert not ui.plat_ready("ig", "game") and not ui.plat_ready("ig", "kino")
+    assert ui.mark_broken("ig", "x", "game") is False
+    ui.unbreak("ig")   # старая кнопка включает оба
+    assert not ui.broken()
+
+
+def test_now_mode_probes_with_one_clip_and_quietly(box):
+    box.glob["sched"] = "now"
+    for i in range(4):
+        box.add(f"ig{i}", IG)
+    _break(4)
+    asyncio.run(ui._dispatch())
+    assert box.put == ["ig0"] and len(box.q) == 3 and not box.sent
+    ui.PUBLISHING["cid"] = "ig0"   # проба ещё идёт
+    asyncio.run(ui._dispatch())
+    assert box.put == ["ig0"]
+
+
+def test_side_clips_per_wave_and_queue_line(box, monkeypatch):
+    for i in range(4):
+        box.add(f"ig{i}", IG)
+    now = {"m": 0}
+    monkeypatch.setattr(ui, "now_local", lambda: datetime(2026, 12, 22, 12, 0, tzinfo=timezone(timedelta(hours=5)))
+                        + timedelta(minutes=now["m"]))
+    for now["m"] in range(0, 200, 5):
+        asyncio.run(ui._dispatch())
+    assert len(box.put) == ui.SIDE_PER_WAVE
+    assert ui.side_line("game", box.q) == "   📲 только в соцсети: 2"
+    _break(1)
+    assert "Instagram не работает, проба" in ui.side_line("game", box.q)
+
+
+def test_enqueue_says_why_clip_waits(box):
+    box.add("t1", {"only": ["tt"]})
+    box.q.clear()
+    asyncio.run(ui.pub_enqueue(box.bot, "t1", 1))
+    assert "TikTok выключен в настройках" in box.sent[-1] and box.q == [["t1", 1]]
+
+
+def test_cleanup_ignores_social_only_and_keeps_publishing(box):
+    box.add("ig1", IG)
+    for i in range(3):
+        box.add(f"c{i}")
+    assert ui.keep_fresh(2) == 1 and ["ig1", 1] in box.q
+    box.add("busy", file=False)
+    ui.PUBLISHING["cid"] = "busy"
+    asyncio.run(ui._dispatch())
+    assert (box.dir / "busy.json").exists()
+
+
+def test_youtube_limit_names_real_place(box, monkeypatch):
+    for i in range(2):
+        box.add(f"camp{i}", {"camp": "s", "made": 100})
+    box.add("c1", {"made": 50})
+    box.q.pop()
+    monkeypatch.setattr(ui.B, "get_camps", lambda o: {}, raising=False)
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a: {"ok": False, "error": "лимит", "limit": time.time() + 3600})
+    asyncio.run(ui._publish(box.bot, "c1", 1))
+    assert "3-й" in box.sent[-1]
 
 
 def test_new_panel_without_create_button(monkeypatch):
