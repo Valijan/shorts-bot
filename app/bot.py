@@ -1155,10 +1155,19 @@ async def do_update(m: Message):
                        "продолжу с того же места, готовые клипы не повторю.")
     else:
         await m.answer("🔄 Скачиваю свежую версию и перезапускаюсь. Через 1–2 минуты пришлю «бот запущен».")
-    for k in list(LIVE):
-        stop_live(k)
-    await asyncio.sleep(1)
-    os._exit(0)
+    ui.PUBLISHING["stop"] = True   # новых выкладок не начинаем, начатую дожидаемся: оборванная может выйти дважды
+    try:
+        if ui.PUBLISHING["cid"]:
+            t0 = time.time()
+            asyncio.create_task(m.answer("⬆️ Сейчас выкладывается клип. Дождусь его (не дольше 10 минут) "
+                                         "и перезапущусь."))
+            while ui.PUBLISHING["cid"] and time.time() - t0 < 600:
+                await asyncio.sleep(2)
+        for k in list(LIVE):
+            stop_live(k)
+        await asyncio.sleep(1)
+    finally:   # выкладка уже остановлена — перезапуститься надо при любом сбое
+        os._exit(0)
 
 
 @router.message(Command("log"))
@@ -3001,7 +3010,10 @@ VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PR
 def clip_safety(r: dict, A: dict) -> dict:
     speech = " ".join(sg.get("t", "") for sg in A.get("segments", [])
                       if sg.get("e", 0) >= r["start"] and sg.get("s", 0) <= r["end"])
-    return safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
+    chk = safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
+    if chk["adult"]:
+        log.info("18+ (%s–%s): %s", round(r["start"]), round(r["end"]), "; ".join(chk["reasons"]))
+    return chk
 
 
 PUB_KEYS = cfg.DATA_DIR / "yt-published-keys.json"   # {ключ клипа: {"url", "ts"}} — что уже выложено
@@ -3299,6 +3311,10 @@ async def yt_worker(bot: Bot):
     """Публикация одобренных клипов по очереди: YouTube, TikTok, Instagram (см. ui.publish)."""
     while True:
         cid, chat = await YTQ.get()
+        if ui.PUBLISHING.get("stop"):   # бот сейчас перезапустится
+            ui.put_back(cid, chat)
+            YTQ.task_done()
+            continue
         try:
             await ui.publish(bot, cid, chat)
         except Exception as e:
@@ -3339,6 +3355,8 @@ async def on_ytlogin(c: CallbackQuery):
                            "Если откроется другой канал — нажми на аватар справа вверху → «Сменить аккаунт» → "
                            f"«{name}». Если просит вход — войди в Google сам. Жду до 15 минут.")
     ok, info = await asyncio.to_thread(ytupload.login_window, chan)
+    if ok:   # вход починен — не ждём следующей пробы
+        ui.unbreak("yt", chan)
     await c.message.answer(f"✅ Подключён канал: {html.escape(info)}" if ok else f"❌ {html.escape(info)}")
 
 

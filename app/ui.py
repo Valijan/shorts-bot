@@ -11,11 +11,13 @@ import asyncio
 import html
 import json
 import logging
+import os
 import shutil
 import re
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 from aiogram import Bot, F, Router
@@ -147,7 +149,9 @@ def chan_queue(chan: str, q: list | None = None) -> list:
                            if B.yt_chan(x[0]) == chan and not side_only(_meta(x[0]))], _meta, made_ts)
 
 
-PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас
+PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас; stop — бот перезапускается, новых не начинать
+FORCED: set = set()   # клипы, которые владелец велел выложить сейчас, не дожидаясь пробы канала
+STOPS = cfg.DATA_DIR / "yt-stops.json"   # канал → когда его в последний раз видели остановленным
 EXPIRED = cfg.DATA_DIR / "expired-day.json"   # {"day": "YYYY-MM-DD", "n": удалено по сроку за день}
 
 
@@ -192,8 +196,14 @@ def expire_old(now: float | None = None) -> int:
     ttl = _gint("q_ttl_days", 7) * 86400
     since = since_ts()
     busy = _busy_cids()
+    # канал стоял из-за страйка или проверки личности — клипы ждали не по своей вине: срок не идёт,
+    # а после снятия паузы у них есть ещё ttl, чтобы выйти
+    stops = store.read_json(STOPS, {}) or {}
+    if (stopped := {ch: now for ch in B.CHAN_ICON if yt_stopped(ch)}):
+        stops = {**stops, **stopped}
+        store.write_json(STOPS, stops)
     old = {c for c, _ in _q() if c not in busy and made_ts(c)
-           and (now - made_ts(c) > ttl or made_ts(c) < since)}
+           and (now - made_ts(c) > ttl and now - float(stops.get(B.yt_chan(c)) or 0) > ttl or made_ts(c) < since)}
     _drop_queued(old)
     if old:
         day = now_local().strftime("%Y-%m-%d")
@@ -226,11 +236,12 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
         meta = json.loads(mf.read_text())
         if not meta.get("approved"):
             meta["approved"] = True
+            meta.pop("yt_tries", None)
             mf.write_text(json.dumps(meta, ensure_ascii=False))
     except Exception:
         pass
     me, chan = _meta(cid), B.yt_chan(cid)
-    if sched_mode() == "now" and not (side_only(me) and side_off(me, chan)):
+    if sched_mode() == "now" and not (side_off(me, chan) if side_only(me) else to_yt(me, chan) and yt_held(chan)):
         await B.YTQ.put((cid, chat))
         return
     q = _q()
@@ -394,7 +405,7 @@ async def scheduler(bot: Bot):
 async def _dispatch():
     """Раз в минуту: каждому каналу, у которого подошло время, — следующий ролик в публикацию."""
     q = _q()
-    if not q:
+    if not q or PUBLISHING.get("stop"):
         return
     lost = {c for c, _ in q if not (B.OUTBOX / f"{c}.mp4").exists()} - _busy_cids()
     if lost:   # файла уже нет — выкладывать нечего, слот волны на такой клип не тратим
@@ -412,6 +423,12 @@ async def _dispatch():
                     if ch in probing:
                         continue
                     probing.add(ch)
+            elif to_yt(m, ch) and yt_held(ch):
+                continue
+            elif to_yt(m, ch) and _broken_at("yt", ch):   # канал недавно не принял клип — пробуем одним
+                if ch in probing:
+                    continue
+                probing.add(ch)
             ready.append(x)
         _q_save([x for x in q if x not in ready])
         for cid, chat in ready:
@@ -430,8 +447,11 @@ async def _dispatch():
             continue
         side = [x for x in q if B.yt_chan(x[0]) == chan and side_only(_meta(x[0]))
                 and side_ready(_meta(x[0]), chan)]
+        main = chan_queue(chan, q)
+        if ytupload.limit_until(chan) > now or yt_held(chan):   # YouTube ждёт; кому он не нужен — выходят
+            main = [x for x in main if not to_yt(_meta(x[0]), chan)]
         # слоты YouTube и соцсетей считаются отдельно: клип «только Instagram» не отнимает выход на YouTube
-        for slot, mine, per in ((chan, [] if ytupload.limit_until(chan) > now else chan_queue(chan, q), n),
+        for slot, mine, per in ((chan, main, n),
                                 (f"{chan}_side", pubsched.order(side, _meta, made_ts), min(n, SIDE_PER_WAVE))):
             st = _state(nxt, slot)
             key = pubsched.due(now_dt, st, times, per, gap) if mine else None
@@ -468,6 +488,12 @@ def _give_back(cid: str):
         nxt = _next_load()
         nxt[slot] = pubsched.give_back(_state(nxt, slot))
         store.write_json(SCHED_NEXT, nxt)
+
+
+def put_back(cid: str, chat: int):
+    """Клип не вышел, но должен: снова в очередь, а его слот — волне."""
+    _give_back(cid)
+    _q_save([[cid, chat]] + [x for x in _q() if x[0] != cid])
 
 
 LEGACY = cfg.DATA_DIR / "qa_legacy.json"   # старые клипы, не прошедшие проверку: {"cids": [...], "msg": {chat: id}}
@@ -557,6 +583,9 @@ def plain_error(p: str, err: str) -> str:
     """Ошибка площадки простым русским языком: что случилось и что делать. Без технических логов."""
     e = (err or "").lower()
     name = PLAT_NAMES.get(p, p)
+    if "не тот канал" in e:
+        return (f"{name}: в окне бота выбран не тот канал, поэтому ничего не загрузил. Нажми кнопку входа и "
+                "выбери нужный: аватар → «Сменить аккаунт».")
     if "не подтвердил" in e:
         return (f"{name} не подтвердил публикацию. Проверь профиль: клип мог выйти, "
                 "поэтому второй раз его туда не отправляю.")
@@ -577,6 +606,7 @@ def broken() -> dict:
 
 
 SIDE_PER_WAVE = 2   # клипов «только соцсеть» за волну сверх обычных: Instagram режет охват за пачки
+YT_PROBE_H, YT_PROBE_MAX, YT_TRIES = 0.25, 6, 3   # YouTube пробуем чаще: через 15 мин, дальше вдвое реже, до 6 ч
 PROBE_H = 3   # через сколько часов после сбоя площадки пробуем её сами; дальше вдвое реже, но не реже раза в сутки
 
 
@@ -598,7 +628,31 @@ def plat_label(key: str) -> str:
 def next_probe(p: str, chan: str = "") -> float:
     """Когда сломанную площадку пора попробовать снова (unix); 0 — она не выключена."""
     x = _broken_at(p, chan)
-    return float(x.get("t") or 0) + min(24, PROBE_H * 2 ** min(int(x.get("n") or 0), 5)) * 3600 if x else 0.0
+    first, most = (YT_PROBE_H, YT_PROBE_MAX) if p == "yt" else (PROBE_H, 24)
+    return float(x.get("t") or 0) + min(most, first * 2 ** min(int(x.get("n") or 0), 5)) * 3600 if x else 0.0
+
+
+def _plats(meta: dict, chan: str) -> list:
+    """Куда клип пойдёт сейчас. Выключенные площадки пропускаем, YouTube — всегда."""
+    want = meta.get("only") or B.get_global().get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
+    return [p for p in want if plat_ready(p, chan)] or ["yt"]
+
+
+def to_yt(meta: dict, chan: str) -> bool:
+    return "yt" in _plats(meta, chan) and "yt" not in (meta.get("done") or [])
+
+
+def yt_stopped(chan: str) -> str:
+    """Канал YouTube стоит, пока владелец сам не разберётся; пусто — не стоит."""
+    if ytupload.paused(chan):
+        return "загрузки остановлены из-за авторских прав"
+    return "Google просит подтвердить личность" if ytupload.needs_verify(chan) else ""
+
+
+def yt_held(chan: str) -> str:
+    """Почему сейчас не отдаём клипы на YouTube этого канала; пусто — можно."""
+    t = next_probe("yt", chan)
+    return yt_stopped(chan) or (f"прошлый клип не приняли, проба — {_fmt_ts(t)}" if t > time.time() else "")
 
 
 def plat_ready(p: str, chan: str = "") -> bool:
@@ -691,14 +745,18 @@ async def _publish(bot: Bot, cid: str, chat: int):
             mf.write_text(json.dumps(meta, ensure_ascii=False))
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
-    plats = meta.get("only") or g.get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
     side = side_only(meta)
     if not side_ready(meta, chan):   # клип только для соцсети, а она выключена: молча ждёт, на YouTube не уходит
         _give_back(cid)
         _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
         log.info("%s ждёт в очереди: %s", cid, side_off(meta, chan))
         return
-    plats = [p for p in plats if plat_ready(p, chan)] or ["yt"]   # выключенные площадки пропускаем, YouTube — всегда
+    plats = _plats(meta, chan)
+    by_hand = cid in FORCED
+    FORCED.discard(cid)
+    if not by_hand and to_yt(meta, chan) and yt_held(chan):
+        put_back(cid, chat)   # клип шёл следом за тем, который не приняли
+        return
     if not meta.get("expect") and not meta.get("qa_ok") and not meta.get("done") and meta.get("content"):
         # клип нарезан до появления проверки (в очереди их много, на части — старый неправильный знак):
         # требования берём из текущих настроек того, кто нарезал
@@ -724,6 +782,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
         if not qr["ok"]:
             meta.update(approved=False, qa=qr["problems"])
             mf.write_text(json.dumps(meta, ensure_ascii=False))
+            _give_back(cid)
             text = (f"🛑 <b>Не выложил «{html.escape(meta['title'][:60])}»</b> — не прошёл проверку:\n"
                     + "\n".join(f"• {html.escape(p)}" for p in qr["problems"])
                     + "\n\nПерережь или выложи как есть.")
@@ -749,6 +808,29 @@ async def _publish(bot: Bot, cid: str, chat: int):
     item = {"id": cid, "t": now_local().strftime("%H:%M"), "icon": B.CHAN_ICON[chan].split()[0], "title": meta["title"],
             "url": "", "plats": [], "marks": []}
     warn, tell = [], False   # tell — владельцу надо проверить самому
+    yt_err = ""
+    unsure = None   # YouTube: «Опубликовать» нажато, но вышел ли клип — неизвестно
+
+    def save():   # целиком или никак: с битым файлом клип пропал бы из всех списков
+        tmp = mf.with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False))
+        try:
+            os.replace(tmp, mf)
+        except OSError:   # Windows: файл в этот миг кто-то читает
+            shutil.move(tmp, mf) if not mf.exists() else mf.write_text(tmp.read_text())
+            tmp.unlink(missing_ok=True)
+
+    async def drop_old():   # перерезка вышла публично — убираем старый ролик; оборвётся — доделаем после перезапуска
+        try:
+            await B.delete_old_video(bot, chat, meta["drop_old"])
+        except Exception as e:
+            log.warning("старый ролик: %s", e)
+        meta.pop("drop_old")
+        save()
+
+    def sent(vid: str):   # до нажатия «Опубликовать»: если бот упадёт сразу после, второй раз не выложит
+        meta["yt_sent"] = {"vid": vid, "t": time.time()}
+        save()
 
     async def say(tail: str = "", **kw):
         await bot.send_message(chat, f"<b>{html.escape(meta['title'][:80])}</b>\n" + "\n".join(lines) + tail,
@@ -763,20 +845,45 @@ async def _publish(bot: Bot, cid: str, chat: int):
     for p in plats:
         if p in meta.get("done", []):   # уже вышло в прошлой попытке (бот упал на следующей площадке)
             lines.append(f"✅ {PLAT_NAMES[p]}: уже отправлял раньше")
+            if p == "yt" and meta.get("drop_old"):
+                await drop_old()
             continue
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
             continue
-        if p == "yt" and _failed_before(meta["title"]) and \
-                (dup := await asyncio.to_thread(_already_on_channel, chan, meta["title"])):
-            # прошлая попытка «упала», но видео всё же вышло — второй раз не грузим (стримеры запрещают повторы)
-            res = {"ok": True, "url": f"https://youtube.com/shorts/{dup}", "dup": True}
+        if p == "yt" and meta.get("yt_sent"):
+            # в прошлый раз «Опубликовать» уже нажали — второй раз не грузим (стримеры запрещают повторы)
+            vid, sure = await asyncio.to_thread(_find_sent, chan, meta)
+            if not vid:
+                unsure = {"vid": meta["yt_sent"].get("vid", ""), "old": True}
+                continue
+            res = {"ok": True, "url": f"https://youtube.com/shorts/{vid}", "dup": True, "sure": sure}
         elif p == "yt":
-            res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
-                                          g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg")
+            try:
+                res = await asyncio.to_thread(ytupload.upload, f, meta["title"], meta["desc"], meta["adult"],
+                                              g.get("yt_vis", "PUBLIC"), None, chan, B.OUTBOX / f"{cid}.jpg",
+                                              on_publish=sent)
+            except Exception as e:   # браузер занят или не открылся
+                log.warning("youtube: %s", e)
+                res = {"ok": False, "error": str(e)[:300], "published": bool(meta.get("yt_sent"))}
+            if not res["ok"] and not res.get("published") and meta.pop("yt_sent", None):
+                save()   # «Опубликовать» так и не нажалось — повторять можно
+        elif p in meta.get("trying", []):   # бот перезапустился посреди этой площадки
+            meta["done"] = meta.get("done", []) + [p]
+            save()
+            lines.append(f"❓ {PLAT_NAMES[p]}: выкладка оборвалась перезапуском — проверь профиль. "
+                         "Повторять этот клип сам не буду.")
+            tell = True
+            continue
         else:
+            meta["trying"] = [p]
+            save()
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
+            meta.pop("trying", None)
+            save()
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0)
+        if res.get("thumb_off"):
+            await _thumb_off(bot, chat, chan, res)
         if p == "yt" and res.get("ok"):
             try:   # запоминаем: этот клип этого видео уже на канале — повторно не выкладываем
                 B.note_published(meta.get("key", ""), res.get("url", ""))
@@ -791,17 +898,24 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 res["thumb"] = True
             except Exception as e:
                 log.warning("ytapi thumbnail: %s", e)
-        if res["ok"] and p == "yt" and meta.get("replace") and not res.get("dup"):
+        if res["ok"] and p == "yt" and res.get("dup") and not res.get("sure") \
+                and meta.get("replace"):
+            rep = meta.pop("replace")
+            await bot.send_message(chat, "ℹ️ Исправленный клип вышел, но публичный ли он — не проверил, поэтому "
+                                         f"старый оставил. Удалить вручную: https://youtube.com/shorts/{rep.get('vid', '')}")
+        if res["ok"] and p == "yt" and meta.get("replace"):
             rep = meta.pop("replace")
             if not res.get("private_fallback") and g.get("yt_vis", "PUBLIC") == "PUBLIC":
                 # перерезка: исправленный вышел публично — теперь убираем старый ролик с неправильным знаком
-                asyncio.create_task(B.delete_old_video(bot, chat, rep))
+                meta["drop_old"] = rep   # удаляем ниже, когда на диске уже есть отметка «вышел»
             else:   # новый не публичный — старый не трогаем, иначе пропадут просмотры
                 await bot.send_message(chat, "ℹ️ Исправленный клип вышел не публично — старый оставил. "
                                              f"Удалить вручную: https://youtube.com/shorts/{rep.get('vid', '')}")
         if res["ok"]:
             meta["done"] = meta.get("done", []) + [p]   # сразу на диск: после сбоя повтор эту площадку пропустит
-            mf.write_text(json.dumps(meta, ensure_ascii=False))
+            save()
+            if p == "yt" and meta.get("drop_old"):
+                await drop_old()
             note = " (18+ не нашёл — загрузил приватно)" if res.get("private_fallback") else ""
             if res.get("dup"):
                 note += " · уже был на канале (прошлая попытка всё же вышла) — повтор не загружал"
@@ -821,7 +935,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 item["marks"].append("без обложки")
                 if res.get("thumb_why"):
                     warn.append(f"⚠️ Обложки: Studio пишет «{html.escape(res['thumb_why'])}»")
-            if p != "yt" and _broken_at(p, chan):   # проба удалась
+            if _broken_at(p, chan):   # проба удалась
                 unbreak(p, chan)
                 lines.append(f"▶️ {PLAT_NAMES[p]} снова работает — включил обратно.")
                 warn.append(f"▶️ {plat_label(_plat_key(p, chan))} снова работает — включил обратно.")
@@ -843,12 +957,28 @@ async def _publish(bot: Bot, cid: str, chat: int):
                           f"YouTube работает как обычно. Сам попробую снова через {PROBE_H} ч одним клипом: "
                           "получится — включу обратно. Не хочешь ждать — нажми кнопку.",
                     reply_markup=kb([Btn(text=f"▶️ Включить {PLAT_NAMES[p]} снова", callback_data=f"ui:plat_on:{p}:{chan}")]))
+        elif p == "yt" and res.get("published"):
+            unsure = {"vid": res.get("draft_id", "")}
         else:
             failed.append(p)
+            yt_err = res["error"] if p == "yt" else yt_err
             limited = res.get("limit") or limited
             why = res["error"] if res.get("limit") else plain_error(p, res["error"])
+            if not res.get("limit") and "Черновик остался" in res["error"]:
+                why += " Черновик остался" + res["error"].split("Черновик остался", 1)[1]
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
     await to_day()
+    if unsure:
+        meta.update(only=["yt"], approved=False)
+        save()
+        if unsure.get("old"):   # в этот раз ничего не загружали
+            _give_back(cid)
+        link = f" Ролик должен быть здесь: https://youtube.com/shorts/{unsure['vid']}" if unsure["vid"] else ""
+        lines.append("❓ YouTube не подтвердил публикацию — клип мог выйти." + link)
+        await say("\n\nПосмотри на канале и нажми кнопку. Сам второй раз не выложу.", reply_markup=kb(
+            [Btn(text="✅ Уже вышел", callback_data=f"ui:sent_ok:{cid}"),
+             Btn(text="📤 Не вышел — выложить", callback_data=f"ui:sent_no:{cid}")]))
+        return
     if waiting and not failed and side:   # клип только для соцсети: не теряем, ждёт следующей пробы
         _give_back(cid)
         _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
@@ -874,15 +1004,38 @@ async def _publish(bot: Bot, cid: str, chat: int):
         store.write_json(RETRYQ, rq)
         await say(f"\n\n🗓 Отложенных клипов: {len(rq)}.", disable_notification=True)
         return
+    if "yt" in failed and not limited:
+        # клип возвращаем в очередь, а канал пробуем снова сами: чаще всего сбой Studio разовый
+        stopped = yt_stopped(chan)
+        login = bool(stopped) or any(x in yt_err.lower() for x in ("не выполнен вход", "не тот канал"))
+        fresh = not stopped and mark_broken("yt", yt_err, chan)
+        meta["only"] = failed
+        if not login:
+            meta["yt_tries"] = int(meta.get("yt_tries") or 0) + 1
+        if meta.get("yt_tries", 0) >= YT_TRIES:   # дело, видимо, в самом клипе — остальных не держим
+            meta.update(approved=False)
+            meta.pop("yt_tries")
+            save()
+            _give_back(cid)
+            return await say(f"\n\nYouTube не принял клип {YT_TRIES} раза, сам больше не пробую. "
+                             "Клип не удалён — реши кнопкой ниже.", reply_markup=B.yt_kb(cid, meta["adult"]))
+        save()
+        put_back(cid, chat)
+        log.info("%s: YouTube не принял — вернул в очередь (%s)", cid, yt_held(chan))
+        if fresh or stopped or by_hand:
+            tail = (f"\n\n🗓 Вернул в очередь. {stopped[0].upper() + stopped[1:]} — остальные клипы канала ждут."
+                    if stopped else f"\n\n🔁 Вернул в очередь. Попробую снова сам: {_fmt_ts(next_probe('yt', chan))}.")
+            row = [Btn(text="🔑 Войти (окно на ПК)", callback_data=f"ytlogin:{chan}")] \
+                if login and not ytupload.paused(chan) else []
+            if not stopped:
+                row.append(Btn(text="▶️ Не ждать", callback_data=f"ui:plat_on:yt:{chan}"))
+            await say(tail, reply_markup=kb(row) if row else None)
+        return
     if failed:
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         markup = B.yt_kb(cid, meta["adult"])
-        if "yt" in failed and ytupload.needs_verify(chan):
-            markup = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🔑 Подтвердить личность (окно на ПК)",
-                                                                callback_data=f"ytlogin:{chan}")]]
-                                          + markup.inline_keyboard)
-        await say("\n\nКлип не потерян — лежит в очереди. Повтори кнопкой ниже.", reply_markup=markup)
+        await say("\n\nКлип не удалён, но сам больше не выйдет. Повтори кнопкой ниже.", reply_markup=markup)
     else:
         # кнопка «🔁 Перерезать» под клипом должна работать и после выхода: исходник и ссылка на ролик
         yt_url = next((ln.split(": ", 1)[1].split(" ")[0] for ln in lines if ln.startswith("✅ YouTube: http")), "")
@@ -896,6 +1049,22 @@ async def _publish(bot: Bot, cid: str, chat: int):
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
         if tell or not item["plats"]:   # надо проверить профиль или клип не вышел нигде — об этом говорим
             await say()
+
+
+async def _thumb_off(bot: Bot, chat: int, chan: str, res: dict):
+    """Studio несколько раз подряд не взяла обложку — один раз показываем владельцу почему."""
+    why = f"Studio пишет: «{html.escape(res['thumb_why'])}». " if res.get("thumb_why") else ""
+    text = (f"🖼 <b>{B.CHAN_ICON[chan]}: YouTube не принимает обложки</b>\n{why}Скорее всего, канал не подтверждён "
+            "по телефону. Открой youtube.com/verify под этим каналом. Клипы выходят как обычно, обложку "
+            "снова попробую через сутки.")
+    try:
+        await bot.send_photo(chat, BufferedInputFile(Path(res["thumb_off"]).read_bytes(), "studio.png"), caption=text)
+    except Exception as e:   # снимка нет или Telegram его не взял
+        log.warning("снимок обложки: %s", e)
+        try:
+            await bot.send_message(chat, text)
+        except Exception as e2:
+            log.warning("сообщение про обложки: %s", e2)
 
 
 # ---------- автопилот ----------
@@ -1075,6 +1244,10 @@ def home_view():
         todo.append(f"✋ {n} клип(ов) ждут твоего «выложить»")
         rows.append([Btn(text=f"✅ Выложить все {n}", callback_data="ui:q_pub"),
                      Btn(text="👀 Посмотреть", callback_data="ui:queue")])
+    if (n := sum(1 for x in rc if x[2] == "ask")):
+        todo.append(f"❓ {n} клип(ов) — не прошли проверку или могли уже выйти")
+        if not rows:
+            rows.append([Btn(text="👀 Посмотреть", callback_data="ui:queue")])
     if (n := sum(1 for x in rc if x[2] == "adult")):
         todo.append(f"🔞 {n} клип(ов) 18+ — выложить или нет")
         if not rows:
@@ -1271,36 +1444,36 @@ def accounts_view():
                vis, [Btn(text="🔎 Проверить входы", callback_data="ui:logins"), back("pub")]))
 
 
-def _failed_before(title: str, hours: int = 72) -> bool:
-    """Была ли за последние N часов «неудачная» попытка выложить этот же клип (по журналу)."""
+def _link_opens(vid: str) -> bool:
+    """Ролик с этим id открывается по ссылке — значит, это уже не черновик."""
+    import urllib.request
     try:
-        for ln in PUBLOG.read_text(encoding="utf-8").splitlines()[-300:]:
-            x = json.loads(ln)
-            if x.get("plat") == "yt" and not x.get("ok") and x.get("title") == title and \
-                    time.time() - x.get("ts", 0) < hours * 3600:
-                return True
-    except Exception:
-        pass
-    return False
+        with urllib.request.urlopen("https://www.youtube.com/oembed?format=json&url="
+                                    f"https://www.youtube.com/watch?v={vid}", timeout=20) as r:
+            return r.status == 200
+    except Exception as e:
+        log.info("ролик %s по ссылке не открылся: %s", vid, e)
+        return False
 
 
-def _already_on_channel(chan: str, title: str) -> str:
-    """id Shorts с тем же названием (без хэштегов), если он уже есть на канале. Пусто — нет/не проверить."""
-    norm = lambda t: re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())
-    want = norm(title)
-    # общие запасные названия у разных клипов одинаковые — по ним дубль не определить
-    if len(want) < 8 or want in ("моментсострима", "моментизфильма", "топ5моментов") or re.fullmatch(r"часть\d+", want):
-        return ""
+def _find_sent(chan: str, meta: dict) -> tuple[str, bool]:
+    """Клип, у которого уже нажали «Опубликовать»: (id ролика, точно ли он публичный). Пусто — не нашли."""
+    from . import earn
+    vid = meta["yt_sent"].get("vid", "")
+    old = (meta.get("replace") or {}).get("vid", "")   # ролик, который этот клип заменяет, — не он сам
+    want = "" if vid else earn.title_key(meta.get("title", ""))
+    if want and earn.is_generic(want):   # общие названия у разных клипов одинаковые
+        want = ""
     try:
         from yt_dlp import YoutubeDL
         url = f"https://www.youtube.com/channel/{ytupload.CHANNELS[chan]['id']}/shorts"
         with YoutubeDL({"quiet": True, "extract_flat": True, "playlistend": 30, "skip_download": True}) as y:
             for e in y.extract_info(url, download=False).get("entries") or []:
-                if e.get("id") and norm(e.get("title")) == want:
-                    return e["id"]
+                if e.get("id") and e["id"] != old and (e["id"] == vid or want and earn.title_key(e.get("title")) == want):
+                    return e["id"], True
     except Exception as e:
         log.warning("проверка дубля: %s", e)
-    return ""
+    return (vid, False) if vid and _link_opens(vid) else ("", False)
 
 
 def repost_view():
@@ -1580,6 +1753,8 @@ def ready_clips() -> list[tuple[str, dict, str]]:
             meta["_when"] = retry[cid]
         elif meta.get("adult") and not meta.get("approved"):   # одобренный 18+ после перезапуска — в публикацию
             state = "adult"
+        elif not meta.get("approved") and (meta.get("yt_sent") or meta.get("qa") and not meta.get("qa_ok")):
+            state = "ask"   # не прошёл проверку или мог уже выйти — «Выложить все» такие не трогает
         else:
             state = "wait"
         out.append((cid, meta, state))
@@ -1618,7 +1793,7 @@ def queue_view():
         if len(wait) > 10:
             lines.append(f"…и ещё {len(wait) - 10}")
     rc = ready_clips()
-    names = {"busy": "⬆️ выкладываются сейчас", "wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
+    names = {"busy": "⬆️ выкладываются сейчас", "wait": "✋ ждут публикации", "ask": "❓ нужно твоё решение", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
              "adult": "🔞 похоже на 18+, ждут твоего решения"}
     if rc:
         lines.append(f"\n📦 <b>Нарезаны, но не опубликованы ({len(rc)}):</b>")
@@ -1646,7 +1821,7 @@ def queue_view():
             paused = g.get(f"pause_{ch}") == "on"
             lim = ytupload.limit_until(ch)
             plan = pubsched.upcoming(now_local(), _state(nxt_all, ch), times, wn, gap, min(n, wn), lim) if n else []
-            when = ("на паузе" if paused else f"лимит YouTube до {_fmt_ts(lim)}" if lim and lim > time.time()
+            when = ("на паузе" if paused else held if (held := yt_held(ch)) else f"лимит YouTube до {_fmt_ts(lim)}" if lim and lim > time.time()
                     else (f"ближайшие {len(plan)}: " + ", ".join(_fmt_ts(t.timestamp()) for t in plan)) if plan
                     else "очередь пуста")
             lines.append(f"{B.CHAN_ICON[ch]}: в очереди {n} · {when}"
@@ -1665,6 +1840,8 @@ def queue_view():
         rows.append([Btn(text=f"🧹 Оставить {keep} свежих", callback_data="ui:q_keep")])
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
+    if (n := sum(1 for x in rc if x[2] == "ask")):
+        rows.append([Btn(text=f"❓ Проверить снова ({n})", callback_data="ui:q_ask")])
     if any(x[2] in ("sched", "retry") for x in rc) or B.YTQ.qsize():
         rows.append([Btn(text="❌ Отменить ожидающие публикации", callback_data="ui:q_unpub")])
     if wait:
@@ -1786,7 +1963,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         return await B.send_details(bot, c.message.chat.id, parts[2])
     if act == "plat_on":
         unbreak(parts[2], parts[3] if len(parts) > 3 else "")
-        await c.answer(f"{PLAT_NAMES.get(parts[2], parts[2])} снова включён")
+        await c.answer(f"{PLAT_NAMES.get(parts[2], parts[2])}: попробую в ближайшую минуту волны" if parts[2] == "yt"
+                       else f"{PLAT_NAMES.get(parts[2], parts[2])} снова включён")
         return await c.message.edit_reply_markup(reply_markup=None)
     if act == "home":
         await show(c, home_view())
@@ -1883,8 +2061,35 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, auto_view())
     elif act == "queue":
         await show(c, queue_view())
-    elif act == "q_pub":
-        todo = [cid for cid, _, state in ready_clips() if state == "wait"]
+    elif act in ("sent_ok", "sent_no"):   # владелец посмотрел на канале, вышел ли клип
+        cid = parts[2]
+        mf = B.OUTBOX / f"{cid}.json"
+        meta = store.read_json(mf, {}) or {}
+        if not meta.get("yt_sent"):
+            return await c.answer("Уже решено", show_alert=True)
+        if act == "sent_ok":
+            vid = meta["yt_sent"].get("vid", "")
+            url = f"https://youtube.com/shorts/{vid}" if vid else ""
+            B.note_published(meta.get("key", ""), url)
+            _log_pub("yt", meta.get("title", ""), {"ok": True, "url": url}, meta.get("pattern", ""),
+                     meta.get("camp", ""), meta.get("uid") or 0)   # по журналу считается заработок
+            if (old := (meta.get("replace") or {}).get("vid")):
+                await c.message.answer("ℹ️ Это была перерезка. Старый ролик удали вручную: "
+                                       f"https://youtube.com/shorts/{old}")
+            _drop_queued({cid})
+            await c.answer("Понял, клип вышел")
+        else:
+            meta.pop("yt_sent")
+            mf.write_text(json.dumps(meta, ensure_ascii=False))
+            await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
+            await c.answer("Поставил в очередь на выкладку")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    elif act in ("q_pub", "q_ask"):
+        todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")]
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
@@ -1988,6 +2193,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             return await c.answer("Очередь канала пуста")
         cid, chat = mine[0]
         _q_save([x for x in q if x[0] != cid])   # вне волны: расписание волн не трогаем
+        FORCED.add(cid)
         await B.YTQ.put((cid, chat))
         await c.answer("Выкладываю следующий")
         await show(c, queue_view())
