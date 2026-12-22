@@ -519,9 +519,9 @@ def _analyze(src: Path, st: dict, progress) -> dict:
     if content in GAMES and camps:   # и в другой игре: стример мог зайти в Dota 2 посреди эфира
         # по названию/каналу/файлу не понять, чей стрим, — смотрим ник на экране (оверлей, плашка у веб-камеры).
         # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
-        hay = " ".join((src_title, src_owner, st.get("_src_name", ""), st.get("_src_file", ""))).lower()
+        who, name = f"{src_owner} {st.get('_src_name', '')}", f"{src_title} {st.get('_src_file', '')}"
         nicks = [_camp_nick(c) for c in camps.values() if _camp_nick(c)]
-        if not any(_nick_in(n, hay) for n in nicks):
+        if not any(_nick_in(n, who) or _nick_in(n, name, content not in ("mlbb", "pubg")) for n in nicks):
             progress("👀 Смотрю, чей это стрим…")
             screen_nick = ai.streamer_on_screen(src, dur, nicks)
             log.info("стример по картинке: %s", screen_nick or "не видно")
@@ -585,14 +585,15 @@ def _camp_nick(c: dict) -> str:
     return ((c.get("req") or {}).get("nick") or (c.get("label") or "").split(":")[-1]).strip().lower()
 
 
-def _nick_in(nick: str, hay: str) -> bool:
-    """Ник стримера в названии/канале видео: «oneshotmlbb» ↔ «ONESHOT», «@oneshot_mlbb»."""
+def _nick_in(nick: str, hay: str, full: bool = False) -> bool:
+    """Ник стримера в названии/канале видео: «oneshotmlbb» ↔ «ONESHOT», «@oneshot_mlbb».
+    full — только ник целиком: в названии шутера «one shot» — обычные слова, а не Oneshot."""
     norm = lambda x: re.sub(r"[\W_]+", "", (x or "").lower())
     n, h = norm(nick), norm(hay)
     if not n:
         return False
     core = re.sub(r"(mlbb|pubgm|pubg|tv|live|stream|official|yt|ttv|\d+)", "", n) or n
-    return n in h or (len(core) >= 4 and core in h)
+    return n in h or (not full and len(core) >= 4 and core in h)
 
 
 FILM_CONF = 0.8   # название фильма по кадрам берём в описание только при такой уверенности
@@ -639,10 +640,11 @@ def _with_detected(st: dict, A: dict) -> dict:
             # сначала то, что точно про автора: канал, эфир, ник на экране; потом название и имя файла.
             # Два стримера в одном месте («Smetanduck vs Oneshot») — не угадываем, без кампании
             hit = ""
-            for part in ((A.get("src_owner", ""), st.get("_src_name", "")), (A.get("screen_nick", ""),),
-                         (A.get("src_title", ""), st.get("_src_file", ""))):
+            for full, *part in ((False, A.get("src_owner", ""), st.get("_src_name", "")),
+                                (False, A.get("screen_nick", "")),
+                                (st["content"] not in ("mlbb", "pubg"), A.get("src_title", ""), st.get("_src_file", ""))):
                 h = " ".join(part).lower()
-                found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h)]
+                found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h, full)]
                 if found:
                     hit = found[0] if len(found) == 1 else ""
                     break

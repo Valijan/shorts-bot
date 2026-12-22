@@ -61,7 +61,7 @@ def test_recut_choice_works_in_other_game():
         assert not st["camp_id"]
 
 
-@pytest.mark.parametrize("name,asked", [("", 1), ("Эфир Twitch oneshotmlbb", 0)])
+@pytest.mark.parametrize("name,asked", [("", 1), ("One shot ace", 1), ("Эфир Twitch oneshotmlbb", 0)])
 def test_nick_on_screen_is_read_in_other_game(monkeypatch, tmp_path, name, asked):
     """Dota 2 без ника в названии: стример берётся с картинки; ник уже известен — ИИ не спрашиваем."""
     calls = []
@@ -69,7 +69,19 @@ def test_nick_on_screen_is_read_in_other_game(monkeypatch, tmp_path, name, asked
     monkeypatch.setattr(pipeline.media, "probe", lambda s: {"duration": 60.0, "audio": False, "w": 1280, "h": 720})
     monkeypatch.setattr(pipeline.media, "scan_video", lambda *a: (np.random.rand(60), []))
     monkeypatch.setattr(pipeline.ai, "streamer_on_screen", lambda s, d, nicks: calls.append(nicks) or "oneshotmlbb")
-    st = _st("sme", content="game", content_lock=1, _src_name=name)
+    st = _st("sme", content="game", content_lock=1, **{"_src_file" if name == "One shot ace" else "_src_name": name})
     A = pipeline._analyze(tmp_path / "v.mp4", st, lambda t: None)
     assert len(calls) == asked
     assert pipeline._with_detected(st, A)["camp_id"] == "one"
+
+
+@pytest.mark.parametrize("title", ["One shot one kill CS2", "Counter-Strike: one-shot AWP ace"])
+def test_common_words_in_title_are_not_the_nick(title):
+    """«One shot» в названии чужого шутера — не ник Oneshot; полный ник в названии — он."""
+    for active in ("one", ""):
+        for st in _passes(_st(active), {"content": "game", "src_owner": "RandomGuy", "src_title": title}):
+            assert not st["camp_id"] and not st["camp_label"]
+    for st in _passes(_st(), {"content": "game", "src_title": "Dota 2 со стрима Oneshot_MLBB"}):
+        assert st["camp_id"] == "one"
+    for st in _passes(_st(), {"content": "mlbb", "src_title": "ONESHOT тащит катку"}):   # в MLBB как раньше
+        assert st["camp_id"] == "one"
