@@ -1060,9 +1060,74 @@ def _type_box(page, sel: str, text: str):
         raise RuntimeError(f"текст не вписался в {sel}")
 
 
+BLOCK_RE = re.compile(r"(видео|ролик)\w*\s+(будет\s+)?(заблокирован|недоступн)|заблокирован\w*\s+(во всех|во всём|во всем|в "
+                      r"некоторых|в ряде|в\s+\d+)|blocked\s+(worldwide|in\s)|video (is |will be )?blocked", re.I)
+CLAIM_RE = re.compile(r"(обнаружен|найден|содержит|есть)\w*\s+(контент|материал)\w*,?\s+защищ|"
+                      r"(?<!не )(обнаружен|найден)\w*\s+(нарушени|заявк|проблем)|(нарушени|заявк|проблем)\w*\s+(обнаружен|найден)|"
+                      r"copyright(ed|-protected)?\s+(content|claim)\w*\s+(was\s+)?found|contains copyrighted", re.I)
+CLEAN_RE = re.compile(r"(нарушени|проблем)\w*\s+не\s+(обнаружен|найден|выявлен)|не\s+(обнаружен|найден|выявлен)\w*\s+"
+                      r"(нарушени|проблем)|no issues (were )?found", re.I)
+CHECK_WAIT = 240   # столько секунд ждём ответа проверки YouTube после загрузки файла
+
+
+def rights_found(text: str) -> str:
+    """Что написано на шаге «Проверка»: block — ролик закроют, claim — чужой контент, clean — чисто, "" — ещё неясно."""
+    # пояснения Studio («если обнаружены нарушения, видео может быть заблокировано») — не результат
+    text = " \n ".join(re.sub(r"\s+", " ", s).strip() for s in re.split(r"[\n.!?]+", text or "")
+                      if not re.search(r"\b(если|ли|может|могут|чтобы|if|whether|may|can|will check)\b", s, re.I))
+    if BLOCK_RE.search(text):
+        return "block"
+    if CLAIM_RE.search(text):
+        return "claim"
+    return "clean" if CLEAN_RE.search(text) else ""
+
+
+def _wait_uploaded(page):
+    """Ждём, пока файл догрузится (иначе при закрытии браузера загрузка оборвётся). Готово — когда строка хода
+    загрузки есть и в ней больше нет процентов. Строки нет совсем минуту — Studio поменяла окно: не выдаём
+    «выложено» вслепую, а останавливаемся с ошибкой."""
+    t0, missing = time.time(), 0
+    while True:
+        txt = ""
+        try:
+            txt = page.locator("ytcp-video-upload-progress").first.inner_text(timeout=3000).strip()
+        except Exception:
+            pass
+        if txt and not re.search(r"\d+\s?%", txt):
+            return
+        missing = 0 if txt else missing + 1
+        if missing >= 15:
+            raise RuntimeError("не видно, догрузилось ли видео (Studio не показывает ход загрузки)")
+        if time.time() - t0 > 1800:
+            raise RuntimeError("видео не догрузилось за 30 минут")
+        page.wait_for_timeout(3000)
+
+
+def _wait_checks(page, shot: Path) -> str:
+    """Ответ YouTube на шаге «Проверка» до публикации: block / claim / clean / "" (не дождались)."""
+    text = ""
+    for _ in range(CHECK_WAIT // 5):
+        try:
+            text = page.locator("ytcp-uploads-dialog").first.inner_text(timeout=3000)
+        except Exception:
+            pass
+        if got := rights_found(text):
+            break
+        page.wait_for_timeout(5000)
+    else:
+        got = ""
+    log.info("youtube: проверка прав — %s", got or "ответа нет: " + re.sub(r"\s+", " ", text)[-400:])
+    if got != "clean":
+        try:
+            page.screenshot(path=str(shot))
+        except Exception:
+            pass
+    return got
+
+
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
            shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None, count: bool = True,
-           on_publish=None) -> dict:
+           on_publish=None, rights_ok: bool = False) -> dict:
     """{'ok', 'url', 'error', 'shot', 'private_fallback'}. count=False — не считать в суточный лимит (тест).
     on_publish(id видео или "") — зовём прямо перед «Опубликовать»: дальше клип мог выйти, что бы ни случилось."""
     from playwright.sync_api import sync_playwright
@@ -1210,31 +1275,21 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         break
             except Exception:
                 pass
-            for _ in range(3):
+            for step in range(3):
+                if step == 2 and not rights_ok:   # шаг «Проверка»: YouTube ищет чужой контент ещё до публикации
+                    _wait_uploaded(page)
+                    found = _wait_checks(page, shot_dir / f"checks_{chan}.png")
+                    if found in ("block", "claim"):
+                        res["rights"] = found
+                        raise RuntimeError("YouTube до публикации нашёл чужой контент")
+                    res["rights_unknown"] = not found
                 if not _click_first(page, ["#next-button"], 15000):
                     raise RuntimeError("не нажимается «Далее» в окне загрузки")
                 page.wait_for_timeout(1500)
             if not _click_first(page, [f"tp-yt-paper-radio-button[name='{visibility}']", f"[name='{visibility}']"],
                                 10000):
                 raise RuntimeError("не нашёл выбор видимости")
-            # ждём, пока файл догрузится (иначе при закрытии браузера загрузка оборвётся). Готово — когда
-            # строка хода загрузки есть и в ней больше нет процентов. Строки нет совсем минуту —
-            # Studio поменяла окно: не выдаём «выложено» вслепую, а останавливаемся с ошибкой.
-            t0, missing = time.time(), 0
-            while True:
-                txt = ""
-                try:
-                    txt = page.locator("ytcp-video-upload-progress").first.inner_text(timeout=3000).strip()
-                except Exception:
-                    pass
-                if txt and not re.search(r"\d+\s?%", txt):
-                    break
-                missing = 0 if txt else missing + 1
-                if missing >= 15:
-                    raise RuntimeError("не видно, догрузилось ли видео (Studio не показывает ход загрузки)")
-                if time.time() - t0 > 1800:
-                    raise RuntimeError("видео не догрузилось за 30 минут")
-                page.wait_for_timeout(3000)
+            _wait_uploaded(page)
             done = page.locator("#done-button").first
             try:
                 done.wait_for(state="visible", timeout=20000)

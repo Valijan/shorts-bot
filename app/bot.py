@@ -159,7 +159,7 @@ PRESETS = {   # оформление игр/фильмов — общее с а�
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
     # как у референс-канала MoviqHub: ролик 2–3 минуты с эдитом про героя в конце;
     # под сценой тихий бит на 12–15 дБ тише речи, громко — в эдите (OpenSpec edit-quality)
-    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "on"}),
+    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "off"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -918,10 +918,13 @@ async def banfilm_cmd(m: Message, command: CommandObject):
     elif arg:
         bans = list(dict.fromkeys(bans + [arg[:60]]))
     FILM_BAN.write_text(json.dumps(bans, ensure_ascii=False), encoding="utf-8")
+    held = [f for f in OUTBOX.glob("*.json") if (x := store.read_json(f, {}) or {}).get("content") == "movie"
+            and film_banned(x.get("title", ""))] if arg and not arg.startswith("-") else []
     await m.answer("🚫 <b>Фильмы, которые бот не режет</b> (на них была блокировка Content ID):\n"
                    + ("\n".join(f"• {html.escape(b)}" for b in bans) or "пусто")
                    + "\n\nДобавить: <code>/banfilm Siberia</code> (как в названии видео или заявке)\n"
-                     "Убрать: <code>/banfilm -Siberia</code>")
+                     "Убрать: <code>/banfilm -Siberia</code>"
+                   + (f"\n\nГотовые клипы таких фильмов тоже не выложу: {len(held)}." if held else ""))
 
 
 RIGHTS_HOLD = cfg.DATA_DIR / "rights-hold.json"   # фильмы, которые проверка прав остановила: ключ → задание
@@ -2524,6 +2527,18 @@ def _migrate_movie_music_on():
         if k.lstrip("-").isdigit() and isinstance(v, dict):
             v["movie_music"] = "on"
     data.setdefault("_migrations", {})["movie_music_on_v2"] = True
+    store.write_json(SETTINGS_FILE, data)
+
+
+def _migrate_movie_music_off():
+    """Один раз (после movie_music_on_v2): бот не подкладывает музыку под сцену фильма — новое решение владельца."""
+    data = load_all()
+    if data.get("_migrations", {}).get("movie_music_off_v3"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict):
+            v["movie_music"] = "off"
+    data.setdefault("_migrations", {})["movie_music_off_v3"] = True
     store.write_json(SETTINGS_FILE, data)
 
 
@@ -5298,6 +5313,7 @@ async def main():
     _migrate_censor()
     _migrate_movie_music()
     _migrate_movie_music_on()
+    _migrate_movie_music_off()
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))

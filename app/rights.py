@@ -56,7 +56,7 @@ DEFAULT_STUDIOS = {
     "rajshri": ("medium", "закрыла клипы Dirty Money в 8 странах"),
     "metro-goldwyn-mayer": ("medium", "владелец Content ID (Amazon MGM)"),
     "amazon mgm": ("medium", "владелец Content ID"),
-    "netflix": ("medium", "владелец Content ID"),
+    "netflix": ("high", "заблокировал клип «Очень странные дела» во всём мире"),
     "mosfilm": ("medium", "выкладывает фильмы на YouTube и ставит заявки"),
     "мосфильм": ("medium", "выкладывает фильмы на YouTube и ставит заявки"),
     "central partnership": ("medium", "владелец Content ID"),

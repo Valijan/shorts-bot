@@ -1536,7 +1536,7 @@ def _finish(out, d, c, st, info, progress, i, total):
             c.setdefault("_applied", {})["fx"] = True
         except Exception as e:
             log.warning("fx failed: %s", e)
-    if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "on") == "on":
+    if st.get("music") != "on" and st.get("content") == "movie" and st.get("movie_music", "off") == "on":
         # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
         try:
             dst = d / "music.mp4"

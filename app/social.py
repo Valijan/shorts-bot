@@ -215,12 +215,52 @@ def _mark_ig_post(page, panel_only: bool = False) -> list:
 IG_FILE_SEL = "div[role='dialog'] input[type=file], input[type=file][accept*='video']"
 
 
+# кнопка в окне «Создание публикации»: поле файла может появляться только после неё
+IG_PICK_RE = re.compile(r"^\s*(Выбрать (на|с) компьютер\w*|Выбрать файл\w*|Select from computer|Select files?)\s*$", re.I)
+
+
+def _ig_pick_button(page):
+    return page.locator("button, [role='button']").filter(has_text=IG_PICK_RE).first
+
+
 def _ig_file_input(page, timeout: int = 12000) -> bool:
+    """Окно выбора видео открылось: есть поле файла или кнопка «Выбрать на компьютере»."""
+    t0 = time.time()
+    while True:
+        try:
+            page.locator(IG_FILE_SEL).first.wait_for(state="attached", timeout=700)
+            return True
+        except Exception:
+            pass
+        try:
+            if _ig_pick_button(page).is_visible():
+                return True
+        except Exception:
+            pass
+        if time.time() - t0 > timeout / 1000:
+            return False
+        page.wait_for_timeout(300)
+
+
+def _ig_set_file(page, path: Path):
+    """Отдаёт видео окну: в поле файла, а если его нет — через кнопку «Выбрать на компьютере»."""
     try:
-        page.locator(IG_FILE_SEL).first.wait_for(state="attached", timeout=timeout)
-        return True
-    except Exception:
-        return False
+        page.locator(IG_FILE_SEL).first.set_input_files(str(path), timeout=5000)
+        return
+    except Exception as e:
+        log.info("ig: поля файла нет (%s) — жму кнопку выбора", str(e).splitlines()[0][:80])
+    with page.expect_file_chooser(timeout=15000) as fc:
+        _ig_pick_button(page).click(timeout=5000)
+    fc.value.set_files(str(path))
+
+
+def _ig_note_window(page):
+    """Окно не узнали: снимок и надписи до того, как закроем его, — иначе по ошибке не видно, что там было."""
+    try:
+        page.screenshot(path=str(cfg.DATA_DIR / "yt-shots" / "ig_picker.png"))
+        log.warning("ig: в окне: %s", " | ".join(page.locator("div[role='dialog']").all_inner_texts())[:400] or "пусто")
+    except Exception as e:
+        log.warning("ig: снимок окна: %s", e)
 
 
 def _ig_open_picker(page):
@@ -244,6 +284,7 @@ def _ig_open_picker(page):
                 pass
             if _ig_file_input(page):
                 return
+            _ig_note_window(page)
         page.keyboard.press("Escape")   # закрыть подменю и попробовать ещё раз
         page.wait_for_timeout(1000)
     if seen:
@@ -282,7 +323,7 @@ def _instagram_steps(page, path: Path, caption: str, st: dict):
     st["step"] = "Создать → Публикация"
     _ig_open_picker(page)
     st["step"] = "выбрать видео"
-    page.locator(IG_FILE_SEL).first.set_input_files(str(path))
+    _ig_set_file(page, path)
     page.wait_for_timeout(3000)
     _click_first(page, ["button:has-text('OK')", "button:has-text('ОК')"], 4000)   # «видео теперь Reels»
     # кадрирование: оригинальный формат, чтобы не обрезало 9:16
