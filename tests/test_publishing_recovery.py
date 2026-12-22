@@ -151,7 +151,8 @@ def test_broken_instagram_does_not_stop_youtube(box, monkeypatch):
     box.add("c1")
     _break(1)
     assert _publish(box, monkeypatch, "c1", True) == ["yt"]
-    assert not (box.dir / "c1.mp4").exists()
+    m = json.loads((box.dir / "c1.json").read_text())   # YouTube вышел, Instagram клип подождёт в очереди
+    assert m["only"] == ["ig"] and [x[0] for x in box.q] == ["c1"]
 
 
 def test_unconfirmed_post_is_never_repeated(box, monkeypatch):

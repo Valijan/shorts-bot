@@ -82,6 +82,19 @@ def archive(r: dict, adult: bool = False):
         log.warning("архив клипа не сохранился: %s", e)
 
 
+def posted(path: Path, plat: str):
+    """Клип вышел в соцсети: его копию из архива туда второй раз не посылать. Копия та же — узнаём по размеру."""
+    try:
+        size, items = Path(path).stat().st_size, _load()
+        for i in items:
+            f = ARCHIVE / i["file"]
+            if f.exists() and f.stat().st_size == size and plat not in i.get("posted", []):
+                i.setdefault("posted", []).append(plat)
+                _save(items)
+    except OSError as e:
+        log.warning("архив: %s", e)
+
+
 # до этого момента (14.12.2026 23:00 по Ташкенту, PR #30) знак на клипах мог быть чужим: «KINO CHRONOGATETV» на
 # играх, «TWITCH: ONESHOTMLBB» на фильмах. Такие клипы из архива в подборки и соцсети больше не берём —
 # через 14 дней архив очистится от них сам.

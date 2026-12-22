@@ -139,7 +139,7 @@ def made_ts(cid: str) -> float:
 def side_only(meta: dict) -> bool:
     """Клипу осталась только соцсеть (Instagram/TikTok): на YouTube он уже вышел или туда и не шёл.
     Такие клипы не занимают слоты YouTube — у них свой счёт в волне."""
-    left = [p for p in meta.get("only") or [] if p not in (meta.get("done") or [])]
+    left = _side_left(meta)
     return bool(left) and "yt" not in left
 
 
@@ -632,10 +632,68 @@ def next_probe(p: str, chan: str = "") -> float:
     return float(x.get("t") or 0) + min(most, first * 2 ** min(int(x.get("n") or 0), 5)) * 3600 if x else 0.0
 
 
+def _want(meta: dict, chan: str) -> list:
+    """Все площадки клипа, работают они сейчас или нет. skip — туда клип ушёл отдельно, кнопкой."""
+    only = meta.get("only")
+    if only == ["yt"] and not meta.get("camp"):   # пометка старых версий после сбоя YouTube: стирала соцсети
+        only = None
+    want = only or B.get_global().get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
+    return [p for p in want if p not in (meta.get("skip") or [])]
+
+
 def _plats(meta: dict, chan: str) -> list:
-    """Куда клип пойдёт сейчас. Выключенные площадки пропускаем, YouTube — всегда."""
-    want = meta.get("only") or B.get_global().get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
-    return [p for p in want if plat_ready(p, chan)] or ["yt"]
+    """Куда клип пойдёт сейчас. Выключенные площадки пропускаем, YouTube — всегда, кроме клипа «только соцсеть»."""
+    return [p for p in _want(meta, chan) if plat_ready(p, chan)] or ([] if side_only(meta) else ["yt"])
+
+
+def social_left(meta: dict, chan: str) -> list:
+    """Соцсети, куда клип ещё не вышел. TikTok, выключенный в настройках, не ждём."""
+    if meta.get("adult"):
+        return []
+    return [p for p in _want(meta, chan) if p != "yt" and p not in (meta.get("done") or [])
+            and (p != "tt" or B.get_global().get("tt_on"))]
+
+
+def can_ig(meta: dict, chan: str) -> bool:
+    """Показывать ли под клипом «В Instagram»: не 18+, ещё не там, кампания стримера не против."""
+    if meta.get("adult") or "ig" in (meta.get("done") or []) + (meta.get("skip") or []):
+        return False
+    return not meta.get("camp") or not meta.get("only") or "ig" in meta["only"]
+
+
+def send_to_ig(cid: str) -> tuple[str, str]:
+    """Кнопка «В Instagram»: (какой клип выкладывать, почему нельзя). YouTube клипа не меняется —
+    в Instagram уходит копия, а сам клип туда второй раз не пойдёт."""
+    mf = B.OUTBOX / f"{cid}.json"
+    meta = store.read_json(mf, {}) or {}
+    if not meta or not (B.OUTBOX / f"{cid}.mp4").exists():
+        return "", "Клип уже вышел или удалён. Вышедшие можно отправить так: 📤 Публикация → 📲 Старые клипы"
+    chan = B.meta_chan(meta)
+    if not can_ig(meta, chan):
+        return "", ("18+ в Instagram не выкладываю" if meta.get("adult") else "Этот клип в Instagram уже отправлен"
+                    if "ig" in (meta.get("done") or []) + (meta.get("skip") or [])
+                    else "Кампания этого стримера не разрешает Instagram")
+    if cid in _busy_cids():
+        return "", "Клип выкладывается прямо сейчас — нажми чуть позже"
+    if [p for p in _want(meta, chan) if p not in (meta.get("done") or [])
+            and (p != "tt" or B.get_global().get("tt_on"))] == ["ig"]:   # больше ему никуда не надо
+        meta.update(only=["ig"], approved=True)
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        _q_save([x for x in _q() if x[0] != cid])
+        return cid, ""
+    new = f"{cid}ig"
+    copy = {k: v for k, v in meta.items() if k not in ("key", "replace", "drop_old", "yt_sent", "yt_tries", "done",
+                                                       "trying", "skip", "qa", "series", "part", "parts")}
+    # сначала пометка, потом копия: пока файл копируется, сам клип мог бы уйти в Instagram по расписанию
+    mf.write_text(json.dumps({**meta, "skip": (meta.get("skip") or []) + ["ig"]}, ensure_ascii=False))
+    try:
+        shutil.copy(B.OUTBOX / f"{cid}.mp4", B.OUTBOX / f"{new}.mp4")
+        (B.OUTBOX / f"{new}.json").write_text(json.dumps({**copy, "only": ["ig"], "approved": True}, ensure_ascii=False))
+    except OSError as e:
+        (B.OUTBOX / f"{new}.mp4").unlink(missing_ok=True)
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        return "", f"Не получилось скопировать клип: {str(e)[:100]}"
+    return new, ""
 
 
 def to_yt(meta: dict, chan: str) -> bool:
@@ -665,7 +723,7 @@ def plat_ready(p: str, chan: str = "") -> bool:
 
 
 def _side_left(meta: dict) -> list:
-    return [p for p in meta.get("only") or [] if p not in (meta.get("done") or [])]
+    return [p for p in meta.get("only") or [] if p not in (meta.get("done") or []) + (meta.get("skip") or [])]
 
 
 def side_ready(meta: dict, chan: str = "") -> bool:
@@ -752,6 +810,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
         log.info("%s ждёт в очереди: %s", cid, side_off(meta, chan))
         return
     plats = _plats(meta, chan)
+    if not plats:   # клип только для соцсети, а она сейчас стоит — ждёт её, на YouTube не идёт
+        return put_back(cid, chat)
     by_hand = cid in FORCED
     FORCED.discard(cid)
     if not by_hand and to_yt(meta, chan) and yt_held(chan):
@@ -871,6 +931,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
         elif p in meta.get("trying", []):   # бот перезапустился посреди этой площадки
             meta["done"] = meta.get("done", []) + [p]
             save()
+            digest.posted(f, p)
             lines.append(f"❓ {PLAT_NAMES[p]}: выкладка оборвалась перезапуском — проверь профиль. "
                          "Повторять этот клип сам не буду.")
             tell = True
@@ -911,6 +972,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
             else:   # новый не публичный — старый не трогаем, иначе пропадут просмотры
                 await bot.send_message(chat, "ℹ️ Исправленный клип вышел не публично — старый оставил. "
                                              f"Удалить вручную: https://youtube.com/shorts/{rep.get('vid', '')}")
+        if p != "yt" and (res["ok"] or res.get("unsure")):   # «Старые клипы» второй раз его туда не пошлют
+            digest.posted(f, p)
         if res["ok"]:
             meta["done"] = meta.get("done", []) + [p]   # сразу на диск: после сбоя повтор эту площадку пропустит
             save()
@@ -969,7 +1032,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
     await to_day()
     if unsure:
-        meta.update(only=["yt"], approved=False)
+        meta["approved"] = False
         save()
         if unsure.get("old"):   # в этот раз ничего не загружали
             _give_back(cid)
@@ -989,7 +1052,6 @@ async def _publish(bot: Bot, cid: str, chat: int):
     if failed and limited and failed == ["yt"] and sched_mode() == "waves":
         # лимит YouTube при равномерной выкладке: клип первым обратно в очередь своего канала,
         # канал ждёт снятия лимита, второй канал продолжает выходить
-        meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         _q_save([[cid, chat]] + [x for x in _q() if x[0] != cid])
         _give_back(cid)
@@ -998,7 +1060,6 @@ async def _publish(bot: Bot, cid: str, chat: int):
                   f"выйдет после снятия лимита (~{eta(chan, pos)}).")
         return
     if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
-        meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         rq = [x for x in _retry_load() if x[0] != cid] + [[cid, chat, limited + 60]]
         store.write_json(RETRYQ, rq)
@@ -1009,7 +1070,6 @@ async def _publish(bot: Bot, cid: str, chat: int):
         stopped = yt_stopped(chan)
         login = bool(stopped) or any(x in yt_err.lower() for x in ("не выполнен вход", "не тот канал"))
         fresh = not stopped and mark_broken("yt", yt_err, chan)
-        meta["only"] = failed
         if not login:
             meta["yt_tries"] = int(meta.get("yt_tries") or 0) + 1
         if meta.get("yt_tries", 0) >= YT_TRIES:   # дело, видимо, в самом клипе — остальных не держим
@@ -1032,7 +1092,6 @@ async def _publish(bot: Bot, cid: str, chat: int):
             await say(tail, reply_markup=kb(row) if row else None)
         return
     if failed:
-        meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         markup = B.yt_kb(cid, meta["adult"])
         await say("\n\nКлип не удалён, но сам больше не выйдет. Повтори кнопкой ниже.", reply_markup=markup)
@@ -1044,6 +1103,14 @@ async def _publish(bot: Bot, cid: str, chat: int):
                                 | {"yt_url": yt_url})
         except Exception as e:
             log.warning("recut info: %s", e)
+        if left := social_left(meta, chan):   # YouTube вышел, а соцсеть стоит — клип ждёт её, а не пропадает
+            meta["only"] = left
+            save()
+            _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
+            log.info("%s ждёт только соцсеть: %s", cid, ", ".join(left))
+            if tell:
+                await say()
+            return
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
@@ -1390,6 +1457,12 @@ def pub_view():
             "🎮 игры → " + " + ".join(PLAT_NAMES[p] for p in plats) + "\n"
             "🎥 фильмы → " + " + ".join(PLAT_NAMES[p] for p in kplats)
             + (wave_line() if sched == "waves" else ""))
+    off = [(p, ch, t) for ch, pp in (("game", plats), ("kino", kplats)) for p in ("ig", "tt")
+           if p in pp and (t := next_probe(p, ch))]
+    if off:
+        text += "\n\n" + "\n".join(f"⏸ {plat_label(_plat_key(p, ch))} не работает после сбоя, "
+                                    + (f"проба — {_fmt_ts(t)}" if t > time.time() else "пробую следующим клипом")
+                                    for p, ch, t in off)
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
              for k, v in (("off", "выкл"), ("button", "на проверку"), ("auto", "сразу"))]
     pl = [Btn(text="🎮 " + ("✅" if p in plats else "◻️") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
@@ -1397,7 +1470,9 @@ def pub_view():
            for p, n in PLAT_NAMES.items()]
     sc = [Btn(text=("✅ " if sched == k else "") + v, callback_data=f"ui:g:sched:{k}") for k, v in SCHED_LABELS.items()]
     waves = wave_rows() if sched == "waves" else []
-    return text, kb(modes, pl, kpl, sc, *waves,
+    again = [Btn(text=f"▶️ Включить {plat_label(_plat_key(p, ch))} сейчас", callback_data=f"ui:plat_on:{p}:{ch}")
+             for p, ch, _ in off]
+    return text, kb(modes, pl, kpl, *([b] for b in again), sc, *waves,
                     [Btn(text="🔑 Аккаунты и доступ", callback_data="ui:accounts"),
                      Btn(text="📲 Старые клипы", callback_data="ui:repost")],
                     [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back()])
@@ -1477,7 +1552,6 @@ def _find_sent(chan: str, meta: dict) -> tuple[str, bool]:
 
 
 def repost_view():
-    from . import digest
     items = [i for i in digest.pending(14) if not i.get("adult")]
     n = {ch: {p: sum(1 for i in items if (i["content"] == "movie") == (ch == "kino") and p not in i.get("posted", []))
               for p in ("ig", "tt")} for ch in ("game", "kino")}
@@ -1496,11 +1570,14 @@ def repost_view():
 
 async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
     """Клипы из архива (14 дней) — в очередь публикации только на одну соцсеть."""
-    from . import digest
     items = digest._load()
+    here = [(f.stat().st_size, mf, m) for mf in B.OUTBOX.glob("*.json") if (f := mf.with_suffix(".mp4")).exists()
+            and (m := store.read_json(mf, {}))]
+    waits = {size for size, _, m in here if plat in _want(m, B.meta_chan(m))}   # сам туда пойдёт
     todo = [i for i in items if not i.get("adult")
             and (i["content"] == "movie") == (chan == "kino") and plat not in i.get("posted", [])
             and (digest.ARCHIVE / i["file"]).exists()
+            and (digest.ARCHIVE / i["file"]).stat().st_size not in waits
             and i["ts"] >= max(time.time() - 14 * 86400, digest.MARKS_OK_SINCE)]
     todo = sorted(todo, key=lambda i: -float(i.get("score") or 0))[:5]   # по 5 лучших за нажатие: соцсети не любят пачки
     B.OUTBOX.mkdir(parents=True, exist_ok=True)
@@ -1513,6 +1590,10 @@ async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
                 "content": i["content"], "chan": chan, "only": [plat], "approved": True}
         (B.OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
         i.setdefault("posted", []).append(plat)   # второй раз этот клип в эту соцсеть не уйдёт
+        for size, mf, m in here:   # и сам клип, если ещё ждёт YouTube, туда же не пойдёт
+            if size == (digest.ARCHIVE / i["file"]).stat().st_size and plat not in (m.get("skip") or []):
+                m["skip"] = (m.get("skip") or []) + [plat]
+                mf.write_text(json.dumps(m, ensure_ascii=False))
         await pub_enqueue(bot, cid, chat, silent=True)
     digest._save(items)
     return len(todo)
@@ -1961,10 +2042,25 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     if act == "det":
         await c.answer()
         return await B.send_details(bot, c.message.chat.id, parts[2])
+    if act == "ig":   # один клип — в Instagram, прямо сейчас
+        new, why = await asyncio.to_thread(send_to_ig, parts[2])
+        if why:
+            return await c.answer(why, show_alert=True)
+        unbreak("ig", B.yt_chan(new))   # нажал сам — пробуем, даже если площадка стоит после сбоя
+        await B.YTQ.put((new, c.message.chat.id))
+        await c.answer("Выкладываю в Instagram. Результат будет в сообщении дня.")
+        try:
+            await c.message.edit_reply_markup(reply_markup=kb(*[r for row in c.message.reply_markup.inline_keyboard
+                                                                if (r := [b for b in row if b.callback_data != c.data])]))
+        except Exception as e:
+            log.info("кнопка Instagram: %s", e)
+        return
     if act == "plat_on":
         unbreak(parts[2], parts[3] if len(parts) > 3 else "")
         await c.answer(f"{PLAT_NAMES.get(parts[2], parts[2])}: попробую в ближайшую минуту волны" if parts[2] == "yt"
                        else f"{PLAT_NAMES.get(parts[2], parts[2])} снова включён")
+        if any(b.callback_data == "ui:repost" for row in c.message.reply_markup.inline_keyboard for b in row):
+            return await show(c, pub_view())   # нажали на экране «Публикация», а не под сообщением о сбое
         return await c.message.edit_reply_markup(reply_markup=None)
     if act == "home":
         await show(c, home_view())
@@ -2076,7 +2172,13 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             if (old := (meta.get("replace") or {}).get("vid")):
                 await c.message.answer("ℹ️ Это была перерезка. Старый ролик удали вручную: "
                                        f"https://youtube.com/shorts/{old}")
-            _drop_queued({cid})
+            if left := social_left(meta, B.meta_chan(meta)):   # в соцсеть ему ещё надо
+                meta.pop("yt_sent")
+                meta.update(only=left, done=(meta.get("done") or []) + ["yt"], approved=True)
+                mf.write_text(json.dumps(meta, ensure_ascii=False))
+                await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
+            else:
+                _drop_queued({cid})
             await c.answer("Понял, клип вышел")
         else:
             meta.pop("yt_sent")

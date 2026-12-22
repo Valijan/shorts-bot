@@ -3244,7 +3244,11 @@ def chan_name(chan: str) -> str:
 
 def details_row(cid: str) -> list:
     """«📋 Детали»: название, описание, теги и обложка — по кнопке, а не простынёй под каждым клипом."""
-    return [InlineKeyboardButton(text="📋 Детали", callback_data=f"ui:det:{cid}")]
+    row = [InlineKeyboardButton(text="📋 Детали", callback_data=f"ui:det:{cid}")]
+    meta = store.read_json(OUTBOX / f"{cid}.json", {}) or {}
+    if meta and ui.can_ig(meta, meta_chan(meta)):
+        row.append(InlineKeyboardButton(text="📸 В Instagram", callback_data=f"ui:ig:{cid}"))
+    return row
 
 
 def recut_row(cid: str) -> list:
