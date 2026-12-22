@@ -3590,11 +3590,21 @@ def _short_settings(uid: int) -> str:
 
 
 def same_video(job: dict, j: dict | None) -> bool:
-    """Две задачи про одно и то же видео (и одни и те же таймкоды)."""
+    """Две задачи про одно и то же видео (у ссылок — и про те же таймкоды).
+    Проба (/test) ничего не выкладывает, а клипы гостя получает только он сам: такие задачи
+    настоящую нарезку владельца не заменяют — и наоборот."""
     if not j:
         return False
+    a, b = job.get("over") or {}, j.get("over") or {}
+    if a.get("test") or b.get("test"):
+        return False
+    ua, ub = job.get("uid"), j.get("uid")
+    if ua != ub and (is_guest(ua) or is_guest(ub)):
+        return False
     if job.get("url") and j.get("url"):
-        return src_key(j["url"]) == src_key(job["url"]) and j.get("over", {}).get("ranges") == job.get("over", {}).get("ranges")
+        # после перезапуска таймкоды приходят из JSON списками, а не кортежами
+        ra, rb = ([tuple(r) for r in o.get("ranges") or []] for o in (a, b))
+        return src_key(j["url"]) == src_key(job["url"]) and ra == rb
     return bool(job.get("file_id")) and j.get("file_id") == job.get("file_id")
 
 
@@ -3605,7 +3615,7 @@ def queued_same(job: dict) -> bool:
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
     uid = uid or m.from_user.id
-    if queued_same(job) and not (job.get("over") or {}).get("test"):
+    if queued_same({**job, "uid": uid}):
         text = "👌 Это видео уже в очереди — второй раз не ставлю. Ход работы — 🗓 Очередь."
         if status:
             try:
@@ -3687,19 +3697,18 @@ async def on_many_links(m: Message, urls: list[str]):
         over = {**common, **parse_overrides(line)}
         if tp:
             over, tp = {**tp, **over}, None
-        job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over}
-        # проба (/test) — исключение, как и в enqueue
-        if not over.get("test") and (queued_same(job) or any(same_video(job, j) for j in jobs)):
+        job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over, "uid": m.from_user.id}
+        if queued_same(job) or any(same_video(job, j) for j in jobs):
             dupes += 1
             continue
         jobs.append(job)
     if is_guest(m.from_user.id):   # гостю — не больше, чем осталось до лимита очереди (повторы мест не занимают)
         jobs, over_limit = guest.take_for_guest(jobs, guest_jobs(m.from_user.id))
     for job in jobs:
-        url, over, uid = job["url"], job["over"], m.from_user.id
+        url, over = job["url"], job["over"]
         status = await m.answer(f"⏳ В очереди: {html.escape(url[:60])}" + describe_over(over),
                                 disable_web_page_preview=True)
-        job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id,
+        job.update(chat_id=m.chat.id, status_id=status.message_id,
                    qid=uuid.uuid4().hex[:8], added=time.time())
         await queue.put(job)
         added.append(url)

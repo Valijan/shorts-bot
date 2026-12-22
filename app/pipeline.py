@@ -427,6 +427,9 @@ def analyze(src: Path, st: dict, progress) -> dict:
         extra["ranges"] = [[float(a), float(b)] for a, b in st["ranges"]]
     extra["camps"] = sorted(st.get("_camps") or {})
     A = srccache.load_analysis(src, extra)
+    want, had = int(st.get("clips", 5) or 0), (A or {}).get("asr_clips")
+    if had and (want == 0 or want > had):
+        A = None   # речь распознана в ярких местах для меньшего числа клипов — на новое не хватит
     if A is not None:
         progress("♻️ Это видео уже разбирал — беру готовый анализ")
         return A
@@ -475,10 +478,11 @@ def _analyze(src: Path, st: dict, progress) -> dict:
     progress("🔊 Ищу пики звука…")
     loud = media.loudness_per_sec(src) if info["audio"] else np.zeros(1)
     motion = mot if content != "auto" and not seq else np.zeros(1)
-    asr_draft = False
+    asr_draft, asr_clips = False, None   # asr_clips — на сколько клипов хватит речи (None — от числа не зависит)
     if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):
         wins = speech_windows(st, dur, loud, motion)
         if wins:   # быстро: речь только в ярких местах, а не во всём видео
+            asr_clips = None if st.get("ranges") else int(st.get("clips", 5) or 0)
             total = sum(b - a for a, b in wins)
             progress(f"📝 Распознаю речь в {len(wins)} ярких местах (~{total / 60:.0f} из {dur / 60:.0f} мин)… 0%")
             tr = transcribe_windows(src, wins, lambda p: progress(
@@ -524,7 +528,7 @@ def _analyze(src: Path, st: dict, progress) -> dict:
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
             "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
-            "asr_draft": asr_draft, "screen_nick": screen_nick,
+            "asr_draft": asr_draft, "asr_clips": asr_clips, "screen_nick": screen_nick,
             "game": detected.get("game", ""), "film_guess": detected.get("film", ""),
             "film_year": detected.get("year", 0), "film_conf": detected.get("conf", 0.0)}
 
