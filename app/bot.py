@@ -17,7 +17,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter,
                                 TelegramServerError)
 from aiogram.methods import GetUpdates
 from magic_filter import RegexpMode
@@ -60,11 +60,15 @@ JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", 
             "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len")
 
 
+RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
+PLANNED = {"exit": False}   # перезапуск по команде владельца — видео на нём не «оборвалось»
+
+
 def jobs_sync():
     run = STATE.get("job")
     jobs = ([run] if run and run.get("type") == "new" else []) + \
-           [j for j in list(queue._queue) if j.get("type") == "new"]
-    data = [{k: j[k] for k in JOB_KEYS if k in j} | {"running": j is run} for j in jobs]
+           [j for j in list(queue._queue) if j.get("type") == "new"] + list(RESTORING)
+    data = [{k: j[k] for k in JOB_KEYS if k in j} | {"running": j is run and not PLANNED["exit"]} for j in jobs]
     try:
         tmp = JOBS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False))
@@ -920,7 +924,27 @@ async def banfilm_cmd(m: Message, command: CommandObject):
                      "Убрать: <code>/banfilm -Siberia</code>")
 
 
-RIGHTS_HOLD: dict = {}   # фильмы, которые проверка прав остановила: ключ → задание (до перезапуска бота)
+RIGHTS_HOLD = cfg.DATA_DIR / "rights-hold.json"   # фильмы, которые проверка прав остановила: ключ → задание
+
+
+def rights_hold(job: dict) -> str:
+    """Отложить фильм до ответа владельца — на диск, чтобы ответ сработал и после перезапуска."""
+    key = uuid.uuid4().hex[:8]
+    keep = {k: job[k] for k in JOB_KEYS if k in job and k not in ("status_id", "resumed", "last_sent")}
+    store.update_json(RIGHTS_HOLD, lambda d: dict([*d.items(), (key, keep)][-30:]), {}, ensure_ascii=False)
+    return key
+
+
+def rights_take(key: str) -> dict | None:
+    got = []
+
+    def pop(d):
+        got.append(d.pop(key, None))
+        return d
+    store.update_json(RIGHTS_HOLD, pop, {}, ensure_ascii=False)
+    return got[0]
+
+
 RIGHTS_MODES = {"smart": "🔴 студии с блокировками не режу, об остальных предупреждаю",
                 "warn": "только предупреждаю, режу всё", "off": "проверка выключена"}
 
@@ -963,12 +987,16 @@ async def banstudio_cmd(m: Message, command: CommandObject):
 
 @router.callback_query(F.data.startswith("rightsok:"))
 async def on_rights_ok(c: CallbackQuery):
-    job = RIGHTS_HOLD.pop(c.data.split(":", 1)[1], None)
+    job = rights_take(c.data.split(":", 1)[1])
     if not job:
-        return await c.answer("Задание не сохранилось (бот перезапускался) — пришли видео заново.", show_alert=True)
-    await c.answer()
-    status = await c.message.answer("⏳ Режу, несмотря на риск блокировки.")
-    job = {**job, "over": {**(job.get("over") or {}), "rights_ok": 1}, "status_id": status.message_id,
+        return await c.answer("Уже взял в работу или задание устарело — тогда пришли видео заново.", show_alert=True)
+    status = None
+    try:   # с диска фильм уже взят: что бы ни ответил Telegram (кнопку нажали, пока бот стоял), он встаёт в очередь
+        status = (await c.message.answer("⏳ Режу, несмотря на риск блокировки.")).message_id
+        await c.answer()
+    except Exception as e:
+        log.warning("ответ на кнопку прав: %s", e)
+    job = {**job, "over": {**(job.get("over") or {}), "rights_ok": 1}, "status_id": status,
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     job.pop("sent", None)
     job.pop("sent_len", None)
@@ -1119,10 +1147,25 @@ async def igauto_cmd(m: Message, command: CommandObject):
                      "Проверить сейчас: /igclean (кино) · /igclean game")
 
 
+DAILY = cfg.DATA_DIR / "daily.json"   # когда ежедневные дела делались в последний раз
+
+
+async def daily(name: str, delay: float):
+    """Дождаться, когда пора: раз в сутки, а не после каждого перезапуска. delay — не раньше, чем через столько секунд."""
+    await asyncio.sleep(delay)
+    left = float((store.read_json(DAILY, {}) or {}).get(name) or 0) + 86400 - time.time()
+    if 0 < left <= 86400:
+        await asyncio.sleep(left)
+    try:
+        store.update_json(DAILY, lambda d: {**d, name: time.time()}, {})
+    except OSError as e:   # нет места или файл занят — само дело всё равно делаем
+        log.warning("daily.json: %s", e)
+
+
 async def ig_auto(bot: Bot):
-    """Раз в сутки (и через 20 минут после запуска): чистка Instagram на обоих аккаунтах."""
-    await asyncio.sleep(1200)
+    """Раз в сутки (не раньше чем через 20 минут после запуска): чистка Instagram на обоих аккаунтах."""
     while True:
+        await daily("ig", 1200)
         owner = next(iter(cfg.ALLOWED_USERS), 0)
         for chan in ("kino", "game"):
             try:
@@ -1130,7 +1173,6 @@ async def ig_auto(bot: Bot):
                     log.info("ig auto %s: %s", chan, await _ig_clean(bot, owner, chan, auto=True))
             except Exception:
                 log.exception("ig auto %s", chan)
-        await asyncio.sleep(86400)
 
 
 @router.callback_query(F.data.startswith("igdel:"))
@@ -1226,7 +1268,11 @@ async def do_update(m: Message):
             stop_live(k)
         await asyncio.sleep(1)
     finally:   # выкладка уже остановлена — перезапуститься надо при любом сбое
-        os._exit(0)
+        try:
+            PLANNED["exit"] = True
+            jobs_sync()
+        finally:
+            os._exit(0)
 
 
 @router.message(Command("log"))
@@ -2223,8 +2269,8 @@ async def on_dupes(c: CallbackQuery):
 async def views_snapshots():
     """Раз в сутки — замер просмотров роликов кампаний: после 14 дней платят по просмотрам на 14-й день."""
     from . import earn
-    await asyncio.sleep(600)
     while True:
+        await daily("views", 600)
         try:
             owner = next(iter(cfg.ALLOWED_USERS), 0) or get_global().get("auto_chat", 0)
             if owner:
@@ -2232,14 +2278,14 @@ async def views_snapshots():
                 log.info("просмотры кампаний: замеров %d", n)
         except Exception:
             log.exception("views snapshot")
-        await asyncio.sleep(86400)
+
 
 async def campfix_auto(bot: Bot):
-    """Раз в сутки (и через 15 минут после запуска/обновления): по каждой кампании найти ролики стримера
+    """Раз в сутки (не раньше чем через 15 минут после запуска): по каждой кампании найти ролики стримера
     и сам исправить в Studio всё, что правится названием и описанием (теги, ник, строка, чужие теги).
     Владельцу — короткий отчёт. Выключить: /campfix → «🤖 Автоисправление»."""
-    await asyncio.sleep(900)
     while True:
+        await daily("campfix", 900)
         try:
             owner = next(iter(cfg.ALLOWED_USERS), 0)
             if owner and get_global().get("campfix_auto", "on") == "on":
@@ -2275,7 +2321,6 @@ async def campfix_auto(bot: Bot):
                         log.exception("campfix auto: скрин")
         except Exception:
             log.exception("campfix auto")
-        await asyncio.sleep(86400)
 
 
 # ---------- 🧪 самопроверка ----------
@@ -2959,6 +3004,25 @@ def vod_new(logins: list[str]) -> dict:
     return out
 
 
+VOD_TRIES = cfg.DATA_DIR / "vod-tries.json"   # запись → сколько раз начинали: повторяем, но не бесконечно
+
+
+def vod_limit(vods: dict) -> dict:
+    """Записи, которые ещё стоит пробовать (до 3 раз); остальные помечаем разобранными."""
+    if not vods:
+        return {}
+    tries, out = store.read_json(VOD_TRIES, {}) or {}, {}
+    for login, v in vods.items():
+        n = tries.pop(str(v["id"]), 0) + 1
+        tries[str(v["id"])] = n   # свежие — в конце, старые вытесняются
+        if n > 3:
+            vod_mark(login, v["id"])
+        else:
+            out[login] = v
+    store.write_json(VOD_TRIES, dict(list(tries.items())[-50:]))
+    return out
+
+
 async def vod_auto(bot: Bot):
     """Стрим закончился — сам режу его запись (раз в 20 минут смотрю, у кого появилась новая)."""
     await asyncio.sleep(120)
@@ -2969,7 +3033,7 @@ async def vod_auto(bot: Bot):
             chat = g.get("vod_chat") or g.get("auto_chat") or owner
             run = NIGHT["run"]
             if g.get("vod_auto") == "on" and chat and not (run and run.is_alive()):
-                vods = await asyncio.to_thread(vod_new, vod_logins())
+                vods = vod_limit(await asyncio.to_thread(vod_new, vod_logins()))
                 if vods:
                     await start_night(bot, chat, owner or chat, list(vods), cfg.NIGHT_CLIPS,
                                       "Стрим закончился — режу запись", vods)
@@ -3204,11 +3268,7 @@ CHAN_ICON = {"kino": "🎥 Кино", "game": "🎮 Игры"}
 
 def yt_chan(cid: str) -> str:
     """На какой канал идёт клип: 'kino' (Хроногейт Кино) или 'game' (FRAGMENT Clips)."""
-    try:
-        meta = json.loads((OUTBOX / f"{cid}.json").read_text())
-    except Exception:
-        return "game"
-    return meta_chan(meta)
+    return meta_chan(store.read_cached(OUTBOX / f"{cid}.json"))
 
 
 def meta_chan(meta: dict) -> str:
@@ -4321,6 +4381,18 @@ def src_key(url: str) -> str:
     return srccache.key_for("yt", m.group(1)) if m else srccache.key_for("url", url)
 
 
+def whole(ck: str, src: Path):
+    """Скачанный файл открывается как видео? Битый не оставляем в кэше — иначе повтор взял бы его же."""
+    try:
+        ok = pipeline.media.probe(src)["duration"] > 0
+    except Exception as e:
+        log.warning("скачанный файл не открылся: %s", e)
+        ok = False
+    if not ok:
+        shutil.rmtree(srccache.dir_for(ck), ignore_errors=True)
+        raise RuntimeError("Видео скачалось с ошибкой, файл не открывается. Нажми «Попробовать ещё раз» — скачаю заново.")
+
+
 async def _fetch_url(job: dict, workdir: Path, progress, set_status, cache_keys: list) -> Path:
     """Скачать по ссылке — или взять уже скачанное из кэша (перерезка, та же ссылка ещё раз)."""
     if not srccache.on() or is_guest(job.get("uid")):   # гость: без кэша владельца и без его куков
@@ -4333,6 +4405,7 @@ async def _fetch_url(job: dict, workdir: Path, progress, set_status, cache_keys:
         await set_status("♻️ Это видео уже скачано на ПК — режу без повторной загрузки.", force=True)
         return src
     src = await asyncio.to_thread(ytdl, job["url"], srccache.dir_for(ck), progress)
+    await asyncio.to_thread(whole, ck, src)
     srccache.mark_done(ck, src, {"url": job["url"]})
     return src
 
@@ -4497,6 +4570,16 @@ async def wait_selftest(bot: Bot, job: dict) -> bool:
     return True
 
 
+async def worker_forever(bot: Bot):
+    """Нарезка не должна встать навсегда из-за одной неожиданной ошибки."""
+    while True:
+        try:
+            await worker(bot)
+        except Exception:
+            log.exception("worker упал — запускаю снова")
+            await asyncio.sleep(5)
+
+
 async def worker(bot: Bot):
     loop = asyncio.get_running_loop()
     while True:
@@ -4507,7 +4590,7 @@ async def worker(bot: Bot):
         job["_t0"] = time.time()
         STATE.update(busy=True, cancel=False, job=job, stage_t=time.time())
         jobs_sync()
-        chat, sid_msg = job["chat_id"], job["status_id"]
+        chat, sid_msg = job["chat_id"], job.get("status_id")
         last = {"t": 0.0, "text": ""}
         notes: list[str] = []   # заметки по этому видео: строками под ходом работы, а не отдельными сообщениями
         session_kept = False
@@ -4527,6 +4610,12 @@ async def worker(bot: Bot):
                 await bot.edit_message_text(text, chat_id=chat, message_id=sid_msg, reply_markup=kb)
             except TelegramBadRequest:
                 pass
+            except TelegramForbiddenError:   # бота заблокировали — клипы отправить некому
+                log.warning("чат %s закрыл доступ боту — останавливаю его видео", chat)
+                if STATE.get("job") is job:
+                    STATE["cancel"] = True
+            except Exception as e:   # нет связи: строка хода работы не должна ронять нарезку
+                log.warning("ход работы не показан: %s", e)
 
         async def note(text: str):
             notes.append(text)
@@ -4659,6 +4748,7 @@ async def worker(bot: Bot):
                             await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup)   # до скачивания
                             src = srccache.dir_for(ck) / "source.mp4"
                             await bot.download_file(tg_file.file_path, destination=src)
+                            await asyncio.to_thread(whole, ck, src)
                             srccache.mark_done(ck, src, {"tg": job["file_id"], "name": job.get("file_name", "")})
                     else:
                         await asyncio.to_thread(disk.ensure, cfg.DATA_DIR, fsize, cache_cleanup)   # до скачивания
@@ -4703,8 +4793,7 @@ async def worker(bot: Bot):
                     title = A.get("src_title") or pipeline.film_name(A) or job.get("file_name") or job.get("label", "")
                     v = await asyncio.to_thread(rights.check, title)
                     if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
-                        key = uuid.uuid4().hex[:8]
-                        RIGHTS_HOLD[key] = {k: x for k, x in job.items() if k != "status_id"}
+                        key = rights_hold(job)
                         await bot.send_message(chat, rights.text(v) + "\n\n⏸ Не режу, чтобы канал не ловил блокировки. "
                                                "Режим меняется командой /rights.",
                                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
@@ -4850,7 +4939,10 @@ async def worker(bot: Bot):
             if not session_kept and workdir:
                 shutil.rmtree(workdir, ignore_errors=True)
                 if local_src:
-                    local_src.unlink(missing_ok=True)
+                    try:
+                        local_src.unlink(missing_ok=True)
+                    except OSError as e:   # Windows ещё держит файл
+                        log.warning("исходник не удалён: %s", e)
             STATE.update(busy=False, cancel=False, job=None, stage="", stage_t=time.time(), last=time.time(), warned=False)
             jobs_sync()
             queue.task_done()
@@ -4876,6 +4968,7 @@ async def restore_jobs(bot: Bot):
             by_chat.setdefault(j["chat_id"], []).append(f"⛔ {label} — убрал: 3 раза обрывалось на нём")
             continue
         keep.append(j)
+    RESTORING[:] = keep
     for chat, lines in by_chat.items():
         try:
             await bot.send_message(chat, "♻️ <b>Бот перезапустился</b>\n" + "\n".join(lines))
@@ -4890,6 +4983,7 @@ async def restore_jobs(bot: Bot):
         except Exception:
             pass
         queue.put_nowait(j)
+        RESTORING.remove(j)
     jobs_sync()
 
 
@@ -4940,6 +5034,7 @@ async def on_job_fix(c: CallbackQuery):
     over = job.setdefault("over", {})
     if act == "drop":
         queue._queue.remove(job)
+        queue.task_done()   # иначе ночной разбор вечно ждал бы, пока очередь освободится
         jobs_sync()
         await c.answer("Убрал")
         return await c.message.edit_text("🗑 Убрал из очереди.")
@@ -4994,8 +5089,13 @@ async def on_notfilm(c: CallbackQuery):
 
 async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled):
     st, A = s["st"], s["A"]
-    res = await asyncio.to_thread(pipeline.render, s["src"], s["workdir"], st, A, clips, progress,
-                                  on_clip_factory(st, A), cancelled)
+    send = on_clip_factory(st, A)
+
+    def on_clip(r):   # занятое место запоминаем сразу: оборвётся на середине — готовые моменты не повторим
+        send(r)
+        srccache.add_used(s["src"], r.get("spans") or [(r["start"], r["end"])])
+
+    res = await asyncio.to_thread(pipeline.render, s["src"], s["workdir"], st, A, clips, progress, on_clip, cancelled)
     # у сюжетного ролика из фильма заняты все его куски, а не только главный
     spans = [(b[0], b[1]) for c in clips for b in (c.get("beats") or [(c["start"], c["end"], "")]) if b[2] != "hook"]
     s["used"] += spans
@@ -5088,20 +5188,43 @@ def friendly_error(e: Exception) -> str:
     return f"{what}. Подробности — /log"
 
 
+def online() -> bool:
+    """Есть ли интернет: без него загрузка и отправка стоят, но это не зависание."""
+    import socket
+    for host in ("api.telegram.org", "www.youtube.com", "1.1.1.1"):
+        try:
+            socket.create_connection((host, 443), timeout=5).close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
+PC_SLEPT = 120   # отметка раз в 20 секунд; пауза дольше этой — ПК был в спящем режиме
+
+
 async def heartbeat(beat: Path, bot: Bot):
+    tick = time.time()
     while True:
+        gap, tick = time.time() - tick, time.time()
+        if gap > PC_SLEPT:   # ПК спал: это время задача не стояла, а спала вместе с ним
+            STATE["stage_t"] = min(tick, STATE.get("stage_t", tick) + gap)
         try:
             beat.touch()
         except OSError:
             pass
         stuck = time.time() - STATE.get("stage_t", time.time())
-        if STATE["busy"] and stuck > 1800:   # задача 30 минут без движения — зависла в потоке
+        if STATE["busy"] and stuck > 1800 and not await asyncio.to_thread(online):
+            log.warning("нет интернета — жду, задачу не прерываю")
+            STATE["stage_t"] = time.time() - 1200   # появится связь — ещё 10 минут, чтобы задача сдвинулась
+        elif STATE["busy"] and stuck > 1800:   # задача 30 минут без движения — зависла в потоке
             log.error("задача зависла (%d с без прогресса) — перезапуск", stuck)
             job = STATE.get("job") or {}
             try:
                 await asyncio.wait_for(bot.send_message(job.get("chat_id"), "⚠️ Задача зависла на этапе «"
                                        + re.sub(r"<[^>]+>", "", STATE.get("stage") or "") +
-                                       "» — перезапускаю бота. Пришли видео ещё раз."), 30)
+                                       "» — перезапускаю бота."
+                                       + (" Продолжу это видео сам." if job.get("type") == "new" else "")), 30)
             except Exception:
                 pass
             os._exit(6)
@@ -5156,7 +5279,7 @@ async def main():
     dp.callback_query.outer_middleware(panel.nav)   # открыли раздел под Главной — не затирать его обновлением
     dp.include_router(ui.router)   # новое меню — первым, чтобы /start и ввод текста попадали к нему
     dp.include_router(router)
-    asyncio.create_task(worker(bot))
+    asyncio.create_task(worker_forever(bot))
     asyncio.create_task(janitor())
     asyncio.create_task(autostop(bot))
     asyncio.create_task(yt_worker(bot))

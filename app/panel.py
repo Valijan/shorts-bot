@@ -80,7 +80,7 @@ async def _set_top(bot, chat: int, mid: int):
 
 async def open_home(m, view):
     """Главная по кнопке: новая внизу чата, прошлая открытая убирается, закреплённая остаётся."""
-    text, markup = view()
+    text, markup = await asyncio.to_thread(view)
     msg = await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
     if _mine(msg.chat.id):
         LAST[(msg.chat.id, msg.message_id)] = text
@@ -90,7 +90,7 @@ async def open_home(m, view):
 async def refresh(bot, view, owner: int = 0):
     """Один проход: закрепить Главную владельцу, если её нет, и обновить все живые Главные."""
     d = _load(PANEL)
-    text, markup = view()   # один раз на проход: читает файлы всей очереди
+    text, markup = await asyncio.to_thread(view)   # один раз на проход: читает файлы всей очереди
     if _mine(owner, owner) and not (d.get(str(owner)) or {}).get("pin") and RETRY_PIN.get(owner, 0) <= time.time():
         RETRY_PIN[owner] = time.time() + 3600   # не вышло отправить или записать — следующая попытка через час
         try:

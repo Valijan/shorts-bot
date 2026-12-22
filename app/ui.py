@@ -120,8 +120,8 @@ def eta(chan: str, pos: int) -> str:
 
 def _meta(cid: str) -> dict:
     try:
-        return json.loads((B.OUTBOX / f"{cid}.json").read_text())
-    except Exception:
+        return store.read_cached(B.OUTBOX / f"{cid}.json")
+    except AttributeError:   # папка ещё не задана (бот не поднялся)
         return {}
 
 
@@ -1734,16 +1734,19 @@ def ready_clips() -> list[tuple[str, dict, str]]:
     всё, что ещё не вышло."""
     sched, busy = {c for c, _ in _q()}, _busy_cids()
     retry = {x[0]: x[2] for x in _retry_load()}
-    out = []
-    for mf in sorted(B.OUTBOX.glob("*.json"), key=lambda f: f.stat().st_mtime) if B.OUTBOX.exists() else []:
+    out, files = [], []
+    for mf in B.OUTBOX.glob("*.json") if B.OUTBOX.exists() else []:
+        try:
+            files.append((mf.stat().st_mtime, mf))
+        except OSError:   # клип вышел и удалён, пока читали папку
+            continue
+    for ts, mf in sorted(files):
         cid = mf.stem
         if not (B.OUTBOX / f"{cid}.mp4").exists():
             continue
-        try:
-            meta = json.loads(mf.read_text())
-        except Exception:
+        if not (meta := store.read_cached(mf)):
             continue
-        meta["_ts"] = mf.stat().st_mtime
+        meta["_ts"] = ts
         if cid in busy:   # уже отдан в публикацию — решать по нему нечего
             state = "busy"
         elif cid in sched:
