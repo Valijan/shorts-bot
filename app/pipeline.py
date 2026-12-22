@@ -422,8 +422,14 @@ def analyze(src: Path, st: dict, progress) -> dict:
     не распознают речь и не смотрят сцены заново."""
     extra = {k: st.get(k) for k in ANALYSIS_KEYS}
     extra["ranges"] = bool(st.get("ranges"))
+    if st.get("ranges") and st.get("asr", "fast") == "fast" and st.get("pick") != "seq":
+        # речь распознана только в этих кусках (speech_windows) — для других таймкодов анализ не годится
+        extra["ranges"] = [[float(a), float(b)] for a, b in st["ranges"]]
     extra["camps"] = sorted(st.get("_camps") or {})
     A = srccache.load_analysis(src, extra)
+    want, had = int(st.get("clips", 5) or 0), (A or {}).get("asr_clips")
+    if had and (want == 0 or want > had):
+        A = None   # речь распознана в ярких местах для меньшего числа клипов — на новое не хватит
     if A is not None:
         progress("♻️ Это видео уже разбирал — беру готовый анализ")
         return A
@@ -472,10 +478,11 @@ def _analyze(src: Path, st: dict, progress) -> dict:
     progress("🔊 Ищу пики звука…")
     loud = media.loudness_per_sec(src) if info["audio"] else np.zeros(1)
     motion = mot if content != "auto" and not seq else np.zeros(1)
-    asr_draft = False
+    asr_draft, asr_clips = False, None   # asr_clips — на сколько клипов хватит речи (None — от числа не зависит)
     if info["audio"] and (sub_lang != "none" or (_use_llm() and not seq) or content in GAMES):
         wins = speech_windows(st, dur, loud, motion)
         if wins:   # быстро: речь только в ярких местах, а не во всём видео
+            asr_clips = None if st.get("ranges") else int(st.get("clips", 5) or 0)
             total = sum(b - a for a, b in wins)
             progress(f"📝 Распознаю речь в {len(wins)} ярких местах (~{total / 60:.0f} из {dur / 60:.0f} мин)… 0%")
             tr = transcribe_windows(src, wins, lambda p: progress(
@@ -521,7 +528,7 @@ def _analyze(src: Path, st: dict, progress) -> dict:
     return {"info": info, "dur": dur, "segments": segments, "lang": lang, "cuts": cuts,
             "loud": loud, "motion": motion, "events": events, "score": score,
             "letterbox": letterbox, "src_title": src_title, "src_owner": src_owner, "content": content,
-            "asr_draft": asr_draft, "screen_nick": screen_nick,
+            "asr_draft": asr_draft, "asr_clips": asr_clips, "screen_nick": screen_nick,
             "game": detected.get("game", ""), "film_guess": detected.get("film", ""),
             "film_year": detected.get("year", 0), "film_conf": detected.get("conf", 0.0)}
 
@@ -1019,6 +1026,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
              "text": c.get("text", ""), "mood": c.get("mood"), "music": c.get("music", ""),
              "w": rw, "h": rh,
              "film": st.get("film") or film_name(A) or A.get("src_title", ""), "cover": cov,
+             "cover_text": cover.cover_text(c) if cov else "",
              "game_name": A.get("game", ""), "pattern": c.get("pattern", ""),
              "dur": round(pi["duration"], 2),
              "spans": [(b[0], b[1]) for b in c.get("beats") or [] if b[2] != "hook"],

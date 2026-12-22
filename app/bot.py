@@ -3589,20 +3589,33 @@ def _short_settings(uid: int) -> str:
     return f"⚙️ Клипов: {clips} · субтитры: {_label('subs', st['subs'])} · {pick}"
 
 
+def same_video(job: dict, j: dict | None) -> bool:
+    """Две задачи про одно и то же видео (у ссылок — и про те же таймкоды).
+    Проба (/test) ничего не выкладывает, а клипы гостя получает только он сам: такие задачи
+    настоящую нарезку владельца не заменяют — и наоборот."""
+    if not j:
+        return False
+    a, b = job.get("over") or {}, j.get("over") or {}
+    if a.get("test") or b.get("test"):
+        return False
+    ua, ub = job.get("uid"), j.get("uid")
+    if ua != ub and (is_guest(ua) or is_guest(ub)):
+        return False
+    if job.get("url") and j.get("url"):
+        # после перезапуска таймкоды приходят из JSON списками, а не кортежами
+        ra, rb = ([tuple(r) for r in o.get("ranges") or []] for o in (a, b))
+        return src_key(j["url"]) == src_key(job["url"]) and ra == rb
+    return bool(job.get("file_id")) and j.get("file_id") == job.get("file_id")
+
+
 def queued_same(job: dict) -> bool:
     """То же видео уже ждёт в очереди или режется прямо сейчас."""
-    def same(j):
-        if not j:
-            return False
-        if job.get("url") and j.get("url"):
-            return src_key(j["url"]) == src_key(job["url"]) and j.get("over", {}).get("ranges") == job.get("over", {}).get("ranges")
-        return bool(job.get("file_id")) and j.get("file_id") == job.get("file_id")
-    return any(same(j) for j in list(queue._queue)) or same(STATE.get("job"))
+    return any(same_video(job, j) for j in list(queue._queue)) or same_video(job, STATE.get("job"))
 
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
     uid = uid or m.from_user.id
-    if queued_same(job) and not (job.get("over") or {}).get("test"):
+    if queued_same({**job, "uid": uid}):
         text = "👌 Это видео уже в очереди — второй раз не ставлю. Ход работы — 🗓 Очередь."
         if status:
             try:
@@ -3678,24 +3691,32 @@ async def on_many_links(m: Message, urls: list[str]):
             skipped.append(url)
         else:
             vids.append(url)
-    if is_guest(m.from_user.id):   # гостю — не больше, чем осталось до лимита очереди
-        vids, over_limit = guest.take_for_guest(vids, guest_jobs(m.from_user.id))
+    jobs, dupes = [], 0
     for url in vids:
         line = next((ln for ln in lines if url in ln), "")
         over = {**common, **parse_overrides(line)}
         if tp:
             over, tp = {**tp, **over}, None
-        job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over}
-        uid = m.from_user.id
+        job = {"type": "new", "src": "url", "url": url, "label": url[:40], "over": over, "uid": m.from_user.id}
+        if queued_same(job) or any(same_video(job, j) for j in jobs):
+            dupes += 1
+            continue
+        jobs.append(job)
+    if is_guest(m.from_user.id):   # гостю — не больше, чем осталось до лимита очереди (повторы мест не занимают)
+        jobs, over_limit = guest.take_for_guest(jobs, guest_jobs(m.from_user.id))
+    for job in jobs:
+        url, over = job["url"], job["over"]
         status = await m.answer(f"⏳ В очереди: {html.escape(url[:60])}" + describe_over(over),
                                 disable_web_page_preview=True)
-        job.update(chat_id=m.chat.id, uid=uid, status_id=status.message_id,
+        job.update(chat_id=m.chat.id, status_id=status.message_id,
                    qid=uuid.uuid4().hex[:8], added=time.time())
         await queue.put(job)
         added.append(url)
     jobs_sync()
     text = (f"📥 Принял {len(added)} видео — режу по очереди, тип каждого (фильм, игра, разговор) "
             "определяю сам, клипы раскладываю по своим каналам. Ход работы — 📋 Очередь (/queue).")
+    if dupes:
+        text = (f"{text}\n" if added else "") + f"👌 Уже в очереди — второй раз не ставлю: {dupes}."
     if skipped:
         text += f"\n🔴 Эфиры пропустил ({len(skipped)}): живой режим запускай отдельной ссылкой."
     if over_limit:
@@ -4226,7 +4247,7 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>\n"
-            f"{html.escape(ai.pack_check(p, (r.get('cover') or '') if r.get('content') == 'movie' else ''))}")
+            f"{html.escape(ai.pack_check(p, r.get('cover_text', '') if r.get('content') == 'movie' else ''))}")
     camp = get_camps(st["_uid"]).get(st.get("camp_id", "")) if game and st.get("_uid") and st.get("camp_id") else None
     if camp:
         body += (f"\n\n💰 {html.escape(camp['name'])}: просмотры в течение {html.escape(camp.get('window') or '—')}, "

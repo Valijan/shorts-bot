@@ -686,7 +686,9 @@ def activity(duration, loud, motion, events) -> np.ndarray:
     for e in events:
         i = min(int(e["t"]), n - 1)
         ev[i] += e["w"]
-    sc += np.convolve(ev, k, mode="same") / 2
+    # не mode="same": у видео короче ядра (13 с) он возвращает длину ядра, а не видео
+    half = len(k) // 2
+    sc += np.convolve(ev, k)[half:half + n] / 2
     return sc
 
 
