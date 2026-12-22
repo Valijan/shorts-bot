@@ -906,7 +906,8 @@ def film_bans() -> list[str]:
 
 def film_banned(title: str) -> str:
     t = re.sub(r"[\W_]+", " ", (title or "").lower())
-    return next((b for b in film_bans() if re.sub(r"[\W_]+", " ", b.lower()).strip() in t), "")
+    # целыми словами: запрет «Брат» не должен задевать «Братство»
+    return next((b for b in film_bans() if f" {re.sub(r'[\W_]+', ' ', b.lower()).strip()} " in f" {t.strip()} "), "")
 
 
 @router.message(Command("banfilm"))
@@ -918,13 +919,12 @@ async def banfilm_cmd(m: Message, command: CommandObject):
     elif arg:
         bans = list(dict.fromkeys(bans + [arg[:60]]))
     FILM_BAN.write_text(json.dumps(bans, ensure_ascii=False), encoding="utf-8")
-    held = [f for f in OUTBOX.glob("*.json") if (x := store.read_json(f, {}) or {}).get("content") == "movie"
-            and film_banned(x.get("title", ""))] if arg and not arg.startswith("-") else []
+    held = ui.hold_banned() if arg and not arg.startswith("-") else 0
     await m.answer("🚫 <b>Фильмы, которые бот не режет</b> (на них была блокировка Content ID):\n"
                    + ("\n".join(f"• {html.escape(b)}" for b in bans) or "пусто")
                    + "\n\nДобавить: <code>/banfilm Siberia</code> (как в названии видео или заявке)\n"
                      "Убрать: <code>/banfilm -Siberia</code>"
-                   + (f"\n\nГотовые клипы таких фильмов тоже не выложу: {len(held)}." if held else ""))
+                   + (f"\n\nГотовые клипы таких фильмов тоже не выложу: {held}." if held else ""))
 
 
 RIGHTS_HOLD = cfg.DATA_DIR / "rights-hold.json"   # фильмы, которые проверка прав остановила: ключ → задание

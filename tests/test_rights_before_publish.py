@@ -22,9 +22,23 @@ from test_publishing_recovery import box  # noqa: F401
     ("Copyright-protected content found", "claim"),
     ("Если будут обнаружены нарушения, видео может быть заблокировано во всех странах. Проверяем…", ""),
     ("Мы проверим, есть ли в видео контент, защищённый авторским правом", ""),
+    ("Авторские права\nИдёт проверка…\nРеклама\nПроблем не обнаружено", ""),
+    ("Copyright\nChecking 40%\nAd suitability\nNo issues found", ""),
+    ("Реклама\nОбнаружены проблемы\nАвторские права\nПроблем не обнаружено", "clean"),
+    ("Copyright\nNo copyright claims found", "clean"),
+    ("Copyright\nYour video will not be blocked in any country", ""),
+    ("Copyright\nCopyright issue found", "claim"),
+    ("Copyright\nPartially blocked", "block"),
+    ("Copyright\nVideo can't be viewed: blocked worldwide", "block"),
+    ("Авторские права\nНе обнаружен контент, защищённый авторским правом", "clean"),
     ("", "")])
 def test_what_youtube_says(text, want):
     assert ytupload.rights_found(text) == want
+
+
+def test_clip_title_is_not_an_answer():
+    title = "Его ролик заблокирован во всех странах"
+    assert ytupload.rights_found(f"{title}\nАвторские права\nИдёт проверка", title) == ""
 
 
 def _wait(monkeypatch, tmp_path, answers):
@@ -72,10 +86,39 @@ def test_owner_can_allow_a_claim(box, monkeypatch):  # noqa: F811
     assert calls[0]["rights_ok"] is True
 
 
+def test_blocked_clip_is_not_uploaded_again(box, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(B, "film_bans", lambda: [])
+    for kind in ("block", "claim"):
+        calls, _, m = _pub(box, monkeypatch, {"ok": True}, {"rights": kind})
+        assert not calls and m["rights"] == kind and "Черновик" not in box.sent[-1]
+    assert not ui.can_ig(m, "kino")
+
+
+def test_lost_message_does_not_offer_a_plain_retry(box, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(B, "film_bans", lambda: [])
+
+    async def down(*a, **k):
+        raise OSError("нет связи")
+    box.bot.send_message = down
+    _, back, m = _pub(box, monkeypatch, {"ok": False, "error": "x", "rights": "claim"})
+    assert back == ["k"] and m["rights"] == "claim"
+
+
+def test_ban_holds_ready_clips_of_that_film_only(box, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(B, "film_bans", lambda: ["Брат"])
+    monkeypatch.setattr(ui.B, "film_banned", B.film_banned, raising=False)
+    monkeypatch.setattr(ui, "_busy_cids", lambda: set())
+    box.add("a", {"title": "Сцена | Брат #кино", "content": "movie", "approved": True})
+    box.add("b", {"title": "Мой брат вернулся | Сибирь #кино", "content": "movie", "approved": True})
+    box.add("c", {"title": "Сцена | Братство", "content": "movie", "approved": True})
+    assert ui.hold_banned() == 1 and [x[0] for x in box.q] == ["b", "c"]
+    assert (box.dir / "a.mp4").exists() and not json.loads((box.dir / "a.json").read_text())["approved"]
+
+
 def test_banned_film_is_not_published(box, monkeypatch):  # noqa: F811
     monkeypatch.setattr(B, "film_bans", lambda: ["Очень странные дела"])
     calls, back, m = _pub(box, monkeypatch, {"ok": True})
-    assert not calls and back == ["k"] and not m["approved"] and "/banfilm" in m["qa"][0]
+    assert not calls and back == ["k"] and not m["approved"] and "/banfilm" in m["qa"][0] and len(box.sent) == 1
 
 
 def test_netflix_is_not_cut_without_permission(monkeypatch):

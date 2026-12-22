@@ -1060,26 +1060,46 @@ def _type_box(page, sel: str, text: str):
         raise RuntimeError(f"текст не вписался в {sel}")
 
 
-BLOCK_RE = re.compile(r"(видео|ролик)\w*\s+(будет\s+)?(заблокирован|недоступн)|заблокирован\w*\s+(во всех|во всём|во всем|в "
-                      r"некоторых|в ряде|в\s+\d+)|blocked\s+(worldwide|in\s)|video (is |will be )?blocked", re.I)
-CLAIM_RE = re.compile(r"(обнаружен|найден|содержит|есть)\w*\s+(контент|материал)\w*,?\s+защищ|"
-                      r"(?<!не )(обнаружен|найден)\w*\s+(нарушени|заявк|проблем)|(нарушени|заявк|проблем)\w*\s+(обнаружен|найден)|"
-                      r"copyright(ed|-protected)?\s+(content|claim)\w*\s+(was\s+)?found|contains copyrighted", re.I)
-CLEAN_RE = re.compile(r"(нарушени|проблем)\w*\s+не\s+(обнаружен|найден|выявлен)|не\s+(обнаружен|найден|выявлен)\w*\s+"
-                      r"(нарушени|проблем)|no issues (were )?found", re.I)
 CHECK_WAIT = 240   # столько секунд ждём ответа проверки YouTube после загрузки файла
+_RIGHTS_HEAD = re.compile(r"^(авторские права|copyright)(\s|:|$)", re.I)
+_ADS_HEAD = re.compile(r"^(пригодность|соответствие|реклам|монетизац|ad suitability|ads?\b|monetization)", re.I)
+_MAYBE = re.compile(r"\b(если|ли|может|могут|чтобы|if|whether|may|can(?!['’]t)|will check)\b", re.I)
+_BUSY = re.compile(r"\b(ид[её]т|выполняется|проверяем|осталось|checking|running|remaining|in progress)\b|\d\s?%", re.I)
+_NO = re.compile(r"\b(не|нет|no|not|none)\b", re.I)
+_BLOCK = re.compile(r"заблокирован|\bblocked\b", re.I)
+_NO_BLOCK = re.compile(r"\b(не|not|won['’]t)\s+(\w+\s+){0,2}(заблокирован|blocked)", re.I)
+_FOUND = re.compile(r"\b(обнаружен|найден|выявлен|содержит|есть|found|detected|contains)", re.I)
+_WHAT = re.compile(r"контент|материал|нарушен|заявк|проблем|content|claim|issue|violation|copyright", re.I)
+_ALL_CLEAN = re.compile(r"(проверка завершена|checks? completed?)\W+(нарушений|проблем|no issues)(\s+не)?\s+"
+                        r"(\w+\s+)?(обнаружен|найден|выявлен|found)", re.I)
 
 
-def rights_found(text: str) -> str:
-    """Что написано на шаге «Проверка»: block — ролик закроют, claim — чужой контент, clean — чисто, "" — ещё неясно."""
-    # пояснения Studio («если обнаружены нарушения, видео может быть заблокировано») — не результат
-    text = " \n ".join(re.sub(r"\s+", " ", s).strip() for s in re.split(r"[\n.!?]+", text or "")
-                      if not re.search(r"\b(если|ли|может|могут|чтобы|if|whether|may|can|will check)\b", s, re.I))
-    if BLOCK_RE.search(text):
+def rights_found(text: str, title: str = "") -> str:
+    """Что написано на шаге «Проверка»: block — ролик закроют, claim — чужой контент, clean — чисто, "" — ещё неясно.
+    Судим по разделу авторских прав: рядом стоит проверка для рекламы, её «проблем нет» о правах не говорит."""
+    text = text or ""
+    if title:   # название ролика стоит в том же окне: «ролик заблокирован» в нём — не ответ YouTube
+        text = text.replace(title, " ")
+    part, inside, seen = [], True, False
+    for ln in (re.sub(r"\s+", " ", x).strip() for x in text.split("\n")):
+        if _RIGHTS_HEAD.search(ln):
+            if not seen:   # до раздела прав — общие слова окна
+                part = []
+            inside = seen = True
+        elif _ADS_HEAD.search(ln):
+            inside = False
+        if inside and ln:
+            part.append(ln)
+    says = [x for x in re.split(r"[\n.!?…]+", "\n".join(part)) if x.strip() and not _MAYBE.search(x)]
+    if any(_BLOCK.search(x) and not _NO_BLOCK.search(x) for x in says):
         return "block"
-    if CLAIM_RE.search(text):
+    if any(_FOUND.search(x) and _WHAT.search(x) and not _NO.search(x) for x in says):
         return "claim"
-    return "clean" if CLEAN_RE.search(text) else ""
+    if _ALL_CLEAN.search(re.sub(r"\s+", " ", text)):
+        return "clean"
+    if seen and not any(_BUSY.search(x) for x in part) and any(_NO.search(x) and _WHAT.search(x) for x in says):
+        return "clean"
+    return ""
 
 
 def _wait_uploaded(page):
@@ -1103,7 +1123,7 @@ def _wait_uploaded(page):
         page.wait_for_timeout(3000)
 
 
-def _wait_checks(page, shot: Path) -> str:
+def _wait_checks(page, shot: Path, title: str = "") -> str:
     """Ответ YouTube на шаге «Проверка» до публикации: block / claim / clean / "" (не дождались)."""
     text = ""
     for _ in range(CHECK_WAIT // 5):
@@ -1111,7 +1131,7 @@ def _wait_checks(page, shot: Path) -> str:
             text = page.locator("ytcp-uploads-dialog").first.inner_text(timeout=3000)
         except Exception:
             pass
-        if got := rights_found(text):
+        if got := rights_found(text, title):
             break
         page.wait_for_timeout(5000)
     else:
@@ -1276,10 +1296,10 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             except Exception:
                 pass
             for step in range(3):
-                if step == 2 and not rights_ok:   # шаг «Проверка»: YouTube ищет чужой контент ещё до публикации
+                if step == 2:   # шаг «Проверка»: YouTube ищет чужой контент ещё до публикации
                     _wait_uploaded(page)
-                    found = _wait_checks(page, shot_dir / f"checks_{chan}.png")
-                    if found in ("block", "claim"):
+                    found = _wait_checks(page, shot_dir / f"checks_{chan}.png", title)
+                    if found == "block" or found == "claim" and not rights_ok:
                         res["rights"] = found
                         raise RuntimeError("YouTube до публикации нашёл чужой контент")
                     res["rights_unknown"] = not found
