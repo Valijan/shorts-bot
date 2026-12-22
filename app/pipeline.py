@@ -516,7 +516,7 @@ def _analyze(src: Path, st: dict, progress) -> dict:
             log.warning("letterbox detect failed: %s", e)
     screen_nick = ""
     camps = st.get("_camps") or {}
-    if content in ("mlbb", "pubg") and camps:
+    if content in GAMES and camps:   # и в другой игре: стример мог зайти в Dota 2 посреди эфира
         # по названию/каналу/файлу не понять, чей стрим, — смотрим ник на экране (оверлей, плашка у веб-камеры).
         # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
         hay = " ".join((src_title, src_owner, st.get("_src_name", ""), st.get("_src_file", ""))).lower()
@@ -615,10 +615,16 @@ def _with_detected(st: dict, A: dict) -> dict:
     if st.get("censor") == "games":   # мат запикиваем в играх и стримах (FRAGMENT), в фильмах — нет
         st = {**st, "censor": "off" if st.get("content") == "movie" else "on"}
     off = {"camp_label": "", "camp_tags": "", "camp_min": 0, "camp_id": "", "camp_req": {}}
-    if st.get("content") not in ("mlbb", "pubg") and st.get("camp_label"):   # кампания стримера (ник, теги, мин. длина) —
-        return {**st, **off}                                      # только для его игры, не для фильмов
     camps = st.get("_camps") or {}
     forced = st.get("camp_force")   # перерезка: владелец сам сказал, чей стрим («-» — ничей)
+    if st.get("content") not in GAMES:   # на фильмах ника, тегов и мин. длины стримера не бывает
+        return {**st, **off}
+    who = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
+                    st.get("_src_file", ""), A.get("screen_nick", "")))
+    if st["content"] not in ("mlbb", "pubg") and not forced and not who.strip():
+        # другая игра, автор неизвестен: включённая кампания не доказывает, что стрим её. А когда автор
+        # известен, решает он, а не игра: клип Oneshot из Dota 2 выходил со знаком своего канала
+        return {**st, **off}
     if forced and st.get("content") in GAMES:
         c = camps.get(forced)
         st = {**st, **off} if not c else {**st, "camp_id": forced, "camp_label": c.get("label", ""),
