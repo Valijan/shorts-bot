@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import json
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -205,26 +206,30 @@ def movie_parts(clips, A, st, split: bool = True):
 def cap_film(clips, st):
     """Защита от страйков: из одного фильма — не больше kino_cap минут (по умолчанию 5).
     Выкладывать фильм целиком «по частям» — самый частый повод для жалобы правообладателя.
-    Сцены берём по порядку; не влезает целая сцена — пробуем следующую (короче). Части одной
-    сцены идут подряд без дыр: не влезла часть — дальше этой сцены не берём (никаких «1 и 3»),
-    а у оставшихся первых частей поправляем «parts», чтобы эдит про героя попал на последнюю."""
+    Сцены берём от самой сильной; не влезает целая сцена — пробуем следующую (короче). Порядок в выдаче —
+    как в фильме. Части одной сцены идут подряд без дыр: не влезла часть — дальше этой сцены не берём
+    (никаких «1 и 3»), а у оставшихся первых частей поправляем «parts», чтобы эдит про героя попал на последнюю."""
     cap = float(st.get("kino_cap", 5) or 0) * 60
     if not cap:
         return clips
-    out, total, closed, kept = [], 0.0, set(), {}
-    for c in clips:
+    take, total, closed, kept = set(), 0.0, set(), {}
+    # сортировка устойчивая: части одной сцены (оценка одна) остаются по порядку
+    best = sorted(range(len(clips)), key=lambda i: -float(clips[i].get("score") or 0))
+    for i in best:
+        c = clips[i]
         d = clip_len(c)
         ser = c.get("series") if c.get("parts", 1) > 1 else None
         if ser and ser in closed:
             continue
-        if total + d > cap and out:
+        if total + d > cap and take:
             if ser:
                 closed.add(ser)   # хвост этой сцены уже не берём
             continue
-        out.append(c)
+        take.add(i)
         total += d
         if ser:
             kept[ser] = kept.get(ser, 0) + 1
+    out = [c for i, c in enumerate(clips) if i in take]
     out = [{**c, "parts": kept[c["series"]]} if c.get("parts", 1) > 1 and kept.get(c.get("series"), c["parts"]) < c["parts"]
            else c for c in out]
     if len(out) < len(clips):
@@ -437,6 +442,7 @@ def transcribe_long(src: Path, dur: float, progress, content, draft: str = "") -
         shutil.rmtree(work, ignore_errors=True)
 
 
+AI_RETRY = 30 * 60   # разбор, сделанный при сбое ИИ, годится полчаса: перезапуск и «ещё клипы» сразу же
 ANALYSIS_KEYS = ("content", "content_lock", "subs", "pick", "vision", "asr")
 
 
@@ -453,10 +459,16 @@ def analyze(src: Path, st: dict, progress) -> dict:
     want, had = int(st.get("clips", 5) or 0), (A or {}).get("asr_clips")
     if had and (want == 0 or want > had):
         A = None   # речь распознана в ярких местах для меньшего числа клипов — на новое не хватит
+    if A and time.time() - float(A.get("ai_failed") or time.time()) > AI_RETRY:
+        A = None   # в тот раз ИИ не отвечал: тип видео и килы могли определиться неверно — разбираем заново
     if A is not None:
         progress("♻️ Это видео уже разбирал — беру готовый анализ")
         return A
+    fails = ai.fails
     A = _analyze(src, st, progress)
+    if ai.fails != fails:
+        log.warning("ИИ не ответил во время разбора — через %d мин этот разбор устареет", AI_RETRY // 60)
+        A["ai_failed"] = time.time()
     srccache.save_analysis(src, extra, A)
     return A
 
@@ -532,6 +544,7 @@ def _analyze(src: Path, st: dict, progress) -> dict:
                 score = ai.activity(dur, loud, motion, events)
         except Exception as e:
             log.warning("vision events failed: %s", e)
+            ai._failed()
     letterbox = None
     if content == "movie":
         progress("🎞 Проверяю чёрные полосы фильма…")
@@ -754,19 +767,23 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
             signals = ai.signals_text(A["score"], A["events"]) if content != "auto" else ""
             extra = season.hero_text(A["hero_t"]) if hero else ""
             clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals, extra)
+            if game:
+                clips = ai.snap_game(clips, segments, dur, lmin, lmax, used)
             answered = True
         except Exception as e:  # не падаем — уходим на алгоритм
             log.warning("LLM pick failed: %s", e)
     if not clips and not (hero and answered):   # ИИ не нашёл сцен с героем — случайными не добиваем
         if game or lengths:
             clips = ai.pick_game(dur, A["score"], A["events"], want, lmin, lmax)
+            if game:
+                clips = ai.snap_game(clips, segments, dur, lmin, lmax, used)
         elif content == "movie":
             clips = ai.pick_heuristic(dur, A["score"], cuts, segments, want, lmin, lmax)
         else:
             clips = ai.pick_heuristic(dur, A["loud"], cuts, segments, want, lmin, lmax)
     if not game and not lengths:
         if content == "movie":   # сюжетные ролики из нескольких кусков фильма
-            clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax)
+            clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax, used + list(prev or ()))
         else:
             clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
     if hero:
@@ -884,7 +901,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             if A.get("asr_draft") and sub_lang != "none":
                 progress(f"📝 Точные субтитры {i}/{len(clips)}…")
                 try:
-                    seg_src = transcribe_windows(src, [(max(0.0, a - 0.5), b + 0.5) for a, b, _ in c["beats"]],
+                    seg_src = transcribe_windows(src, _merge([(max(0.0, a - 0.5), b + 0.5)
+                                                              for a, b, _ in c["beats"]]),   # крючок не дважды
                                                  lambda p: None, st.get("content", "auto"))["segments"] or segments
                 except Exception as e:
                     log.warning("точные субтитры истории не вышли (%s) — беру черновые", e)
@@ -936,6 +954,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         c["_speech"] = [(max(0.0, x["s"] - c["start"]), x["e"] - c["start"])
                         for sg in seg_in for x in (sg.get("words") or [sg])
                         if x["e"] > c["start"] and x["s"] < c["end"]]
+        # для запикивания — слова как сказаны: субтитры могут быть выключены, переведены или исправлены ИИ
+        spoken = [w for sg in seg_in for w in (sg.get("words") or [])]
         word_level = True
         if sub_lang == "none":
             seg_in = []
@@ -983,8 +1003,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             out = mixed
         # запикивание — до эффектов: замедление на киле сдвигает время, и писк ушёл бы мимо слова
         if st.get("censor") == "on" and info["audio"]:
-            bad = [(w["s"] - c["start"], w["e"] - c["start"]) for sg in seg_in for w in sg.get("words", [])
-                   if subs.SWEAR.search(w["w"])] if word_level else []
+            shown = [w for sg in seg_in for w in (sg.get("words") or [])] if word_level else []
+            bad = sorted({(round(w["s"] - c["start"], 2), round(w["e"] - c["start"], 2)) for w in spoken + shown
+                          if subs.SWEAR.search(w["w"])})
             if bad:
                 try:
                     bp = d / "beep.mp4"

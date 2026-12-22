@@ -138,9 +138,14 @@ def llm_name() -> str:
     return " + ".join(names)
 
 
+LLM_TIMEOUT, LLM_TIMEOUT_FAST = 300, 90   # с на один ответ Claude; посредник без ответа не держит очередь
+
+
 def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
     import anthropic
-    client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=2,
+    fast = bool(model) and model == cfg.CLAUDE_MODEL_FAST
+    client = anthropic.Anthropic(api_key=cfg.ANTHROPIC_API_KEY, max_retries=1 if fast else 2,
+                                 timeout=LLM_TIMEOUT_FAST if fast else LLM_TIMEOUT,
                                  base_url=cfg.ANTHROPIC_BASE_URL or None,
                                  default_headers={"Authorization": f"Bearer {cfg.ANTHROPIC_API_KEY}"}
                                  if cfg.ANTHROPIC_BASE_URL else None)
@@ -346,6 +351,53 @@ def _json(text: str):
     return json.loads(m.group(0)) if m else None
 
 
+fails = 0   # сколько раз ИИ не ответил при разборе видео: такой разбор не считаем готовым (pipeline.analyze)
+
+
+def _failed():
+    global fails
+    fails += 1
+
+
+def _objects(text: str, key: str) -> list[dict]:
+    """Целые объекты списка key из оборванного или чуть испорченного JSON."""
+    m = re.search(rf'"{key}"\s*:\s*\[', text)
+    if not m:
+        return []
+    out, i, dec = [], m.end(), json.JSONDecoder()
+    while i < len(text):
+        i = text.find("{", i)
+        if i < 0:
+            break
+        try:
+            obj, i = dec.raw_decode(text, i)
+        except ValueError:
+            break
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def ask_list(prompt: str, key: str, max_tokens: int) -> list[dict]:
+    """Ответ ИИ вида {"key": [...]}. Оборван на середине — берём целые объекты; не разобрать совсем —
+    спрашиваем ещё раз, и только потом ошибка (дальше выбирает алгоритм)."""
+    for attempt in (1, 2):
+        text = _claude(prompt, max_tokens)
+        try:
+            data = _json(text)
+            if isinstance(data, dict) and isinstance(data.get(key), list):
+                return data[key]
+            if isinstance(data, list):
+                return data
+        except ValueError:
+            pass
+        if got := _objects(text, key):
+            log.warning("ответ ИИ оборван — взял %d целых из него", len(got))
+            return got
+        log.warning("ответ ИИ не разобрать (попытка %d): %s", attempt, (text or "")[:160])
+    raise ValueError("ИИ дважды ответил не по форме")
+
+
 GOAL = {
     "auto": """Выбери до {n} лучших фрагментов для вертикальных шортсов. Требования:""",
     "movie": """Это ФИЛЬМ или сериал. Нарезка для кино-канала: каждый ролик — ЗАКОНЧЕННАЯ МИНИ-ИСТОРИЯ,
@@ -453,9 +505,8 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
 
 РАСШИФРОВКА:
 {transcript}{sig}"""
-    data = _json(_claude(prompt, 6000 if content == "movie" else 4000)) or {}
     clips = []
-    for c in data.get("clips", []):
+    for c in ask_list(prompt, "clips", 6000 if content == "movie" else 4000):
         try:
             clips.append({"start": float(c["start"]), "end": float(c["end"]),
                           "title": clean_title(str(c.get("title", "")), 60), "score": float(c.get("score", 5)),
@@ -498,6 +549,104 @@ def _story_fields(c: dict) -> dict:
     return out
 
 
+def _speech(segments) -> list[tuple[float, float]]:
+    return sorted((w["s"], w["e"]) for s in segments for w in (s.get("words") or []))
+
+
+WORD_SHIFT = 1.5   # дальше границу не двигаем: «слово» на 8 секунд — растянутая метка Whisper, а не слово
+
+
+def _off_word(t: float, words, later: bool) -> float:
+    """Граница клипа не посреди слова: later — после слова, иначе перед ним."""
+    for a, b in words:
+        if a >= t:
+            break
+        if a + 0.02 < t < b - 0.02:
+            new = b + 0.05 if later else max(0.0, a - 0.05)
+            return new if abs(new - t) <= WORD_SHIFT else t
+    return t
+
+
+def snap_game(clips, segments, duration, lmin, lmax, busy=()) -> list[dict]:
+    """Моменты игры от ИИ: не короче lmin и не длиннее lmax, не внахлёст и без обрыва слов.
+    Короткий момент добираем соседними секундами, не залезая в другие клипы и в busy (реклама, уже нарезанное)."""
+    words, need, out = _speech(segments), min(lmin, duration), []
+    for c in sorted(clips, key=lambda c: -c.get("score", 0)):
+        s, e = max(0.0, c["start"]), min(duration, c["end"])
+        if e - s < 1.0:
+            continue
+        was = e - s
+        for f in out:   # чуть зашёл на более сильный момент — подрезаем, сидит внутри — мимо
+            if f["start"] <= s < f["end"]:
+                s = f["end"]
+            if f["start"] < e <= f["end"]:
+                e = f["start"]
+        if e - s < was / 2 or any(s < f["end"] and e > f["start"] for f in out):
+            continue
+        walls = [(f["start"], f["end"]) for f in out] + list(busy)
+        lo = max([b for a, b in walls if b <= s + 0.01], default=0.0)
+        hi = min([a for a, b in walls if a >= e - 0.01], default=duration)
+        if hi - lo < need - 0.01:
+            continue
+        if e - s > lmax:   # у килов держим финал серии, у остальных — начало
+            if c.get("type") == "kill":
+                s = e - lmax
+            else:
+                e = s + lmax
+        if e - s < need:   # больше добираем до момента: подводка нужнее хвоста
+            s = max(lo, s - (need - (e - s)) * 0.6)
+            e = min(hi, s + need)
+            s = max(lo, min(s, e - need))
+        s2, e2 = _off_word(s, words, False), _off_word(e, words, True)
+        if s2 < lo or e - s2 > lmax:
+            s2 = _off_word(s, words, True)
+        if e2 <= hi and e2 - s2 > lmax and c.get("type") == "kill":   # кил в конце важнее начала
+            s2 = _off_word(e2 - lmax, words, True)
+        elif e2 > hi or e2 - s2 > lmax:
+            e2 = _off_word(e, words, False)
+        if e2 - s2 < need - 0.01:   # сдвиг к паузе укоротил клип — длина важнее
+            s2, e2 = s, e
+        out.append({**c, "start": round(s2, 3), "end": round(e2, 3)})
+    return out
+
+
+GROW_STEP = 12.0   # дальше соседней реплики на столько секунд кусок истории не растим
+
+
+def _grow(beats, segments, cuts, duration, lmin, lmax, walls=()) -> list[tuple]:
+    """История короче lmin: добираем соседними репликами из тех же сцен — по одной с каждой стороны каждого куска,
+    начиная с главного. Куски не пересекаются и не заходят в walls (другие ролики, уже отправленное), порядок
+    показа прежний."""
+    beats = list(beats)
+    starts = sorted({s["s"] for s in segments} or set(cuts))
+    ends = sorted({s["e"] for s in segments} or set(cuts))
+    total = sum(b[1] - b[0] for b in beats)
+    order = sorted((i for i, b in enumerate(beats) if b[2] != "hook"), key=lambda i: beats[i] != main_beat(beats))
+    moved = True
+    while total < lmin and moved:
+        moved = False
+        for i in order:
+            for back in (True, False):
+                if total >= lmin:
+                    return beats
+                s, e, r = beats[i]
+                rest = [beats[j] for j in order if j != i] + list(walls)
+                if back:
+                    lo = max([b[1] for b in rest if b[1] <= s + 0.01], default=0.0)
+                    near = [x - 0.08 for x in starts if lo + 0.08 <= x < s - 0.3]
+                    new = (max(near), e, r) if near else None
+                else:
+                    hi = min([b[0] for b in rest if b[0] >= e - 0.01], default=duration)
+                    near = [x + 0.2 for x in ends if e + 0.3 < x <= hi - 0.2]
+                    new = (s, min(near), r) if near else None
+                gain = (new[1] - new[0]) - (e - s) if new else 0.0
+                if 0 < gain <= GROW_STEP and total + gain <= lmax:
+                    beats[i] = (round(new[0], 3), round(new[1], 3), r)
+                    total += gain
+                    moved = True
+    return beats
+
+
 def main_beat(beats) -> tuple:
     """Главный кусок истории: кульминация, иначе самый длинный (не крючок). По нему ищем героя и обложку."""
     body = [b for b in beats if b[2] != "hook"] or list(beats)
@@ -505,9 +654,10 @@ def main_beat(beats) -> tuple:
     return max(cl or body, key=lambda b: b[1] - b[0])
 
 
-def snap_story(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
+def snap_story(clips, segments, cuts, duration, lmin, lmax, busy=()) -> list[dict]:
     """Сюжетные ролики: каждую границу куска двигаем к началу/концу реплики, слишком короткие куски
-    выкидываем, сумму укладываем в lmax. Цельные фрагменты — как раньше (snap)."""
+    выкидываем, сумму укладываем в lmax. Цельные фрагменты — как раньше (snap).
+    busy — уже отправленное и нарезанное: туда историю не растим."""
     plain = [c for c in clips if not c.get("beats")]
     story = []
     starts = sorted({s["s"] for s in segments} | set(cuts))
@@ -553,12 +703,20 @@ def snap_story(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
         if total > lmax:   # всё равно длинно — подрезаем конец последнего куска
             s, e, r = beats[-1]
             beats[-1] = (s, max(s + 2.0, e - (total - lmax)), r)
-            total = sum(e - s for s, e, _ in beats)
-        if total < 8:
-            continue
-        mb = main_beat(beats)
-        story.append({**c, "beats": beats, "start": mb[0], "end": mb[1], "story_len": round(total, 2)})
+        story.append({**c, "beats": beats})
     out = snap(plain, segments, cuts, duration, lmin, lmax) if plain else []
+
+    def body_of(c):
+        return [(s, e) for s, e, r in c["beats"] if r != "hook"]
+    # короткие добираем, когда известны все ролики: от сильных к слабым и не залезая друг в друга
+    story.sort(key=lambda c: -c.get("score", 0))
+    for c in story:
+        if sum(e - s for s, e, _ in c["beats"]) < lmin:
+            walls = [x for o in story if o is not c for x in body_of(o)] + [(o["start"], o["end"]) for o in out]
+            c["beats"] = _grow(c["beats"], segments, cuts, duration, lmin, lmax, walls + list(busy))
+        mb = main_beat(c["beats"])
+        c.update(start=mb[0], end=mb[1], story_len=round(sum(e - s for s, e, _ in c["beats"]), 2))
+    story = [c for c in story if c["story_len"] >= 8]
     # пересечения между роликами: истории не должны повторять куски друг друга и цельных фрагментов
     final = []
     for c in sorted(story + out, key=lambda c: -c.get("score", 0)):
@@ -822,6 +980,7 @@ def pick_heuristic(duration, loud, cuts, segments, n, lmin, lmax) -> list[dict]:
 
 def snap(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
     """Двигает границы к началу/концу реплик и склейкам, чтобы не резать слова."""
+    words = _speech(segments)
     starts = sorted({s["s"] for s in segments} | set(cuts))
     ends = sorted({s["e"] for s in segments} | set(cuts))
     out = []
@@ -832,8 +991,13 @@ def snap(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
             s = min(near_s, key=lambda x: abs(x - s))
         near_e = [x for x in ends if abs(x - e) <= 4 and lmin <= x - s <= lmax]
         if near_e:
-            e = min(near_e, key=lambda x: abs(x - e)) + 0.25
+            x = min(near_e, key=lambda x: abs(x - e))
+            e = max(x, min([x + 0.25] + [a for a, _ in words if x - 0.05 <= a < x + 0.25]))   # без начала новой фразы
+        e0 = e
         e = min(duration, max(e, s + min(lmin, duration - s)), s + lmax)
+        # конец не у фразы (или его сдвинула длина) — хотя бы не посреди слова
+        if (not near_e or e != e0) and (e2 := _off_word(e, words, True)) != e:
+            e = min(duration, e2) if e2 - s <= lmax else _off_word(e, words, False)
         if e - s >= 5:
             out.append({**c, "start": max(0.0, s - 0.1), "end": e})
     # убираем пересечения
@@ -1180,7 +1344,7 @@ def detect(src, dur: float, title: str = "", hint: str = "") -> dict:
     {"content": mlbb/pubg/game/movie/auto, "game": имя другой игры, "film": название фильма, "year": год,
      "conf": уверенность в названии 0..1}"""
     import base64
-    import subprocess
+    from . import media
 
     out = {"content": "auto", "game": "", "film": "", "year": 0, "conf": 0.0}
     found = title_guess(title, hint)
@@ -1194,9 +1358,8 @@ def detect(src, dur: float, title: str = "", hint: str = "") -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     def grab(t):
-        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
-                               "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "6", "-"],
-                              capture_output=True).stdout
+        return media.quiet(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+                            "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "6", "-"]).stdout
     with ThreadPoolExecutor(6) as ex:
         imgs = [i for i in ex.map(grab, ts) if i]
     if not imgs:
@@ -1237,6 +1400,7 @@ def detect(src, dur: float, title: str = "", hint: str = "") -> dict:
                 out["conf"] = 0.0
     except Exception as e:
         log.warning("detect failed: %s", e)
+        _failed()
     return out
 
 
@@ -1244,12 +1408,12 @@ def streamer_on_screen(src, dur: float, nicks: list[str]) -> str:
     """Чей это стрим, по картинке: ник стримера в оверлее, под веб-камерой, на плашке. nicks — кандидаты
     (стримеры кампаний). Возвращает ник из списка или "" — если не видно или не уверен."""
     import base64
-    import subprocess
+    from . import media
     if not cfg.LLM_ON or not nicks or dur < 10:
         return ""
-    imgs = [subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * f:.2f}", "-i", str(src), "-frames:v", "1",
-                            "-vf", "scale=768:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "5", "-"],
-                           capture_output=True).stdout for f in (0.2, 0.5, 0.8)]
+    imgs = [media.quiet(["ffmpeg", "-v", "error", "-ss", f"{dur * f:.2f}", "-i", str(src), "-frames:v", "1",
+                         "-vf", "scale=768:-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "5", "-"]).stdout
+            for f in (0.2, 0.5, 0.8)]
     blocks = []
     for img in imgs:
         if img:
@@ -1266,6 +1430,7 @@ def streamer_on_screen(src, dur: float, nicks: list[str]) -> str:
         got = str((_json(llm(blocks, 100)) or {}).get("nick") or "").strip().lower()
     except Exception as e:
         log.warning("streamer_on_screen: %s", e)
+        _failed()
         return ""
     return next((n for n in nicks if n.lower() == got), "")
 
@@ -1412,7 +1577,7 @@ def nicks_on_videos(ids: list[str], nicks: list[str], progress=None) -> dict:
 def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
     """ИИ смотрит кадры в самые яркие секунды и находит баннеры килов на экране."""
     import base64
-    import subprocess
+    from . import media
 
     if not cfg.LLM_ON or len(score) < 5:
         return []
@@ -1427,9 +1592,9 @@ def vision_events(src, score, content: str, k: int = 36) -> list[dict]:
     from concurrent.futures import ThreadPoolExecutor
 
     def grab(t):
-        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t + 0.5:.2f}", "-i", str(src),
-                               "-frames:v", "1", "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg",
-                               "-q:v", "6", "-"], capture_output=True).stdout
+        return media.quiet(["ffmpeg", "-v", "error", "-ss", f"{t + 0.5:.2f}", "-i", str(src),
+                            "-frames:v", "1", "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg",
+                            "-q:v", "6", "-"]).stdout
     with ThreadPoolExecutor(6) as ex:   # кадры достаём параллельно, а не по одному
         imgs = list(ex.map(grab, picks))
     blocks = []

@@ -1,7 +1,9 @@
 """Работа с видео: анализ, поиск склеек, громкость, трекинг лица, рендер 9:16."""
 import json
+import logging
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +11,9 @@ import numpy as np
 from . import enc
 from . import config as cfg
 
-W, H = 1080, 1920
+log = logging.getLogger(__name__)
 
+W, H = 1080, 1920
 
 
 def ass_filter(name: str) -> str:
@@ -63,10 +66,48 @@ def run(cmd, cwd=None, timeout=None):
     return r.stdout
 
 
+def quiet(cmd, timeout: int = 120, text: bool = False):
+    """Вспомогательный запуск (замер, один кадр) с пределом ожидания: завис — пустой ответ, а не вечная очередь."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.warning("%s завис: не ответил за %d с", Path(str(cmd[0])).stem, timeout)
+        empty = "" if text else b""
+        return subprocess.CompletedProcess(cmd, 124, empty, empty)
+
+
+STALL = 600   # столько секунд ffmpeg может не отдавать ни одного кадра
+
+
+class StallGuard:
+    """Долгое чтение кадров из ffmpeg: сколько оно идёт, зависит от видео, поэтому следим не за общим временем,
+    а за тем, что кадры идут. alive() — после каждого чтения; hung — процесс пришлось убить."""
+
+    def __init__(self, proc, limit: float = 0):
+        self.t, self.hung = time.monotonic(), False
+        limit = limit or STALL
+
+        def watch():
+            while proc.poll() is None:
+                if time.monotonic() - self.t > limit:
+                    self.hung = True
+                    proc.kill()
+                    return
+                time.sleep(min(5.0, limit / 4))
+        threading.Thread(target=watch, daemon=True).start()
+
+    def alive(self):
+        self.t = time.monotonic()
+
+    def check(self, what: str):
+        if self.hung:
+            raise RuntimeError(f"ffmpeg завис: {what} — эту задачу остановил, очередь идёт дальше")
+
+
 def probe(path: Path) -> dict:
     out = run([
         "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of", "json", str(path),
     ], timeout=120)
     data = json.loads(out)
@@ -74,11 +115,22 @@ def probe(path: Path) -> dict:
     if not v:
         raise RuntimeError("В файле нет видеодорожки")
     w, h = int(v["width"]), int(v["height"])
-    if str(v.get("tags", {}).get("rotate", "0")) in ("90", "270", "-90"):
+    if _rotation(v) % 180 == 90:   # снято на телефон: ffmpeg сам повернёт кадр при вырезке
         w, h = h, w
     has_audio = any(s.get("codec_type") == "audio" for s in data["streams"])
     return {"w": w, "h": h, "duration": float(data["format"]["duration"]), "audio": has_audio,
             "fps": _rate(v.get("avg_frame_rate")) or _rate(v.get("r_frame_rate")) or 30.0}
+
+
+def _rotation(stream: dict) -> int:
+    """Поворот кадра из метки: новые ffmpeg отдают его в side_data, старые — в теге rotate."""
+    vals = [d.get("rotation") for d in stream.get("side_data_list") or []] + [(stream.get("tags") or {}).get("rotate")]
+    for v in vals:
+        try:
+            return int(round(float(v)))
+        except (TypeError, ValueError):
+            continue
+    return 0
 
 
 def _rate(r) -> float:
@@ -209,8 +261,10 @@ def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.nda
            "-vf", f"fps={fps},scale={w}:{h}:flags=fast_bilinear,format=gray", "-f", "rawvideo", "-"]
     size, prev, diffs = w * h, None, []
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    guard = StallGuard(proc)
     while True:
         buf = proc.stdout.read(size)
+        guard.alive()
         if len(buf) < size:
             break
         f = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
@@ -220,6 +274,7 @@ def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.nda
                 progress(min(len(diffs) / fps / duration, 1.0))
         prev = f
     proc.wait()
+    guard.check("просмотр видео")
     if not diffs:
         return np.zeros(1), []
     d = np.array([x for x, _ in diffs])
@@ -274,16 +329,18 @@ def jumpcut(src: Path, keep: list[tuple[float, float]], dst: Path):
 
 
 def teaser(src: Path, at: float, dst: Path, length: float = 1.5):
-    """Ставит в начало самый яркий момент (at, с) + белую вспышку-переход."""
+    """Ставит в начало самый яркий момент (at, с) + белую вспышку-переход.
+    Тизер читаем вторым входом: из одного входа ffmpeg держал в памяти все кадры от начала клипа до яркого
+    момента (гигабайты), и на слабом ПК тизер молча пропадал."""
     a = max(0.0, at - length * 0.55)
-    b = a + length
-    g = (f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
+    g = (f"[1:v]setpts=PTS-STARTPTS,"
          f"fade=t=out:st={length - 0.12:.3f}:d=0.12:color=white[tv];"
-         f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[ta];"
+         f"[1:a]asetpts=PTS-STARTPTS[ta];"
          f"[0:v]fade=t=in:st=0:d=0.15:color=white[mv];"
          f"[tv][ta][mv][0:a]concat=n=2:v=1:a=1[v][a]")
     run([
-        "ffmpeg", "-y", "-v", "error", "-i", str(src), "-filter_complex", g,
+        "ffmpeg", "-y", "-v", "error", "-i", str(src),
+        "-ss", f"{a:.3f}", "-t", f"{length:.3f}", "-i", str(src), "-filter_complex", g,
         "-map", "[v]", "-map", "[a]", *enc.MID,
          *enc.MID_A, "-movflags", "+faststart", str(dst),
     ])

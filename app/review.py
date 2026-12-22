@@ -1,10 +1,9 @@
 """Режим «Обзор»: ИИ-комментарий к фрагменту + озвучка + приглушение оригинала."""
 import asyncio
 import logging
-import subprocess
 from pathlib import Path
 
-from . import enc
+from . import enc, media
 from . import ai
 
 log = logging.getLogger(__name__)
@@ -49,8 +48,8 @@ async def _tts(text: str, voice: str, out: Path):
 
 
 def _duration(path: Path) -> float:
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                          "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout
+    out = media.quiet(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                       "-of", "csv=p=0", str(path)], text=True).stdout
     return float(out.strip() or 0)
 
 
@@ -112,11 +111,11 @@ def mix(video: Path, inserts, out: Path):
     graph = (f"[0:a]aresample=48000,volume='if({cond},{DUCK},1)':eval=frame[orig];"
              + ";".join(parts) + ";"
              + f"[orig]{''.join(labels)}amix=inputs={len(labels) + 1}:normalize=0:duration=first[a]")
-    r = subprocess.run(["ffmpeg", "-y", "-v", "error", *args, "-filter_complex", graph,
-                        "-map", "0:v", "-map", "[a]", "-c:v", "copy", *enc.MID_A,
-                        "-movflags", "+faststart", str(out)], capture_output=True, text=True)
+    r = media.quiet(["ffmpeg", "-y", "-v", "error", *args, "-filter_complex", graph,
+                     "-map", "0:v", "-map", "[a]", "-c:v", "copy", *enc.MID_A,
+                     "-movflags", "+faststart", str(out)], media.FFMPEG_TIMEOUT, text=True)
     if r.returncode != 0:
         log.warning("voice mix failed: %s", r.stderr[-500:])
-        video.rename(out)
+        video.replace(out)   # недописанный файл мог остаться на месте out
     else:
         video.unlink(missing_ok=True)

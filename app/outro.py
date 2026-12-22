@@ -118,8 +118,8 @@ def hot_start(track: Path, win: float = 20.0) -> float:
     """С какой секунды у песни самая «жирная» часть (дроп/припев) — громкость низких частот по окнам."""
     import numpy as np
     sr = 2000
-    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(track), "-ac", "1", "-ar", str(sr),
-                        "-af", "lowpass=f=200", "-f", "f32le", "-"], capture_output=True)
+    r = media.quiet(["ffmpeg", "-v", "error", "-i", str(track), "-ac", "1", "-ar", str(sr),
+                     "-af", "lowpass=f=200", "-f", "f32le", "-"])
     x = np.frombuffer(r.stdout, dtype=np.float32)
     n = int(len(x) / sr)
     if n < win + 10:
@@ -173,8 +173,8 @@ def beat_info(track: Path, start: float = 0.0) -> tuple[float, float]:
     """(первая сильная доля от start, длина доли в сек.) — по огибающей низких частот, без librosa."""
     import numpy as np
     sr = 11025
-    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", "30", "-i", str(track), "-ac", "1", "-ar", str(sr),
-                        "-af", "lowpass=f=180", "-f", "f32le", "-"], capture_output=True)
+    r = media.quiet(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", "30", "-i", str(track), "-ac", "1", "-ar", str(sr),
+                     "-af", "lowpass=f=180", "-f", "f32le", "-"])
     x = np.frombuffer(r.stdout, dtype=np.float32)
     if len(x) < sr * 4:
         return 0.0, 60 / 92
@@ -191,8 +191,7 @@ def beat_info(track: Path, start: float = 0.0) -> tuple[float, float]:
 
 
 def _adur(f: Path) -> float:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
-                       capture_output=True, text=True)
+    r = media.quiet(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)], text=True)
     try:
         return float(r.stdout.strip())
     except ValueError:
@@ -320,8 +319,10 @@ def _frames(cmd, w, h):
     import numpy as np
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     size = w * h * 3
+    guard = media.StallGuard(proc)
     try:
         while True:
+            guard.alive()
             buf = proc.stdout.read(size)
             if len(buf) < size:
                 break
@@ -371,8 +372,10 @@ def film_faces(src: Path, info: dict, cache: dict, progress=None) -> list[dict]:
         with open(log_f, "w", encoding="utf-8", errors="ignore") as lf:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf)
             size = W * H * 3
+            guard = media.StallGuard(proc)
             try:
                 while True:
+                    guard.alive()
                     buf = proc.stdout.read(size)
                     if len(buf) < size:
                         break
@@ -395,8 +398,7 @@ def film_faces(src: Path, info: dict, cache: dict, progress=None) -> list[dict]:
         log.warning("film faces: ffmpeg не отдал кадры (%s): %s", sync[0], " | ".join(err))
     times = [float(m) for m in re.findall(r"pts_time:\s*([\d.]+)", log_f.read_text(encoding="utf-8", errors="ignore"))]
     log_f.unlink(missing_ok=True)
-    r0 = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(src)],
-                        capture_output=True, text=True)
+    r0 = media.quiet(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(src)], text=True)
     try:   # у mkv/ts время может начинаться не с нуля, а -ss считает от начала файла
         t0 = float(r0.stdout.strip() or 0)
     except ValueError:
@@ -552,7 +554,7 @@ def subtitle_keep(src: Path, info: dict, area, cache: dict | None = None) -> flo
         t = dur * (k + 0.5) / 30
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
                "-vf", f"crop={aw}:{ah}:{ax}:{ay},scale={W}:{H},format=gray", "-f", "rawvideo", "-"]
-        r = subprocess.run(cmd, capture_output=True)
+        r = media.quiet(cmd)
         if len(r.stdout) < W * H:
             continue
         g = np.frombuffer(r.stdout[:W * H], dtype=np.uint8).reshape(H, W).astype(np.float32)
