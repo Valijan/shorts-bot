@@ -83,6 +83,12 @@ def payout(views: int, rates: list[tuple[int, int]]) -> int:
     return best
 
 
+def is_summed(c: dict) -> bool:
+    """Складывать ли просмотры всех роликов стримера. По умолчанию нет: ставку должен набрать каждый ролик сам.
+    Складываем, только если в карточке кампании прямо стоит sum_views: true."""
+    return c.get("sum_views") is True
+
+
 def window_days(c: dict) -> int:
     m = re.search(r"(\d+)\s*(дн|day)", (c.get("window") or "") + " " + (c.get("raw") or ""), re.I)
     if m:
@@ -338,10 +344,12 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     groups[""] = []
     sums = {cid: 0 for cid in groups}      # окно закрыто — засчитано
     pending = {cid: 0 for cid in groups}   # окно идёт — по сегодняшним просмотрам, может вырасти
-    unsure = 0
-    # просмотры суммируются: все ролики стримера (и его клипы в TikTok/Instagram) → ставка по сумме
+    unsure = {cid: 0 for cid in groups}    # срок кончился без замера: столько могли набрать, но это не точно
+    fixable = 0   # сколько вернёт исправление текста через /campfix
+    best = {cid: (0, "") for cid in groups}   # ближе всех к первой ставке из тех, у кого учёт идёт
+    # при sum_views просмотры складываются: все ролики стримера (и его клипы в TikTok/Instagram) → ставка по сумме
     vsum = {cid: {"closed": 0, "open": 0, "maybe": 0, "bad": 0, "n": 0} for cid in groups}
-    summed = {cid: c.get("sum_views", True) is not False for cid, c in camps.items()}
+    summed = {cid: is_summed(c) for cid, c in camps.items()}
     views_all, gone, seen_t, dups = 0, [], {}, {}
     for k, vid in enumerate(ids, 1):
         progress and progress(f"💵 Ролик {k}/{len(ids)}…")
@@ -377,6 +385,10 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             pending[cid] += money
             vsum[cid]["bad" if fails else "open"] += views
             vsum[cid]["n"] += 1
+            if chk["fix"] and not chk["manual"] and not summed[cid]:
+                fixable += payout(views, rates)
+            if not fails and views < low_tier:
+                best[cid] = max(best[cid], (views, link))
             left = max(0.0, win - age)
             vtxt = (f"{_n(views)} просм., идёт учёт — ещё {left:.0f} дн"
                     + (f", до выплаты не хватает {_n(low_tier - views)}" if low_tier and views < low_tier else ""))
@@ -389,7 +401,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
                 vsum[cid]["bad" if fails else ("maybe" if how == "high" else "closed")] += views
             vsum[cid]["n"] += 1
             if how == "high" and money:   # замера на конец окна нет — знаем только «не больше»
-                unsure += money
+                unsure[cid] += money
                 vtxt = f"≤ {_n(views)} просм. на {win}-й день (замера в окне нет — сумма не точная)"
                 money = 0
             else:
@@ -397,6 +409,8 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
             sums[cid] += money
         if summed[cid]:   # при суммировании — коротко: ролик и его просмотры
             line = f"{'✅' if not fails else '❌'} {link} — {_n(views or 0)}" + ("" if age > win else " ⏳")
+        elif not money and low_tier and (views or 0) < low_tier:   # до ставки не дошёл — одной строкой
+            line = f"{'▫️' if not fails else '❌'} {link} — {_n(views or 0)}" + ("" if age > win else " ⏳")
         else:
             line = f"{'✅' if not fails else '❌'} {link}\n    {vtxt} → <b>{_n(money)} ₽</b>"
         if fails:
@@ -413,7 +427,6 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         vsum[cid]["maybe"] += closed   # замеров на 14-й день у TikTok/Instagram нет — сумма не точная
         vsum[cid]["open"] += opened
         groups[cid] += lines
-    fixable = 0
     for cid, c in camps.items():   # СУММА просмотров всех роликов стримера → одна ставка
         if not summed[cid]:
             continue
@@ -436,9 +449,9 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
         HIST.write_text(json.dumps(hist), encoding="utf-8")
     except OSError:
         pass
-    total = sum(sums.values())
+    total = sum(sums.values()) + sum(pending.values())   # ставка уже набрана — ролик её не потеряет
     sum_views = sum(v["closed"] + v["maybe"] + v["open"] for v in vsum.values())
-    out = [f"💵 <b>Заработок: {_n(total)} ₽</b> — сумма просмотров роликов стримеров: {_n(sum_views)}"
+    out = [f"💵 <b>Заработок: {_n(total)} ₽</b> — всего просмотров у роликов стримеров: {_n(sum_views)}"
            + (f"\n➕ Если исправить нарушения (/campfix): ещё {_n(fixable)} ₽" if fixable else "")
            + f"\nShorts на канале: {len(ids)}, просмотров всего {_n(views_all)}"]
     for cid, c in camps.items():
@@ -460,9 +473,12 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
                        if v["maybe"] else "")
                     + f"\nставки за {window_days(c)} дн: {tiers}</i>")
         else:
-            head = (f"💰 <b>{html.escape(c['name'])}</b> — {_n(sums[cid])} ₽"
-                    + (f" + идёт учёт {_n(pending[cid])} ₽" if pending[cid] else "")
-                    + f" · роликов {len(groups[cid])}\n<i>За {window_days(c)} дн: {tiers}</i>")
+            first, (top, link) = min((need for need, _ in rs), default=0), best[cid]
+            head = (f"💰 <b>{html.escape(c['name'])}: {_n(sums[cid] + pending[cid])} ₽</b> · роликов {len(groups[cid])}"
+                    + (f"\nиз них {_n(pending[cid])} ₽ — срок учёта идёт, может вырасти" if pending[cid] else "")
+                    + (f"\n❔ возможно, ещё до {_n(unsure[cid])} ₽: нет замера на конец срока" if unsure[cid] else "")
+                    + (f"\nближе всех к ставке: {link} — {_n(top)}, не хватает {_n(first - top)}" if link else "")
+                    + f"\n<i>платят за каждый ролик отдельно, за {window_days(c)} дн: {tiers}</i>")
         out.append(head + "\n" + "\n".join(groups[cid]))
     if groups[""]:
         out.append(f"▫️ <b>Без кампании</b> ({len(groups[''])}) — нет тегов ни одного стримера, денег не приносят:\n"
@@ -473,7 +489,7 @@ def report(camps: dict, progress=None) -> tuple[str, int]:
     if gone:
         out.append(f"🗑 Удалены или недоступны: {len(gone)}")
     out.append("❌ — условие заказчика не выполнено, ролик в сумму не идёт (исправь: /campfix).\n"
-               "Сумма по всем роликам стримера: YouTube + TikTok/Instagram (те, где бот сохранил ссылку).")
+               "⏳ — срок учёта идёт. Клипы TikTok/Instagram проверь на ставку сам.")
     return "\n\n".join(out), total
 
 
@@ -516,7 +532,8 @@ def _infos(ids: list[str], progress=None) -> dict:
 
 def review_list(camps: dict, cid: str, progress=None) -> dict:
     """Ролики стримера, которые можно отдать менеджеру на выплату, по тем же правилам, что и report().
-    → {"items": [{id, title, views, now, pub, hand, sure}], "skip": [(название, просмотры, причина)],
+    → {"items": [{id, title, views, pub, hand, sure, closed}], "skip": [(название, просмотры, причина)],
+       "below": [(просмотры, название, срок кончился)] — платят за каждый ролик, а этот первую ставку ещё не набрал,
        "low": сколько роликов меньше REVIEW_MIN, "lost": сколько не открылось, "journal_only": bool,
        "other": сколько клипов стримера в TikTok/Instagram}"""
     snap, own, c = _load_snap(), owners(), camps[cid]
@@ -534,7 +551,7 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
     infos = _infos(mine, progress)
     rates, win = parse_rates(c.get("rates") or c.get("raw") or ""), window_days(c)
     first = min((need for need, _ in rates), default=0)
-    items, skip, seen, low, lost = [], [], {}, 0, 0
+    items, skip, below, seen, low, lost = [], [], [], {}, 0, 0
     for vid, title in titles.items():
         i, o = infos.get(vid), own.get(vid)
         if vid in infos and not (i["dur"] or i["views"]):   # удалён: yt-dlp иногда отдаёт пустышку вместо ошибки
@@ -550,7 +567,7 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
         pub = i.get("ts") or (o or {}).get("ts") or time.time()
         views, how = i["views"], "exact"
         if chk["closed"]:
-            views, how = views_at(snap.get(vid, []), pub + win * 86400, i["views"])
+            views, how = views_at([*snap.get(vid, []), [time.time(), i["views"]]], pub + win * 86400, i["views"])
         views = views or 0
         why = chk["fix"] + chk["manual"]
         req = camp_req(c)   # без длины check() условие по длине пропускает — это надо сказать владельцу
@@ -558,10 +575,10 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
                               else []) + ([] if i.get("ts") or (o or {}).get("ts") else ["дата выхода"])
         if i.get("privacy") not in (None, "", "public"):
             why.append("открыт не для всех")
-        if not why and c.get("sum_views", True) is False and views < first:
-            why.append(f"меньше {_n(first)} просмотров")
         if why:
             skip.append((i["title"], views, "; ".join(why)))
+        elif not is_summed(c) and views < first:
+            below.append((views, i["title"], chk["closed"]))
         elif views < REVIEW_MIN:
             low += 1
         else:
@@ -569,7 +586,8 @@ def review_list(camps: dict, cid: str, progress=None) -> dict:
                           "sure": how != "high", "closed": chk["closed"]})
     items.sort(key=lambda x: -x["views"])
     skip.sort(key=lambda x: -x[1])
-    return {"items": items, "skip": skip, "low": low, "lost": lost, "journal_only": journal_only,
+    below.sort(key=lambda x: -x[0])
+    return {"items": items, "skip": skip, "below": below, "low": low, "lost": lost, "journal_only": journal_only,
             "other": _count_other(cid)}
 
 
@@ -607,18 +625,21 @@ def review_note(c: dict, r: dict, now: float) -> str:
     """Сводка владельцу (HTML): ставка, что проверить самому, что не вошло и почему."""
     import html
     items, rates, win = r["items"], parse_rates(c.get("rates") or c.get("raw") or ""), window_days(c)
-    summed = c.get("sum_views", True) is not False
-    out = []
+    first, out = min((need for need, _ in rates), default=0), []
     if items:
         total = sum(x["views"] for x in items)
-        if summed:
-            pay, first = payout(total, rates), min((need for need, _ in rates), default=0)
+        if is_summed(c):
+            pay = payout(total, rates)
             out.append(f"💰 {_n(total)} просм. → <b>{_n(pay)} ₽</b>" if pay else
                        f"💰 {_n(total)} просм." + (f" — до первой ставки не хватает <b>{_n(first - total)}</b>"
                                                   if first else ""))
             out.append("❗ Это сумма всех роликов. Если ещё не договорился, спроси менеджера, считает ли он по сумме.")
+        elif rates:
+            upto = "" if all(x["sure"] for x in items) else "до "
+            out.append("💰 За каждый ролик отдельно: "
+                       f"<b>{upto}{_n(sum(payout(x['views'], rates) for x in items))} ₽</b>")
         else:
-            out.append(f"💰 За каждый ролик отдельно: <b>{_n(sum(payout(x['views'], rates) for x in items))} ₽</b>")
+            out.append("💰 Ставки стримера бот не знает — в карточке кампании их нет.")
         ends = sorted(e for x in items if not x["closed"] and (e := x["pub"] + win * 86400) - now <= 3 * 86400)
         if ends:
             out.append(f"⏳ Отправь скорее: у {len(ends)} рол. срок учёта закончится за 3 дня, первый — {_day(ends[0])}.")
@@ -634,6 +655,12 @@ def review_note(c: dict, r: dict, now: float) -> str:
         for h, nums in hand.items():
             out.append(f"✋ Проверь сам: {html.escape(h)} — "
                        + ("все ролики" if len(nums) == len(items) else "№ " + ", ".join(map(str, nums))))
+    if r["below"]:
+        out.append(f"▫️ Ещё не набрали {_n(first)} просмотров: {len(r['below'])}. Платят за каждый ролик отдельно.")
+        going = [f"• {html.escape(t[:40])} — {_n(v)}, не хватает {_n(first - v)}" for v, t, closed in r["below"]
+                 if not closed][:3]
+        if going:
+            out += ["Ближе всех:", *going]
     if r["skip"]:
         out.append(f"\n❌ <b>Не вошли: {len(r['skip'])}</b>")
         out += [f"• {html.escape(t[:40])} ({_n(v)}) — {html.escape(why)}" for t, v, why in r["skip"][:15]]

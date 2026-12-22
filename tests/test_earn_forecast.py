@@ -51,7 +51,7 @@ def test_report_writes_history_and_shows_speed(monkeypatch, tmp_path):
                                                     "desc": "#SmetanaMlbb #СметанаМлбб", "views": 20000,
                                                     "dur": 30.0, "ts": now - 3 * D})
     camps = {"s": {"name": "Smetanduck", "tags": "#SmetanaMlbb #СметанаМлбб", "window": "14 дней",
-                   "rates": "50 000 просмотров → 1 000 ₽"}}
+                   "rates": "50 000 просмотров → 1 000 ₽", "sum_views": True}}
     text, _ = earn.report(camps)
     h = json.loads((tmp_path / "hist.json").read_text())
     assert h["s"][-1][1] == 20000 and len(h["s"]) == 2

@@ -25,7 +25,7 @@ def test_payout_tiers():
     assert [earn.payout(v, r) for v in (49999, 50000, 120000, 260000, 600000)] == [0, 1000, 3000, 8000, 30000]
 
 
-def _run(monkeypatch, tmp_path, age_days, views, snaps):
+def _run(monkeypatch, tmp_path, age_days, views, snaps, **camp):
     now = time.time()
     monkeypatch.setattr(earn, "SNAP", tmp_path / "snap.json")
     monkeypatch.setattr(earn, "HIST", tmp_path / "hist.json")
@@ -36,7 +36,7 @@ def _run(monkeypatch, tmp_path, age_days, views, snaps):
                                                     "desc": "#SmetanaMlbb #СметанаМлбб", "views": views,
                                                     "dur": 30.0, "ts": now - age_days * D})
     camps = {"s": {"name": "Smetanduck", "tags": "#SmetanaMlbb #СметанаМлбб", "rates": RATES, "window": "14 дней",
-                   "label": "TWITCH: Smetanduck"}}
+                   "label": "TWITCH: Smetanduck", **camp}}
     return earn.report(camps)
 
 
@@ -48,6 +48,8 @@ def test_closed_window_uses_day14_views(monkeypatch, tmp_path):
 
 def test_open_window_counted(monkeypatch, tmp_path):   # всё считается: и ролики, у которых учёт идёт
     text, total = _run(monkeypatch, tmp_path, 5, 120000, lambda now: [])
+    assert total == 3000 and "срок учёта идёт" in text
+    text, total = _run(monkeypatch, tmp_path, 5, 120000, lambda now: [], sum_views=True)
     assert total == 3000 and "⏳" in text
 
 
@@ -57,11 +59,13 @@ def test_below_threshold_is_exact_zero(monkeypatch, tmp_path):
 
 
 def test_no_snapshot_counts_current_views(monkeypatch, tmp_path):
-    text, total = _run(monkeypatch, tmp_path, 30, 120000, lambda now: [])
+    text, total = _run(monkeypatch, tmp_path, 30, 120000, lambda now: [], sum_views=True)
     assert total == 3000 and "без замера" in text
+    text, total = _run(monkeypatch, tmp_path, 30, 120000, lambda now: [])   # за ролик: точно не знаем — не обещаем
+    assert total == 0 and "возможно, ещё до 3 000 ₽" in text
 
 
-def test_views_are_summed(monkeypatch, tmp_path):
+def test_views_are_summed_only_when_camp_says_so(monkeypatch, tmp_path):
     # два закрытых ролика по 30к: по отдельности 0 ₽, в сумме 60к → 1 000 ₽
     now = time.time()
     monkeypatch.setattr(earn, "SNAP", tmp_path / "snap.json")
@@ -76,4 +80,20 @@ def test_views_are_summed(monkeypatch, tmp_path):
                                                     "dur": 30.0, "ts": now - 30 * D})
     camps = {"s": {"name": "Smetanduck", "tags": "#SmetanaMlbb #СметанаМлбб", "rates": RATES, "window": "14 дней"}}
     text, total = earn.report(camps)
+    assert total == 0 and "за каждый ролик отдельно" in text and "0 ₽" in text
+    camps["s"]["sum_views"] = True
+    text, total = earn.report(camps)
     assert total == 1000 and "60 000 просм. → 1 000 ₽" in text
+
+
+def test_per_clip_shows_what_campfix_returns(monkeypatch, tmp_path):
+    monkeypatch.setattr(earn.cfg, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(earn, "check", lambda *a, **k: {"fix": ["нет тега"], "manual": [], "hand": [], "closed": False})
+    text, total = _run(monkeypatch, tmp_path, 5, 120000, lambda now: [])
+    assert total == 0 and "ещё 3 000 ₽" in text
+
+
+def test_per_clip_shows_closest(monkeypatch, tmp_path):
+    monkeypatch.setattr(earn.cfg, "DATA_DIR", tmp_path)
+    text, total = _run(monkeypatch, tmp_path, 5, 6235, lambda now: [])
+    assert total == 0 and "ближе всех к ставке" in text and "не хватает 43 765" in text
