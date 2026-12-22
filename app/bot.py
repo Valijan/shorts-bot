@@ -26,7 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
 from . import ai, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
-from . import testrun
+from . import panel, testrun
 from . import rights
 from . import config as cfg
 from . import store
@@ -4382,6 +4382,7 @@ async def worker(bot: Bot):
         jobs_sync()
         chat, sid_msg = job["chat_id"], job["status_id"]
         last = {"t": 0.0, "text": ""}
+        notes: list[str] = []   # заметки по этому видео: строками под ходом работы, а не отдельными сообщениями
         session_kept = False
         workdir = local_src = None
         cache_keys: list[str] = []   # исходники из кэша, которые эта задача держит
@@ -4390,6 +4391,8 @@ async def worker(bot: Bot):
             if text != STATE.get("stage"):
                 STATE["stage_t"] = time.time()
             STATE["stage"] = text
+            full = "\n\n".join([text, *notes])
+            text = full if len(full) <= 4000 else text
             if text == last["text"] or (not force and time.time() - last["t"] < 3):
                 return
             last.update(t=time.time(), text=text)
@@ -4397,6 +4400,10 @@ async def worker(bot: Bot):
                 await bot.edit_message_text(text, chat_id=chat, message_id=sid_msg, reply_markup=kb)
             except TelegramBadRequest:
                 pass
+
+        async def note(text: str):
+            notes.append(text)
+            await set_status(STATE.get("stage") or "🔄 Работаю…", force=True)
 
         def progress(text: str):
             if STATE["cancel"]:
@@ -4446,6 +4453,11 @@ async def worker(bot: Bot):
                 if not (kb and any(b.callback_data == f"ui:det:{yt['id']}" for row in kb.inline_keyboard for b in row)):
                     rows = (kb.inline_keyboard if kb else []) + [details_row(yt["id"])]
                     kb = InlineKeyboardMarkup(inline_keyboard=rows)
+                if yt["block"]:
+                    cap += ("\n🔞 Похоже на откровенный контент (" + html.escape(", ".join(yt["reasons"])[:200])
+                            + "). Сам публиковать не стал — реши кнопкой ниже.")
+            if r.get("yt_dup"):
+                cap += "\n♻️ Уже выложен на YouTube, второй раз не загружаю: " + html.escape(r["yt_dup"])
             await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
                                  height=r.get("h", 1920),
                                  duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
@@ -4465,14 +4477,8 @@ async def worker(bot: Bot):
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
                 await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
-            if yt and yt["block"]:
-                await bot.send_message(chat, "🔞 Похоже на откровенный контент (" + ", ".join(yt["reasons"]) +
-                                       "). Сам публиковать не стал — реши кнопкой под клипом.")
-            elif yt and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
+            if yt and not yt["block"] and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
                 await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
-            if r.get("yt_dup"):
-                await bot.send_message(chat, "♻️ Этот клип уже выложен на YouTube — второй раз не загружаю: "
-                                             + html.escape(r["yt_dup"]), disable_web_page_preview=True)
 
         def on_clip_factory(st, A):
             def on_clip(r):
@@ -4535,7 +4541,7 @@ async def worker(bot: Bot):
                 if test:   # 🧪 проба: монтаж как обычно, но без кампаний, выкладки и истории
                     st = testrun.sanitize(st, clips_given="clips" in (job.get("over") or {}))
                 if st.get("review") == "on" and not cfg.LLM_ON:
-                    await bot.send_message(chat, "⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
+                    await note("⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 if job["src"] != "url":   # файл из Telegram тоже можно перерезать
@@ -4544,10 +4550,10 @@ async def worker(bot: Bot):
                 vw, vh = A["info"]["w"], A["info"]["h"]
                 low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
                 if low < 700 and not job.get("lowq_ok"):
-                    await bot.send_message(chat, f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
-                                                 "Если есть версия 720p/1080p, лучше пришли её.")
+                    await note(f"⚠️ Исходник всего {low}p — клипы будут мягкими. "
+                               "Если есть версия 720p/1080p, лучше пришли её.")
                 if not test and A.get("film_guess") and pipeline._with_detected(st, A).get("content") == "movie":
-                    await _film_guess_msg(bot, chat, src, A)
+                    await _film_guess_msg(bot, chat, src, A, note)
                 mode = st.get("kino_rights", "smart")
                 if (not test and mode != "off" and not is_guest(job["uid"]) and not job.get("sent")
                         and pipeline._with_detected(st, A).get("content") == "movie"):
@@ -4563,7 +4569,7 @@ async def worker(bot: Bot):
                         await set_status("⏸ Остановил: у фильма высокий риск блокировки.", force=True)
                         continue
                     if v["level"] != "notfilm":
-                        await bot.send_message(chat, rights.text(v))
+                        await note(rights.text(v))
                 if test:
                     clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
                     if not clips:
@@ -4593,15 +4599,15 @@ async def worker(bot: Bot):
                 prev = [] if st.get("ranges") else srccache.used_spans(src)   # уже нарезанное из этого видео раньше
                 clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
                 if prev and not sent:
-                    await bot.send_message(chat, f"♻️ Из этого видео уже резал — беру новые моменты, "
-                                                 f"повторов не будет ({len(prev)} кусков уже занято).")
+                    await note(f"♻️ Из этого видео уже резал — беру новые моменты, "
+                               f"повторов не будет ({len(prev)} кусков уже занято).")
                 if not clips and prev:
                     raise RuntimeError("Новых ярких моментов в этом видео не осталось — всё уже нарезано. "
                                        "Перерезать конкретный клип — кнопкой «🔁» под ним.")
                 if sent:   # продолжение после перезапуска: готовые клипы не повторяем
                     s["used"] += sent
-                    await bot.send_message(chat, f"♻️ Продолжаю «{html.escape(job.get('label', 'видео'))}»: "
-                                                 f"{len(sent)} клип(ов) уже было, режу ещё {len(clips)}.")
+                    await note(f"♻️ Продолжаю «{html.escape(job.get('label', 'видео'))}»: "
+                               f"{len(sent)} клип(ов) уже было, режу ещё {len(clips)}.")
                 if not clips:
                     raise RuntimeError("Не удалось найти подходящие фрагменты")
                 if st.get("confirm") == "on" and not st.get("ranges"):
@@ -4701,18 +4707,17 @@ async def restore_jobs(bot: Bot):
         if j.get("resumed", 0) > 3:   # видео трижды роняло бота — не крутим по кругу
             by_chat.setdefault(j["chat_id"], []).append(f"⛔ {label} — убрал: 3 раза обрывалось на нём")
             continue
-        done = len(j.get("sent", []))
-        by_chat.setdefault(j["chat_id"], []).append(
-            f"• {label}" + (f" — готово клипов: {done}, продолжу" if done else ""))
         keep.append(j)
     for chat, lines in by_chat.items():
         try:
-            await bot.send_message(chat, "♻️ <b>Бот перезапустился — продолжаю очередь:</b>\n" + "\n".join(lines))
+            await bot.send_message(chat, "♻️ <b>Бот перезапустился</b>\n" + "\n".join(lines))
         except Exception:
             pass
     for j in keep:   # у каждого видео — своё сообщение с ходом работы
         try:
-            m = await bot.send_message(j["chat_id"], f"⏳ {html.escape(j.get('label', 'видео'))} — в очереди")
+            done = len(j.get("sent", []))
+            m = await bot.send_message(j["chat_id"], f"♻️ {html.escape(j.get('label', 'видео'))} — снова в очереди"
+                                       + (f", готово клипов: {done}" if done else ""), disable_notification=True)
             j["status_id"] = m.message_id
         except Exception:
             pass
@@ -4740,12 +4745,12 @@ def passport(r: dict) -> str:
 FILM_GUESS: dict = {}   # ключ → (анализ видео, исходник): кнопка «это не тот фильм»
 
 
-async def _film_guess_msg(bot: Bot, chat: int, src: Path, A: dict):
+async def _film_guess_msg(bot: Bot, chat: int, src: Path, A: dict, note):
     """Какой фильм узнали по кадрам. Уверенно — название идёт в описание, кнопка «это не тот»."""
     name = A["film_guess"] + (f" ({A['film_year']})" if A.get("film_year") else "")
     if not pipeline.film_name(A):
-        return await bot.send_message(chat, f"🎥 Похоже на «{html.escape(name)}», но не уверен — "
-                                            "в описание название не беру.")
+        return await note(f"🎥 Похоже на «{html.escape(name)}», но не уверен — "
+                          "в описание название не беру.")
     key = uuid.uuid4().hex[:8]
     FILM_GUESS[key] = (A, src)
     while len(FILM_GUESS) > 50:
@@ -4977,6 +4982,7 @@ async def main():
     _lock_access()
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
+    dp.callback_query.outer_middleware(panel.nav)   # открыли раздел под Главной — не затирать его обновлением
     dp.include_router(ui.router)   # новое меню — первым, чтобы /start и ввод текста попадали к нему
     dp.include_router(router)
     asyncio.create_task(worker(bot))
@@ -5001,6 +5007,7 @@ async def main():
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
     asyncio.create_task(ui.scheduler(bot))
     asyncio.create_task(ui.autopilot(bot))
+    asyncio.create_task(ui.live_home(bot))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
         cmds = [BotCommand(command=c, description=d) for c, d in MENU_COMMANDS]

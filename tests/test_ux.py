@@ -11,7 +11,7 @@ from app import ui  # noqa: E402
 
 def _fake(monkeypatch, tmp_path, wait=0):
     g = {"auto_on": "on", "sched": "waves", "yt_mode": "button"}
-    q = SimpleNamespace(qsize=lambda: 2)
+    q = SimpleNamespace(qsize=lambda: 2, _queue=[{"label": "Брат 3"}, {"url": "x"}])
     ui.B = SimpleNamespace(get_global=lambda: g, STATE={"job": {"label": "Брат 2"}, "stage": "📝 Распознаю речь"},
                            queue=q, LIVE={}, CHAN_ICON={"game": "🎮 игры", "kino": "🎥 кино"}, yt_chan=lambda c: "game",
                            get_settings=lambda uid: {"confirm": "off"}, YT_LABELS={"button": "на проверку"})
@@ -33,7 +33,7 @@ def test_home_view(monkeypatch, tmp_path):
     _fake(monkeypatch, tmp_path, wait=3)
     text, markup = ui.home_view()
     print(text)
-    assert "Режу:" in text and "Брат 2" in text and "волна" in text and "Нужно твоё решение" in text
+    assert "Режу:" in text and "Брат 2" in text and "Брат 3, видео" in text and "Скоро выйдут" in text and "волна" in text and "Нужно твоё решение" in text
     btns = _buttons(markup)
     assert "✅ Выложить все 3" in btns and "✂️ Нарезать" in btns and "🚀 Автопилот" in btns
 
