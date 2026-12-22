@@ -178,3 +178,15 @@ def test_long_audio_keeps_time(monkeypatch, tmp_path):
     assert [s["s"] for s in tr["segments"]] == [10, 3610, 7210] and tr["segments"][1]["words"][0]["e"] == 3611
     assert tr["lang"] == "ru" and seen == [pytest.approx(x / 6) for x in (1, 3, 5)]
     assert not list(tmp_path.iterdir())
+
+
+def test_long_render_keeps_its_folder(monkeypatch, tmp_path):
+    busy, idle = tmp_path / "busy", tmp_path / "idle"
+    busy.mkdir(), idle.mkdir()
+    monkeypatch.setattr(bot, "SESSIONS", {"a": {"workdir": busy, "ts": 0}, "b": {"workdir": idle, "ts": 0}})
+    monkeypatch.setattr(bot, "ACTIVE_WORKDIRS", {str(busy.resolve())})
+    bot.drop_old_sessions()
+    assert busy.is_dir() and not idle.exists() and list(bot.SESSIONS) == ["a"]
+    bot.ACTIVE_WORKDIRS.clear()
+    bot.drop_old_sessions()
+    assert busy.is_dir()   # после монтажа «ещё» доступно обычные 3 часа

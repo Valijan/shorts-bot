@@ -4097,11 +4097,20 @@ def cache_cleanup():
     srccache.cleanup(keep)
 
 
+def drop_old_sessions(max_age: float = 3 * 3600):
+    """Видео, оставленные для «ещё» и выбора, старше max_age. Пока идёт монтаж (сезон — это часы), срок не идёт."""
+    now = time.time()
+    for sid, s in list(SESSIONS.items()):
+        if str(Path(s["workdir"]).resolve()) in ACTIVE_WORKDIRS:
+            s["ts"] = now
+        elif now - s["ts"] > max_age:
+            drop_session(sid)
+
+
 async def janitor():
     while True:
         await asyncio.sleep(600)
-        for sid in [k for k, s in SESSIONS.items() if time.time() - s["ts"] > 3 * 3600]:
-            drop_session(sid)
+        drop_old_sessions()
         sweep_jobs()
         try:   # исходники, которые нужны открытым видео («ещё 3», «топ-5»), не трогаем
             keep = {str(Path(s["src"]).parent.resolve()) for s in SESSIONS.values() if s.get("src")}
