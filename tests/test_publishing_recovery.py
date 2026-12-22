@@ -31,12 +31,12 @@ def box(monkeypatch, tmp_path):
 
     class Bot:
         async def send_message(self, chat, text, **k):
+            assert text.strip()
             sent.append(text)
+            return SimpleNamespace(message_id=len(sent))
 
-            async def edit_text(t, **k):
-                assert t.strip()
-                sent.append(t)
-            return SimpleNamespace(edit_text=edit_text)
+        async def edit_message_text(self, text, **k):
+            sent.append(text)
 
     def add(cid, meta=None, file=True):
         q.append([cid, 1])
@@ -47,6 +47,7 @@ def box(monkeypatch, tmp_path):
     monkeypatch.setattr(ui, "_q_save", lambda v: q.__setitem__(slice(None), list(v)))
     for name in ("SCHED_NEXT", "BROKEN", "PUBLOG"):
         monkeypatch.setattr(ui, name, tmp_path / name)
+    monkeypatch.setattr(ui.panel, "DAY", tmp_path / "day.json")
     monkeypatch.setattr(ui, "now_local", lambda: datetime(2026, 12, 22, 12, 0, tzinfo=timezone(timedelta(hours=5))))
     monkeypatch.setattr(ui.ytupload, "limit_until", lambda ch: 0)
     monkeypatch.setattr(ui.srccache, "save_recut", lambda *a: None)
@@ -267,6 +268,69 @@ def test_cleanup_ignores_social_only_and_keeps_publishing(box):
     ui.PUBLISHING["cid"] = "busy"
     asyncio.run(ui._dispatch())
     assert (box.dir / "busy.json").exists()
+
+
+def _yt(box, monkeypatch, cid, **res):
+    monkeypatch.setattr(ui.B, "yt_kb", lambda *a: ui.kb(), raising=False)
+    monkeypatch.setattr(ui.ytupload, "needs_verify", lambda ch: False)
+    monkeypatch.setattr(ui.ytapi, "available", lambda ch: False)
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a: {"ok": True, "error": "", "url": "https://y/" + cid, **res})
+    asyncio.run(ui._publish(box.bot, cid, 1))
+
+
+def test_success_goes_to_day_message_and_failure_speaks(box, monkeypatch):
+    for c in ("a", "b", "c"):
+        box.add(c)
+    _yt(box, monkeypatch, "a", thumb=True)
+    _yt(box, monkeypatch, "b", thumb_why="нет доступа")
+    assert len(box.sent) == 2 and "Вышло сегодня: 2" in box.sent[-1]
+    assert "без обложки" in box.sent[-1] and "нет доступа" in box.sent[-1]
+    _yt(box, monkeypatch, "c", ok=False, error="сбой")
+    assert "<b>c</b>" in box.sent[-1] and "Клип не потерян" in box.sent[-1] and (box.dir / "c.mp4").exists()
+
+
+def test_retries_do_not_repeat_the_clip_in_day_message(box, monkeypatch):
+    """Instagram принял, TikTok нет: клип пробуется снова, но в списке дня он один и без ложного «вышло»."""
+    box.glob["tt_on"] = True
+    box.add("r1", {"only": ["ig", "tt"]})
+    box.q.clear()
+    monkeypatch.setattr(ui, "plat_ready", lambda p, chan="": True)
+    monkeypatch.setattr(ui.social, "upload", lambda p, *a: {"ok": p == "ig", "url": "", "shot": None, "error": "x"})
+    for _ in range(3):
+        asyncio.run(ui._publish(box.bot, "r1", 1))
+    day = [t for t in box.sent if "Вышло сегодня" in t]
+    assert len(day) == 1 and "Вышло сегодня: 1" in day[0] and "TikTok" not in day[0]
+    box.add("r2", {"only": ["ig", "tt"], "done": ["ig"]})   # ig не подтвердил публикацию — вышедшим не считаем
+    asyncio.run(ui._publish(box.bot, "r2", 1))
+    assert len([t for t in box.sent if "Вышло сегодня" in t]) == 1
+
+
+def test_clip_being_published_needs_no_decision(box):
+    box.add("a")
+    box.q.clear()
+    assert [s for _, _, s in ui.ready_clips()] == ["wait"]
+    ui.PUBLISHING["cid"] = "a"
+    assert [s for _, _, s in ui.ready_clips()] == ["busy"]
+
+
+def test_telegram_failure_after_upload_is_not_a_publish_failure(box, monkeypatch):
+    async def boom(*a, **k):
+        raise RuntimeError("telegram")
+    box.add("a")
+    monkeypatch.setattr(ui.panel, "published", boom)
+    _yt(box, monkeypatch, "a", thumb=True)
+    assert not (box.dir / "a.mp4").exists()
+
+
+def test_home_shows_soon_clips(box, monkeypatch):
+    box.add("a", {"title": "Первый <клип>", "made": 9})
+    box.add("b", {"title": "Второй #mlbb #shorts", "made": 5})
+    box.add("s", {"title": "Только инста", **IG})
+    monkeypatch.setattr(ui.ytupload, "paused", lambda ch: False)
+    soon = ui._soon(box.q)
+    assert len(soon) == 2 and "Первый &lt;клип&gt;" in soon[0] and soon[1] == "12:20 🎮 Второй"
+    box.glob["pause_game"] = "on"
+    assert ui._soon(box.q) == []
 
 
 def test_youtube_limit_names_real_place(box, monkeypatch):

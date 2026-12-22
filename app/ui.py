@@ -26,7 +26,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 
 from . import config as cfg
 from . import store
-from . import digest, live, pubsched, qa, social, srccache, ytapi, ytupload
+from . import digest, live, panel, pubsched, qa, social, srccache, ytapi, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -744,14 +744,25 @@ async def _publish(bot: Bot, cid: str, chat: int):
         if not qr.get("ai"):
             meta["qa_note"] = "надписи на видео не проверены — ИИ недоступен"
         mf.write_text(json.dumps(meta, ensure_ascii=False))
-    names = ", ".join(PLAT_NAMES[p] for p in plats)
-    msg = await bot.send_message(chat, f"📤 Публикую «{html.escape(meta['title'])}» → {names} "
-                                       f"({ytupload.CHANNELS[chan]['name']})…",
-                                 disable_notification=True)   # по расписанию 20 в сутки — без звука
+    # что идёт сейчас, видно на Главной; вышло — строка в сообщении дня; отдельно пишем только о проблемах
     lines, failed, waiting, limited = [], [], [], 0.0   # waiting — соцсети, которые сейчас не приняли клип
+    item = {"id": cid, "t": now_local().strftime("%H:%M"), "icon": B.CHAN_ICON[chan].split()[0], "title": meta["title"],
+            "url": "", "plats": [], "marks": []}
+    warn, tell = [], False   # tell — владельцу надо проверить самому
+
+    async def say(tail: str = "", **kw):
+        await bot.send_message(chat, f"<b>{html.escape(meta['title'][:80])}</b>\n" + "\n".join(lines) + tail,
+                               disable_web_page_preview=True, **kw)
+
+    async def to_day():
+        if item["plats"]:
+            try:
+                await panel.published(bot, chat, now_local().strftime("%Y-%m-%d"), item, warn)
+            except Exception as e:   # клип уже вышел — сбой Telegram не повод считать публикацию упавшей
+                log.warning("сообщение дня: %s", e)
     for p in plats:
         if p in meta.get("done", []):   # уже вышло в прошлой попытке (бот упал на следующей площадке)
-            lines.append(f"✅ {PLAT_NAMES[p]}: уже опубликовано раньше")
+            lines.append(f"✅ {PLAT_NAMES[p]}: уже отправлял раньше")
             continue
         if p != "yt" and meta.get("adult"):
             lines.append(f"⏭ {PLAT_NAMES[p]}: пропустил — клип 18+")
@@ -800,9 +811,20 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     else " · ⚠️ обложка не встала — YouTube взял кадр из видео")
                 note += " · ⚠️ без описания" if res.get("no_desc") else ""
             lines.append(f"✅ {PLAT_NAMES[p]}: {res.get('url') or 'готово'}{note}")
+            item["plats"].append(PLAT_NAMES[p])
+            item["url"] = item["url"] or res.get("url") or ""
+            if res.get("private_fallback"):
+                item["marks"].append("18+ не нашёл — загрузил приватно")
+            if res.get("no_desc"):
+                item["marks"].append("без описания")
+            if p == "yt" and not res.get("thumb") and not res.get("dup"):
+                item["marks"].append("без обложки")
+                if res.get("thumb_why"):
+                    warn.append(f"⚠️ Обложки: Studio пишет «{html.escape(res['thumb_why'])}»")
             if p != "yt" and _broken_at(p, chan):   # проба удалась
                 unbreak(p, chan)
                 lines.append(f"▶️ {PLAT_NAMES[p]} снова работает — включил обратно.")
+                warn.append(f"▶️ {plat_label(_plat_key(p, chan))} снова работает — включил обратно.")
         elif p != "yt" and not res.get("limit"):
             # Instagram/TikTok упал: площадку выключаем до починки и пишем ОДИН раз, а не под каждым клипом.
             # Клип при этом не «застревает» — YouTube отработал как обычно.
@@ -812,6 +834,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                 mf.write_text(json.dumps(meta, ensure_ascii=False))
                 lines.append(f"❓ {PLAT_NAMES[p]}: публикацию не подтвердил — проверь профиль. "
                              "Повторять этот клип сам не буду.")
+                tell = True
             else:
                 waiting.append(p)
             if mark_broken(p, res.get("error", ""), chan):
@@ -825,11 +848,13 @@ async def _publish(bot: Bot, cid: str, chat: int):
             limited = res.get("limit") or limited
             why = res["error"] if res.get("limit") else plain_error(p, res["error"])
             lines.append(f"{'⏳' if res.get('limit') else '❌'} {PLAT_NAMES[p]}: {html.escape(why)}")
+    await to_day()
     if waiting and not failed and side:   # клип только для соцсети: не теряем, ждёт следующей пробы
         _give_back(cid)
         _q_save([x for x in _q() if x[0] != cid] + [[cid, chat]])
-        await msg.edit_text("\n".join(lines + [f"⏸ {PLAT_NAMES[p]} не принял клип — вернул в очередь, "
-                                               "попробую позже." for p in waiting]))
+        log.info("%s: %s не принял клип — вернул в очередь", cid, ", ".join(waiting))
+        if tell:
+            await say()
         return
     if failed and limited and failed == ["yt"] and sched_mode() == "waves":
         # лимит YouTube при равномерной выкладке: клип первым обратно в очередь своего канала,
@@ -839,15 +864,15 @@ async def _publish(bot: Bot, cid: str, chat: int):
         _q_save([[cid, chat]] + [x for x in _q() if x[0] != cid])
         _give_back(cid)
         pos = next((k for k, x in enumerate(chan_queue(chan), 1) if x[0] == cid), 1)
-        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: {pos}-й, "
-                            f"выйдет после снятия лимита (~{eta(chan, pos)}).")
+        await say(f"\n\n🗓 Вернул в очередь {B.CHAN_ICON[chan]}: {pos}-й, "
+                  f"выйдет после снятия лимита (~{eta(chan, pos)}).")
         return
     if failed and limited and failed == ["yt"]:   # только лимит — откладываем, бот сам повторит
         meta["only"] = failed
         mf.write_text(json.dumps(meta, ensure_ascii=False))
         rq = [x for x in _retry_load() if x[0] != cid] + [[cid, chat, limited + 60]]
         store.write_json(RETRYQ, rq)
-        await msg.edit_text("\n".join(lines) + f"\n\n🗓 Отложенных клипов: {len(rq)}.")
+        await say(f"\n\n🗓 Отложенных клипов: {len(rq)}.", disable_notification=True)
         return
     if failed:
         meta["only"] = failed
@@ -857,8 +882,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
             markup = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🔑 Подтвердить личность (окно на ПК)",
                                                                 callback_data=f"ytlogin:{chan}")]]
                                           + markup.inline_keyboard)
-        await msg.edit_text("\n".join(lines) + "\n\nКлип не потерян — лежит в очереди. Повтори кнопкой ниже.",
-                            reply_markup=markup)
+        await say("\n\nКлип не потерян — лежит в очереди. Повтори кнопкой ниже.", reply_markup=markup)
     else:
         # кнопка «🔁 Перерезать» под клипом должна работать и после выхода: исходник и ссылка на ролик
         yt_url = next((ln.split(": ", 1)[1].split(" ")[0] for ln in lines if ln.startswith("✅ YouTube: http")), "")
@@ -870,7 +894,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
-        await msg.edit_text("\n".join(lines))
+        if tell or not item["plats"]:   # надо проверить профиль или клип не вышел нигде — об этом говорим
+            await say()
 
 
 # ---------- автопилот ----------
@@ -995,6 +1020,26 @@ def _next_wave() -> str:
     return f"в {nxt.strftime('%H:%M')}" + ("" if nxt.date() == now.date() else " завтра")
 
 
+def _no_tags(title: str) -> str:
+    return re.sub(r"\s*#\S*", "", title).strip() or title
+
+
+def _soon(q: list, limit: int = 5) -> list[str]:
+    """Ближайшие выходы на YouTube обоих каналов по времени: «19:00 🎮 название»."""
+    if sched_mode() == "now":
+        return []
+    times, n, gap = wave_cfg()
+    nxt, now, g, out = _next_load(), now_local(), B.get_global(), []
+    for ch, icon in B.CHAN_ICON.items():
+        if g.get(f"pause_{ch}") == "on" or ytupload.paused(ch):
+            continue
+        mine = chan_queue(ch, q)[:limit]
+        plan = pubsched.upcoming(now, _state(nxt, ch), times, n, gap, len(mine), ytupload.limit_until(ch)) if mine else []
+        out += [(t, icon.split()[0], c) for t, (c, _) in zip(plan, mine)]
+    out.sort(key=lambda x: x[0])
+    return [f"{_fmt_ts(t.timestamp())} {icon} {html.escape(_no_tags(_meta(c).get('title') or c)[:40])}" for t, icon, c in out[:limit]]
+
+
 def home_view():
     """Главный экран: что происходит, что требует решения, и все разделы в одно нажатие."""
     g, st = B.get_global(), B.STATE
@@ -1007,13 +1052,19 @@ def home_view():
     else:
         lines.append("✂️ Сейчас ничего не режу — пришли ссылку или файл")
     if B.queue.qsize():
-        lines.append(f"⏳ Ждут нарезки: <b>{B.queue.qsize()}</b>")
+        names = [html.escape((j.get("label") or j.get("channel") or "видео")[:30]) for j in list(B.queue._queue)[:3]]
+        lines.append(f"⏳ Ждут нарезки: <b>{B.queue.qsize()}</b> · {', '.join(names)}"
+                     + ("…" if B.queue.qsize() > 3 else ""))
     if B.LIVE:
         lines.append("🔴 Эфир: " + ", ".join(html.escape(x.label) for x in B.LIVE.values()))
     lines.append(f"🚀 Автопилот: {'<b>включён</b>' if g.get('auto_on') == 'on' else 'выключен'}")
     q = _q()
     lines += ["", f"📤 <b>Публикация</b> · сегодня вышло: {_published_today()} · волна {_next_wave()}",
-              *(_chan_line(ch, q) for ch in B.CHAN_ICON)]
+              *(x for ch in B.CHAN_ICON for x in (_chan_line(ch, q), side_line(ch, q)) if x)]
+    if PUBLISHING["cid"]:
+        lines.append(f"⬆️ <b>Выкладываю:</b> {html.escape(_meta(PUBLISHING['cid']).get('title', 'клип')[:50])}")
+    if (soon := _soon(q)):
+        lines += ["", "🗓 <b>Скоро выйдут</b>", *soon]
     e = store.read_json(EARN_LAST, {}) or {}
     if e.get("ts"):
         lines += ["", f"💵 Заработано: <b>{int(e.get('total', 0)):,} ₽</b>".replace(",", " ")
@@ -1476,6 +1527,15 @@ HELP = ("❓ <b>Как пользоваться</b>\n\n"
         "Кнопки внизу пропали — /menu. Что-то зависло — /stop.")
 
 
+async def live_home(bot: Bot):
+    """Закреплённая Главная обновляется сама: чаще, пока бот режет или выкладывает."""
+    def owner() -> int:   # автопилот могли включить в группе — Главную с заработком туда не шлём
+        chat = B.get_global().get("auto_chat") or 0
+        return chat if chat > 0 else next(iter(cfg.ALLOWED_USERS), 0)
+    await panel.loop(bot, home_view, owner,
+                     lambda: bool(B.STATE.get("job") or PUBLISHING["cid"]))
+
+
 async def show(target, view, edit=True):
     text, markup = view
     if edit and isinstance(target, CallbackQuery):
@@ -1499,7 +1559,7 @@ def _ago(ts: float) -> str:
 def ready_clips() -> list[tuple[str, dict, str]]:
     """Клипы в «исходящих»: (id, meta, состояние). Опубликованные оттуда удаляются — значит здесь
     всё, что ещё не вышло."""
-    sched = {c for c, _ in _q()}
+    sched, busy = {c for c, _ in _q()}, _busy_cids()
     retry = {x[0]: x[2] for x in _retry_load()}
     out = []
     for mf in sorted(B.OUTBOX.glob("*.json"), key=lambda f: f.stat().st_mtime) if B.OUTBOX.exists() else []:
@@ -1511,7 +1571,9 @@ def ready_clips() -> list[tuple[str, dict, str]]:
         except Exception:
             continue
         meta["_ts"] = mf.stat().st_mtime
-        if cid in sched:
+        if cid in busy:   # уже отдан в публикацию — решать по нему нечего
+            state = "busy"
+        elif cid in sched:
             state = "sched"
         elif cid in retry:
             state = "retry"
@@ -1530,8 +1592,8 @@ async def resume_publishing(bot: Bot):
     chat = B.get_global().get("auto_chat") or next(iter(cfg.ALLOWED_USERS), 0)
     for cid in todo:   # при равномерной выкладке — в очередь своего канала, а не все разом
         await pub_enqueue(bot, cid, chat, silent=True)
-    if todo and chat:
-        await bot.send_message(chat, f"♻️ Доопубликую клипы, не успевшие выйти до перезапуска: {len(todo)}.")
+    if todo:
+        log.info("доопубликую после перезапуска: %d", len(todo))
 
 
 def queue_view():
@@ -1556,7 +1618,7 @@ def queue_view():
         if len(wait) > 10:
             lines.append(f"…и ещё {len(wait) - 10}")
     rc = ready_clips()
-    names = {"wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
+    names = {"busy": "⬆️ выкладываются сейчас", "wait": "✋ ждут публикации", "sched": "🗓 по расписанию", "retry": "⏳ лимит YouTube, повторю сам",
              "adult": "🔞 похоже на 18+, ждут твоего решения"}
     if rc:
         lines.append(f"\n📦 <b>Нарезаны, но не опубликованы ({len(rc)}):</b>")
@@ -1626,9 +1688,11 @@ REPLY_KB = ReplyKeyboardMarkup(
 async def open_screen(m: Message, key: str):
     uid = m.from_user.id
     AWAIT.pop(uid, None)
-    views = {"home": home_view, "auto": auto_view, "digest": digest_view, "pub": pub_view, "queue": queue_view,
+    views = {"auto": auto_view, "digest": digest_view, "pub": pub_view, "queue": queue_view,
              "more": more_view}
-    if key in views:
+    if key == "home":
+        await panel.open_home(m, home_view)
+    elif key in views:
         await show(m, views[key](), edit=False)
     elif key == "money":
         await show(m, money_view(uid), edit=False)
@@ -1647,7 +1711,7 @@ async def start_cmd(m: Message):
     AWAIT.pop(m.from_user.id, None)
     await m.answer("👋 Привет! Я режу игры и фильмы в Shorts и сам выкладываю их волнами.\n"
                    "Пришли ссылку или видеофайл — начну. Все разделы — на 🏠 Главной.", reply_markup=REPLY_KB)
-    await show(m, home_view(), edit=False)
+    await panel.open_home(m, home_view)
 
 
 @router.message(Command("queue"))
@@ -1667,7 +1731,7 @@ async def limits_cmd(m: Message):
 async def menu_cmd(m: Message):
     AWAIT.pop(m.from_user.id, None)
     await m.answer("🏠", reply_markup=REPLY_KB)   # вернуть кнопки внизу, если пропали
-    await show(m, home_view(), edit=False)
+    await panel.open_home(m, home_view)
 
 
 @router.message(Command("settings", "autopilot", "publish", "stats", "cut", "money", "more"))
