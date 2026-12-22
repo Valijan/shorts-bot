@@ -4,6 +4,7 @@ import os
 import logging
 import re
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -37,7 +38,9 @@ def transcribe(path, progress=None, content: str = "auto", model: str = "") -> d
         t0 = time.time()
         try:
             from .media import probe
-            est = 60 + probe(path)["duration"] * float(os.getenv("ASR_SPEED", "0.25"))
+            wav = Path(path).suffix == ".wav"   # кусок звука 16 кГц моно: probe ждёт видеодорожку
+            sec = Path(path).stat().st_size / 32000 if wav else probe(path)["duration"]
+            est = 60 + sec * float(os.getenv("ASR_SPEED", "0.25"))
         except Exception:
             est = 0
 
@@ -377,7 +380,7 @@ GOAL = {
 }
 
 
-def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") -> list[dict]:
+def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", extra="") -> list[dict]:
     lines = [f"[{s['s']:.1f}-{s['e']:.1f}] {s['t']}" for s in segments if s["t"]]
     transcript = "\n".join(lines) or "(речи почти нет — опирайся на сигналы)"
     if len(transcript) > 400_000:  # очень длинное видео — берём равномерно
@@ -442,7 +445,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="") ->
   предыдущая минута; внутри есть поворот (заявка → то, что её усложняет или доказывает); финал — сильная
   реплика или действие, а не затухание;
 - фрагменты не пересекаются; сортируй от самого сильного к слабому.
-{story_rule}
+{story_rule}{extra and chr(10) + extra + chr(10)}
 {title_rule}
 
 Ответь ТОЛЬКО JSON без пояснений:
@@ -574,6 +577,17 @@ PART_HOOKS = ["Что будет дальше? 👀", "Смотри, что он
 def movie_parts_meta(items: list[dict], lang: str = "ru") -> list[dict]:
     """items: [{'title', 'parts': [текст части 1, ...]}] → [{'mood', 'hooks': [...]}] в том же порядке.
     mood — папка музыки: drama, tension, sad, action, calm."""
+    if len(items) > 12:   # сезон: на все сцены сразу не хватает длины ответа
+        out = []
+        for i in range(0, len(items), 12):
+            part = items[i:i + 12]
+            try:
+                got = movie_parts_meta(part, lang)[:len(part)]
+            except Exception as e:
+                log.warning("настроение сцен %d–%d: %s", i + 1, i + len(part), e)
+                got = []
+            out += got + [{}] * (len(part) - len(got))
+        return out
     lang_name = LANG_NAMES.get(lang, "русский")
     body = "\n\n".join(
         f"СЦЕНА {i + 1}: «{it['title']}»\n" + "\n".join(f"  часть {k + 1}: {t or '(без речи)'}"

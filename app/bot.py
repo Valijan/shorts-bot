@@ -26,7 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
 from . import ai, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
-from . import panel, testrun
+from . import panel, season, testrun
 from . import rights
 from . import config as cfg
 from . import store
@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len")
 
 
 def jobs_sync():
@@ -655,6 +655,8 @@ HELP = (
     "каждое видео встанет в очередь, тип (фильм/игра) бот определит сам. Очередь переживает перезапуск, "
     "смотреть её — 📋 Очередь (/queue).\n\nВ подписи можно указать:\n"
     "• <code>mlbb 2</code>, <code>pubg</code>, <code>фильм 5</code> — тип видео и число клипов\n"
+    "• <code>сезон</code> — целый сезон одним видео: спрошу, про какого героя резать, и возьму лучшие сцены "
+    "с каждого часа (<code>сезон 5</code> — до 5 с часа)\n"
     "• <code>1:20-2:05</code> — вырезать именно этот кусок (можно несколько через запятую)\n"
     "• <code>топ</code> — один шортс «Топ-5 моментов»\n"
     "• <code>тест</code> — 🧪 проба: один готовый клип с замерами, никуда не выкладывается (или /test)\n\n"
@@ -969,8 +971,65 @@ async def on_rights_ok(c: CallbackQuery):
     job = {**job, "over": {**(job.get("over") or {}), "rights_ok": 1}, "status_id": status.message_id,
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     job.pop("sent", None)
+    job.pop("sent_len", None)
     await queue.put(job)
     jobs_sync()
+
+
+async def _ask_hero(bot: Bot, chat: int, job: dict, src: Path, workdir: Path, progress) -> bool:
+    """Сезон: прислать лица, которые чаще всех в кадре, и отложить задачу до ответа.
+    False — спрашивать не о ком, режем без героя."""
+    def look():
+        info = pipeline.media.probe(src)
+        faces = outro.film_faces(src, info, {}, lambda n: progress(f"🦸 Ищу главных героев… просмотрено кадров: {n}"))
+        heroes, step = season.find_heroes(faces)
+        return heroes, step, season.photo(src, info, heroes, workdir / "heroes.jpg") if heroes else None
+
+    progress("🦸 Ищу главных героев…")
+    try:
+        heroes, step, pic = await asyncio.to_thread(look)
+    except pipeline.Cancelled:
+        raise
+    except Exception as e:   # без героя сезон всё равно режется
+        log.warning("поиск героев: %s", e)
+        return False
+    if not pic:
+        return False
+    key = season.hold({k: job[k] for k in JOB_KEYS if k in job and k not in ("status_id", "resumed", "last_sent")},
+                      heroes, step)
+    rows = [[InlineKeyboardButton(text=str(i + 1), callback_data=f"hero:{key}:{i}") for i in range(len(heroes))],
+            [InlineKeyboardButton(text="🎬 Без героя — лучшие сцены", callback_data=f"hero:{key}:-1")]]
+    await bot.send_photo(chat, FSInputFile(pic), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                         caption=f"🦸 <b>{html.escape(job.get('label', 'Сезон'))}</b>\n"
+                                 "Про кого резать? Номер — на фото. Начну разбор, когда выберешь.")
+    return True
+
+
+@router.callback_query(F.data.startswith("hero:"))
+async def on_hero(c: CallbackQuery):
+    _, key, i = c.data.split(":", 2)
+    held = season.load(key)
+    try:   # кнопку могли нажать, пока бот был выключен: Telegram уже не примет ответ — задачу это терять не должно
+        if not held or not held.get("asked"):
+            return await c.answer("Уже выбрано или устарело — пришли видео заново", show_alert=True)
+        await c.answer()
+    except Exception as e:
+        log.info("ответ на кнопку героя: %s", e)
+        if not held or not held.get("asked"):
+            return
+    who = f"герой №{int(i) + 1}" if int(i) >= 0 else "без героя"
+    status = await c.bot.send_message(held["job"]["chat_id"], f"📥 Принял: {who}. Ставлю сезон в очередь.")
+    job = season.take(key)   # отсюда до записи очереди на диск — ни одного обращения к Telegram
+    if not job:
+        return   # нажали дважды — первый раз уже в очереди
+    job.update(over={**(job.get("over") or {}), "hero": [key, int(i)]}, status_id=status.message_id,
+               qid=uuid.uuid4().hex[:8], added=time.time())
+    queue.put_nowait(job)
+    jobs_sync()
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:   # старое сообщение Telegram менять не даёт
+        pass
 
 
 IGCLEAN: dict = {}   # найденные ролики без просмотров: токен → {"chan", "codes"} (до перезапуска бота)
@@ -3574,6 +3633,7 @@ def parse_overrides(text: str) -> dict:
     t = URL_RE.sub(" ", (text or "").lower())
     if film:
         t = t.replace(film.group(0).lower(), " ")
+    per_hour = season.parse(RANGE_RE.sub(" ", t))
     ranges = [(_sec(a), _sec(b)) for a, b in RANGE_RE.findall(t)]
     ranges = [(a, b) for a, b in ranges if b > a]
     if ranges:
@@ -3590,6 +3650,9 @@ def parse_overrides(text: str) -> dict:
     num = re.search(r"(?<![\d/:.])(\d{1,2})(?![\d/:.])", t)
     if num and 1 <= int(num.group(1)) <= 20 and "top" not in over.get("pick", ""):
         over["clips"] = int(num.group(1))
+    if per_hour and not over.get("ranges") and over.get("content", "movie") == "movie" and "pick" not in over:
+        over.update(content="movie", per_hour=per_hour)
+        over.pop("clips", None)
     if "content" in over:   # тип назван в сообщении — не переопределять автоопределением
         over["content_lock"] = 1
     if testrun.wants_test(t):   # «тест» в подписи — 🧪 проба: смонтировать и прислать, никуда не выкладывать
@@ -3609,6 +3672,8 @@ def describe_over(over: dict) -> str:
         bits.append("🏆 Топ-5")
     if "clips" in over:
         bits.append(f"клипов: {over['clips']}")
+    if over.get("per_hour"):
+        bits.append(f"📺 сезон — до {over['per_hour']} сцен с каждого часа")
     if over.get("ranges"):
         bits.append("куски: " + ", ".join(f"{fmt(a)}–{fmt(b)}" for a, b in over["ranges"]))
     test = "\n🧪 Тест-нарезка: пришлю готовый клип с замерами, никуда не выкладываю и не запоминаю." \
@@ -3663,6 +3728,8 @@ def queued_same(job: dict) -> bool:
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
     uid = uid or m.from_user.id
+    if is_guest(uid):   # сезон целиком — только у владельца, гостю режем как обычный фильм
+        (job.get("over") or {}).pop("per_hour", None)
     if queued_same({**job, "uid": uid}):
         text = "👌 Это видео уже в очереди — второй раз не ставлю. Ход работы — 🗓 Очередь."
         if status:
@@ -4030,11 +4097,20 @@ def cache_cleanup():
     srccache.cleanup(keep)
 
 
+def drop_old_sessions(max_age: float = 3 * 3600):
+    """Видео, оставленные для «ещё» и выбора, старше max_age. Пока идёт монтаж (сезон — это часы), срок не идёт."""
+    now = time.time()
+    for sid, s in list(SESSIONS.items()):
+        if str(Path(s["workdir"]).resolve()) in ACTIVE_WORKDIRS:
+            s["ts"] = now
+        elif now - s["ts"] > max_age:
+            drop_session(sid)
+
+
 async def janitor():
     while True:
         await asyncio.sleep(600)
-        for sid in [k for k, s in SESSIONS.items() if time.time() - s["ts"] > 3 * 3600]:
-            drop_session(sid)
+        drop_old_sessions()
         sweep_jobs()
         try:   # исходники, которые нужны открытым видео («ещё 3», «топ-5»), не трогаем
             keep = {str(Path(s["src"]).parent.resolve()) for s in SESSIONS.values() if s.get("src")}
@@ -4510,6 +4586,7 @@ async def worker(bot: Bot):
                         pass
             if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
                 job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
+                job.setdefault("sent_len", []).append(round(float(r.get("dur") or r["end"] - r["start"]), 1))
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
@@ -4579,6 +4656,17 @@ async def worker(bot: Bot):
                     st = testrun.sanitize(st, clips_given="clips" in (job.get("over") or {}))
                 if st.get("review") == "on" and not cfg.LLM_ON:
                     await note("⚠️ Для «Обзора» нужен ключ Claude API. Режу без комментариев.")
+                per_hour = 0 if test or is_guest(job["uid"]) or st.get("ranges") or st.get("pick", "best") != "best" \
+                    or st.get("content") != "movie" else int(st.get("per_hour") or 0)
+                if per_hour:
+                    if (await asyncio.to_thread(pipeline.media.probe, src))["duration"] < season.MIN_DUR:
+                        st["clips"], per_hour = per_hour, 0   # одна серия — обычная нарезка
+                    elif not st.get("hero") and not job.get("sent"):
+                        if await _ask_hero(bot, chat, job, src, workdir, progress):
+                            await set_status("🦸 Жду, кого выберешь: фото с кнопками — ниже. "
+                                             "Пока режу другие видео.", force=True)
+                            continue
+                        await note("🦸 Главных героев по лицам не нашёл — беру лучшие сцены всего сезона.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 if job["src"] != "url":   # файл из Telegram тоже можно перерезать
@@ -4619,6 +4707,15 @@ async def worker(bot: Bot):
                                      + (" Исходник полежит на ПК — повторная проба без скачивания."
                                         if cache_keys else ""), force=True)
                     continue   # сессию не держим: «ещё клипы» и выкладка — только в обычной нарезке
+                if (not per_hour and A["dur"] >= season.AUTO_DUR and not is_guest(job["uid"])
+                        and "clips" not in (job.get("over") or {}) and not st.get("ranges")
+                        and st.get("pick", "best") == "best"
+                        and pipeline._with_detected(st, A).get("content") == "movie"):
+                    per_hour = min(int(st.get("clips") or season.PER_HOUR), 20)   # сезон без подписи
+                if st.get("hero") and st["hero"][1] >= 0 and not season.apply_hero(A, st["hero"]):
+                    await note("🦸 Выбранный герой не сохранился — беру лучшие сцены всего сезона.")
+                if per_hour:
+                    st["_season"] = True
                 s = {"uid": job["uid"], "chat": chat, "src": src, "workdir": workdir, "st": st, "A": A,
                      "used": [], "clips": [], "sel": set(), "local_src": local_src}
                 sid = keep_session(s)
@@ -4630,11 +4727,23 @@ async def worker(bot: Bot):
                 total = int(st.get("clips", 5))
                 # 0 = «все клипы» (так же работает «По порядку»): после перезапуска режем остальное, а не бросаем
                 want = 0 if total == 0 else total - len(sent)
-                if sent and total and want <= 0:
+                if sent and total and want <= 0 and not per_hour:
                     await set_status("✅ Все клипы этого видео уже были готовы до перезапуска.", force=True)
                     continue
                 prev = [] if st.get("ranges") else srccache.used_spans(src)   # уже нарезанное из этого видео раньше
-                clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
+                if per_hour:
+                    clips = await asyncio.to_thread(season.choose, A, st, per_hour, sent, prev, progress,
+                                                    job.get("sent_len", []))
+                    if sent and not clips:
+                        await set_status("✅ Все клипы этого сезона уже были готовы до перезапуска.", force=True)
+                        continue
+                    cap = int(float(st.get("kino_cap", 5) or 0))
+                    await note(f"📺 Сезон: {len(season.parts(A['dur']))} частей примерно по часу, сцен — {len(clips)}."
+                               + (f"\nЗащита от страйков: не больше {cap} мин с каждого часа. Поэтому сцен может быть "
+                                  f"меньше {per_hour} на час. Меняется в настройках кино: «Фильм: ≤{cap} мин»."
+                                  if cap else ""))
+                else:
+                    clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
                 if prev and not sent:
                     await note(f"♻️ Из этого видео уже резал — беру новые моменты, "
                                f"повторов не будет ({len(prev)} кусков уже занято).")
@@ -4645,6 +4754,9 @@ async def worker(bot: Bot):
                     s["used"] += sent
                     await note(f"♻️ Продолжаю «{html.escape(job.get('label', 'видео'))}»: "
                                f"{len(sent)} клип(ов) уже было, режу ещё {len(clips)}.")
+                if not clips and A.get("hero_t") is not None:
+                    raise RuntimeError("Подходящих сцен с этим героем не нашёл. Пришли сезон ещё раз и выбери другого "
+                                       "или «Без героя» — разбор уже готов, второй раз будет быстрее.")
                 if not clips:
                     raise RuntimeError("Не удалось найти подходящие фрагменты")
                 if st.get("confirm") == "on" and not st.get("ranges"):
@@ -4690,6 +4802,7 @@ async def worker(bot: Bot):
                     clips = [c for i, c in enumerate(s["clips"]) if i in s["sel"]]
                     await _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled)
                 elif job["type"] == "more":
+                    s["st"].pop("_season", None)   # «ещё 3» — обычная нарезка со своим лимитом минут
                     clips = await asyncio.to_thread(pipeline.choose, s["A"], {**s["st"], "ranges": None},
                                                     3, s["used"], None, srccache.used_spans(s["src"]))
                     if not clips:
@@ -4820,6 +4933,8 @@ async def on_job_fix(c: CallbackQuery):
             over.pop("content_lock", None)
         else:
             over.update(content=act, content_lock=1)
+        if act != "movie":
+            over.pop("per_hour", None)   # это игра, а не сезон
     jobs_sync()
     await c.answer("Готово")
     try:
@@ -4899,9 +5014,10 @@ async def _send_previews(bot, chat, src, clips, workdir=None):
     if media:
         await bot.send_media_group(chat, media)
     if len(clips) > 10:
-        rest = "\n".join(f"{i + 1}. {fmt(c['start'])}–{fmt(c['end'])} {html.escape((c.get('title') or '').replace('*', ''))}"
-                         for i, c in enumerate(clips[10:], 10))
-        await bot.send_message(chat, rest)
+        rest = [f"{i + 1}. {fmt(c['start'])}–{fmt(c['end'])} {html.escape((c.get('title') or '').replace('*', ''))}"
+                for i, c in enumerate(clips[10:], 10)]
+        for i in range(0, len(rest), 30):   # в сезоне сцен десятки — одним сообщением не влезут
+            await bot.send_message(chat, "\n".join(rest[i:i + 30]))
 
 
 _LOCK = None

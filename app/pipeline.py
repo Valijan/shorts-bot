@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, srccache, subs, outro
+from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, season, srccache, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
@@ -414,6 +414,29 @@ def transcribe_windows(src: Path, wins, progress, content) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
 
+LONG_AUDIO = 2.5 * 3600   # длиннее — звук целиком не помещается в память ПК с 8 ГБ
+
+
+def transcribe_long(src: Path, dur: float, progress, content, draft: str = "") -> dict:
+    """Речь длинного видео кусками по часу: в памяти только один кусок. Время слов — по исходнику."""
+    work = Path(str(src) + ".long")
+    work.mkdir(exist_ok=True)
+    segs, langs, ps = [], {}, season.parts(dur)
+    try:
+        for i, (a, b) in enumerate(ps):
+            f = work / "part.wav"
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", str(src),
+                       "-vn", "-ac", "1", "-ar", "16000", str(f)])
+            tr = ai.transcribe(f, lambda p, i=i: progress((i + (p or 0)) / len(ps)), content, draft)
+            langs[tr["lang"]] = langs.get(tr["lang"], 0) + len(tr["segments"])
+            segs += [{**s, "s": s["s"] + a, "e": s["e"] + a,
+                      "words": [{**w, "s": w["s"] + a, "e": w["e"] + a} for w in s.get("words", [])]}
+                     for s in tr["segments"]]
+        return {"lang": max(langs, key=langs.get), "segments": segs}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 ANALYSIS_KEYS = ("content", "content_lock", "subs", "pick", "vision", "asr")
 
 
@@ -493,7 +516,9 @@ def _analyze(src: Path, st: dict, progress) -> dict:
             draft = DRAFT_MODEL if (content == "movie" and st.get("asr", "fast") == "fast"
                                     and _big_model() and dur > 600) else ""
             progress("📝 Распознаю речь" + (" (быстрый проход по фильму)" if draft else "") + "… 0%")
-            tr = ai.transcribe(src, lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%"), content, draft)
+            said = lambda p: progress(f"📝 Распознаю речь… {int(p * 100)}%")
+            tr = (transcribe_long(src, dur, said, content, draft) if dur > LONG_AUDIO
+                  else ai.transcribe(src, said, content, draft))
             asr_draft = bool(draft)
         segments, lang = tr["segments"], tr["lang"]
     events = ai.game_events(segments, content) if content != "auto" else []
@@ -717,17 +742,22 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
 
     n = n or 5
     want = n + len(used) + 2 + (len(prev) if prev else 0)
+    hero = content == "movie" and A.get("hero_t") is not None
+    if hero and not A["hero_t"]:
+        return []   # выбранного героя в этой части нет
     sub_lang, lang = st.get("subs", "orig"), A["lang"]
     title_lang = sub_lang if sub_lang in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
     game = content in GAMES
-    clips = []
+    clips, answered = [], False
     if _use_llm() and (segments or game) and not lengths:
         try:
             signals = ai.signals_text(A["score"], A["events"]) if content != "auto" else ""
-            clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals)
+            extra = season.hero_text(A["hero_t"]) if hero else ""
+            clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals, extra)
+            answered = True
         except Exception as e:  # не падаем — уходим на алгоритм
             log.warning("LLM pick failed: %s", e)
-    if not clips:
+    if not clips and not (hero and answered):   # ИИ не нашёл сцен с героем — случайными не добиваем
         if game or lengths:
             clips = ai.pick_game(dur, A["score"], A["events"], want, lmin, lmax)
         elif content == "movie":
@@ -739,6 +769,8 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
             clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax)
         else:
             clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
+    if hero:
+        clips = season.with_hero(clips, A)
     clips = fresh([c for c in clips if not _overlaps(c, used)], prev)[:n]
     clips.sort(key=lambda c: c["start"])
     return _attach(clips, A)
@@ -821,7 +853,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         split = st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on"
         if not st.get("_presplit"):
             clips = movie_parts(clips, A, st, split=split)
-            clips = cap_film(clips, st)
+            if not st.get("_season"):   # в сезоне лимит уже применён к каждому часу
+                clips = cap_film(clips, st)
     if plan is not None:
         plan["clips"] = clips
     info, segments, cuts, lang = A["info"], A["segments"], A["cuts"], A["lang"]
