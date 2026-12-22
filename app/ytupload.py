@@ -976,11 +976,42 @@ def _click_first(page, selectors, timeout=4000) -> bool:
         try:
             loc = page.locator(sel).first
             loc.wait_for(state="visible", timeout=timeout)
-            loc.click()
+            try:
+                loc.click()
+            except Exception:   # поверх окна бывает прозрачная подложка — тогда жмём мимо неё, но только живую кнопку
+                if not loc.evaluate("el => !el.disabled && !el.hasAttribute('disabled') "
+                                    "&& el.getAttribute('aria-disabled') !== 'true'"):
+                    continue
+                loc.evaluate("el => el.click()")
             return True
         except Exception:
             continue
     return False
+
+
+# Обложки: у канала без права на них Studio отказывает каждый раз — после трёх отказов подряд сутки не пробуем
+THUMB_FAILS, THUMB_REST = 3, 24 * 3600
+
+
+def _thumb_file(chan: str) -> Path:
+    return cfg.DATA_DIR / f"yt-thumb-{chan}.json"
+
+
+def thumb_resting(chan: str) -> bool:
+    return float((store.read_json(_thumb_file(chan), {}) or {}).get("until") or 0) > time.time()
+
+
+def note_thumb(chan: str, ok: bool) -> bool:
+    """Итог обложки. True — попытки остановлены только что, об этом надо сказать владельцу (один раз)."""
+    if ok:
+        store.write_json(_thumb_file(chan), {})
+        return False
+    d = store.read_json(_thumb_file(chan), {}) or {}
+    n = int(d.get("n") or 0) + 1
+    tell = n >= THUMB_FAILS and not d.get("told")
+    store.write_json(_thumb_file(chan), {"n": n, "until": time.time() + THUMB_REST if n >= THUMB_FAILS else 0,
+                                         "told": bool(d.get("told") or tell)})
+    return tell
 
 
 def _thumb_hint(page) -> str:
@@ -1030,8 +1061,10 @@ def _type_box(page, sel: str, text: str):
 
 
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
-           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None, count: bool = True) -> dict:
-    """{'ok', 'url', 'error', 'shot', 'private_fallback'}. count=False — не считать в суточный лимит (тест)."""
+           shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None, count: bool = True,
+           on_publish=None) -> dict:
+    """{'ok', 'url', 'error', 'shot', 'private_fallback'}. count=False — не считать в суточный лимит (тест).
+    on_publish(id видео или "") — зовём прямо перед «Опубликовать»: дальше клип мог выйти, что бы ни случилось."""
     from playwright.sync_api import sync_playwright
     want = _chan(chan)
     shot_dir = shot_dir or (cfg.DATA_DIR / "yt-shots")
@@ -1075,6 +1108,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             except Exception:
                 before = None
             page.locator("input[type=file]").first.set_input_files(str(path))
+            res["file_sent"] = True
             try:   # id нового видео — только из окна загрузки; нужен, чтобы при сбое убрать черновик
                 a = page.locator("ytcp-uploads-dialog span.video-url-fadeable a").first
                 a.wait_for(timeout=30000)
@@ -1099,7 +1133,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                     pass
                 # без описания нет тегов кампании в нём — не публикуем; черновик удалится, клип повторится
                 raise RuntimeError("описание не вставилось — без него не публикую, повтори кнопкой")
-            if thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
+            if thumb and Path(thumb).exists() and thumb_resting(chan):
+                log.info("обложка: %s сутки не пробуем — Studio отказала несколько раз подряд", chan)
+            elif thumb and Path(thumb).exists():   # своя обложка (с ноября 2026 можно и для Shorts)
                 for attempt in range(2):   # не приняла с первого раза — ещё одна попытка
                     try:
                         # блок «Значок»: плитки «Загрузить файл» / «Выбрать из видео»; после загрузки появляется
@@ -1132,6 +1168,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         if not ok:
                             raise RuntimeError("Studio не показала превью обложки (не приняла файл)")
                         res["thumb"] = True
+                        note_thumb(chan, True)
                         break
                     except Exception as e:   # нет кнопки (аккаунт без доступа) — грузим без обложки
                         log.warning("обложка не поставилась (попытка %d): %s", attempt + 1, e)
@@ -1146,10 +1183,13 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         except Exception:
                             pass
                         log.warning("обложка (%s): подсказка Studio: %s", chan, res["thumb_why"] or "нет")
+                        if note_thumb(chan, False):
+                            res["thumb_off"] = str(shot_dir / "thumb_fail.png")
             else:
                 log.info("обложки нет: %s", thumb)
-            _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
-                                "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"])
+            if not _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
+                                       "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"]):
+                log.warning("youtube: не отметилось «не для детей» — «Далее» может не нажаться")
             if adult:
                 found = _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_AGE_RESTRICTION_SELF']",
                                             "[name='VIDEO_AGE_RESTRICTION_SELF']"], 2500)
@@ -1195,7 +1235,18 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 if time.time() - t0 > 1800:
                     raise RuntimeError("видео не догрузилось за 30 минут")
                 page.wait_for_timeout(3000)
+            done = page.locator("#done-button").first
+            try:
+                done.wait_for(state="visible", timeout=20000)
+            except Exception:
+                raise RuntimeError("не нашёл кнопку «Сохранить/Опубликовать»")
+            if on_publish:
+                on_publish(res.get("draft_id") or "")
             if not _click_first(page, ["#done-button"], 20000):
+                try:   # кнопка на месте — значит, не нажалась; иначе (окно упало, закрылось) клип мог выйти
+                    res["published"] = not done.is_visible()
+                except Exception:
+                    res["published"] = True
                 raise RuntimeError("не нажимается «Сохранить/Опубликовать»")
             res["published"] = True   # дальше видео уже на канале: при любом сбое черновик НЕ удаляем
             # подтверждение от Studio: окно «Видео опубликовано/сохранено» или закрытое окно загрузки
@@ -1268,6 +1319,8 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 if not res.get("draft_deleted"):
                     res["error"] += (f" Черновик остался в Studio (https://youtube.com/shorts/{res['draft_id']}) — "
                                      "удали его, чтобы не было дубля.")
+            elif res.get("file_sent") and not res.get("published") and not res.get("limit"):
+                res["error"] += " Черновик остался в Studio — удали его, если он там есть."
         finally:
             ctx.close()
     if res["ok"]:   # учёт — после загрузки и вне try: его сбой не должен превращать успех в «ошибку»

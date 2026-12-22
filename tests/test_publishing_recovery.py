@@ -113,7 +113,7 @@ def test_probe_gets_rarer(box):
 
 def _publish(box, monkeypatch, cid, ig_ok, unsure=False):
     calls = []
-    monkeypatch.setattr(ui.ytupload, "upload", lambda *a: calls.append("yt") or
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a, **k: calls.append("yt") or
                         {"ok": True, "url": "https://youtube.com/shorts/x", "thumb": True})
     monkeypatch.setattr(ui.social, "upload", lambda p, *a: calls.append(p) or
                         {"ok": ig_ok, "url": "", "unsure": unsure,
@@ -274,7 +274,7 @@ def _yt(box, monkeypatch, cid, **res):
     monkeypatch.setattr(ui.B, "yt_kb", lambda *a: ui.kb(), raising=False)
     monkeypatch.setattr(ui.ytupload, "needs_verify", lambda ch: False)
     monkeypatch.setattr(ui.ytapi, "available", lambda ch: False)
-    monkeypatch.setattr(ui.ytupload, "upload", lambda *a: {"ok": True, "error": "", "url": "https://y/" + cid, **res})
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a, **k: {"ok": True, "error": "", "url": "https://y/" + cid, **res})
     asyncio.run(ui._publish(box.bot, cid, 1))
 
 
@@ -286,7 +286,7 @@ def test_success_goes_to_day_message_and_failure_speaks(box, monkeypatch):
     assert len(box.sent) == 2 and "Вышло сегодня: 2" in box.sent[-1]
     assert "без обложки" in box.sent[-1] and "нет доступа" in box.sent[-1]
     _yt(box, monkeypatch, "c", ok=False, error="сбой")
-    assert "<b>c</b>" in box.sent[-1] and "Клип не потерян" in box.sent[-1] and (box.dir / "c.mp4").exists()
+    assert "<b>c</b>" in box.sent[-1] and "Вернул в очередь" in box.sent[-1] and (box.dir / "c.mp4").exists()
 
 
 def test_retries_do_not_repeat_the_clip_in_day_message(box, monkeypatch):
@@ -339,7 +339,7 @@ def test_youtube_limit_names_real_place(box, monkeypatch):
     box.add("c1", {"made": 50})
     box.q.pop()
     monkeypatch.setattr(ui.B, "get_camps", lambda o: {}, raising=False)
-    monkeypatch.setattr(ui.ytupload, "upload", lambda *a: {"ok": False, "error": "лимит", "limit": time.time() + 3600})
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a, **k: {"ok": False, "error": "лимит", "limit": time.time() + 3600})
     asyncio.run(ui._publish(box.bot, "c1", 1))
     assert "3-й" in box.sent[-1]
 

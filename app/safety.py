@@ -6,8 +6,8 @@ block  — явный сексуальный контент: сам не пуб�
 import re
 
 HEAVY = re.compile(r"\b(?:на|по|за|от|вы|у|при|раз)?(?:х[уy][йяеиюё]\w*|пизд\w*|[её]б[ауиоыёе]\w*|"
-                   r"бл[яе]д\w*|залуп\w*|муд[ао]к\w*|fuck\w*|cunt\w*|motherf\w*)", re.I)
-SEXUAL = re.compile(r"секс\w*|порн\w*|голы[ейхм]\w*|голая|сиськ\w*|трах\w*|минет\w*|\bчлен\w*|"
+                   r"бляд\w*|залуп\w*|муд[ао]к\w*|fuck\w*|cunt\w*|motherf\w*)", re.I)
+SEXUAL = re.compile(r"\bсекс\w*|\bпорн\w*|\bголы[ейхм]\w*\b(?! рук)|\bголая|\bсиськ\w*|\b(?:за|от|по|вы)?трах(?!е)\w*|\bминет\w*|"
                     r"\bsex\w*|porn\w*|nude\w*|naked|boobs|onlyfans|nsfw|хентай|hentai", re.I)
 CHAT_ADULT = re.compile(r"18\s*\+|nsfw|\bтос\b|\btos\b|\bбан\b|\bban\b|🔞|🍑|💦|😏|горяч|раздел", re.I)
 
