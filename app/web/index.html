@@ -76,7 +76,7 @@ const fail=e=>say('Не получилось',e.message,'Повторить',()=
 async function loadClips(){const d=await api('cards');got=Date.now();clips=d.clips.filter(c=>!hidden.has(c.id));clips.left=d.left}
 const LV={green:'Можно',yellow:'Сомнительно',red:'Нельзя',wait:'Проверяю'};
 const FIX={tags:'Исправить: дописать теги',recut:'Исправить: перерезать'};
-function ver(c){const box=el('div','vw'),e=el('div','ver '+c.level);box.append(e);for(const t of c.hints||[])box.append(el('p','hint',t));if(c.stop&&!c.why.includes(c.stop))box.append(el('p','hint',c.stop));e.append(el('b','',LV[c.level]));const w=c.why.length?c.why:[c.level=='green'?'Замечаний нет':'Ещё смотрю клип, решать уже можно'];for(const t of w)e.append(el('span','',t));return box}
+function ver(c){const box=el('div','vw'),e=el('div','ver '+c.level);box.append(e);for(const t of c.hints||[])box.append(el('p','hint',t));if(c.stop&&!c.why.includes(c.stop))box.append(el('p','hint',c.stop));if(c.when)box.append(el('p','',c.when[0].toUpperCase()+c.when.slice(1)));e.append(el('b','',LV[c.level]));const w=c.why.length?c.why:[c.level=='green'?'Замечаний нет':'Ещё смотрю клип, решать уже можно'];for(const t of w)e.append(el('span','',t));return box}
 function put(c,n){Object.assign(c,{level:n.level,why:n.why,key:n.key,stop:n.stop,when:n.when,hints:n.hints,fix:n.fix,title:n.title});
   for(const x of[cur,next])if(x&&x.c==c)x.querySelector('.vw').replaceWith(ver(c));if(cur&&clips[0])count()}
 async function fix(){
@@ -86,16 +86,17 @@ async function fix(){
   busy=false;if($('fix'))$('fix').disabled=false}
 function ask(c,yes){const key=c.key,a=el('div'),d=el('div'),g=el('button','go','Выложить всё равно'),n=el('button','','Отмена');a.id='ask';d.setAttribute('role','dialog');d.append(el('b','','Этот клип лучше не выкладывать'));
   for(const t of c.why)d.append(el('p','',t));g.onclick=()=>{a.remove();yes(key)};n.onclick=()=>a.remove();a.onclick=e=>{if(e.target==a)a.remove()};d.append(g,n);a.append(d);document.querySelector('main').append(a);n.focus()}
+const cutting=c=>c.stop&&!c.why.includes(c.stop);
 async function fresh(){   // оценка «Проверяю» меняется на готовую прямо на экране
-  if(tab!='deck'||document.hidden||busy||!clips.slice(0,2).some(c=>c.level=='wait'))return;
-  const d=await api('cards');for(const n of d.clips){const c=clips.find(x=>x.id==n.id);if(c&&c.key!=n.key)put(c,n)}}
+  if(tab!='deck'||document.hidden||busy||!clips.slice(0,2).some(c=>c.level=='wait'||cutting(c)))return;
+  const d=await api('cards');for(const n of d.clips){const c=clips.find(x=>x.id==n.id);if(c&&['key','stop','fix'].some(k=>c[k]!=n[k]))put(c,n)}
+  if(clips[0]&&cutting(clips[0])&&!d.clips.some(n=>n.id==clips[0].id)){await loadClips();render()}}   // новый клип готов, старого больше нет
 function build(c,back){
   const x=el('div','clip'+(back?' back':'')),v=el('video');x.v=v;x.c=c;
   v.playsInline=true;v.loop=true;v.muted=!sound;v.preload=back?'metadata':'auto';if(c.cover)v.poster=c.cover;v.src=c.video;
   const w=el('div','wait',''),s=el('div','say');x.append(v,w);
   const tag=el('span','tag'+(c.chan=='kino'?' kino':''),c.name);s.append(tag,el('h1','',c.title));
   s.append(ver(c));
-  if(c.when)s.append(el('p','',c.when[0].toUpperCase()+c.when.slice(1)));
   const k=el('input','seek');k.type='range';k.min=0;k.max=1000;k.value=0;k.setAttribute('aria-label','Перемотка');s.append(k);
   let drag=false;k.oninput=()=>{drag=true;if(v.duration)v.currentTime=k.value/1000*v.duration};k.onchange=()=>drag=false;
   for(const n of['pointerdown','pointermove','pointerup'])k.addEventListener(n,e=>e.stopPropagation());

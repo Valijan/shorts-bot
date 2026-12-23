@@ -618,6 +618,10 @@ async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
     d = store.read_json(LEGACY, {}) or {}
     cids = [x for x in d.get("cids", []) if (B.OUTBOX / f"{x}.mp4").exists() and x != cid] + [cid]
     d["cids"] = cids
+
+    def save():   # пока ждали Telegram, другой клип могли исправить: обратно в список его не возвращаем
+        now = (store.read_json(LEGACY, {}) or {}).get("cids", [])
+        store.write_json(LEGACY, {**d, "cids": [x for x in cids if x == cid or x in now]})
     text, mid = _legacy_text(len(cids), meta), (d.get("msg") or {}).get(str(chat))
     try:   # одно сообщение на все: правим его, а не шлём новое
         if not mid:
@@ -625,14 +629,13 @@ async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
         await bot.edit_message_text(text, chat_id=chat, message_id=mid, reply_markup=_legacy_kb(len(cids)))
     except Exception as e:
         if "not modified" in str(e):   # тот же текст — сообщение уже актуально
-            store.write_json(LEGACY, d)
-            return
+            return save()
         try:
             m = await bot.send_message(chat, text, reply_markup=_legacy_kb(len(cids)))
             d.setdefault("msg", {})[str(chat)] = m.message_id
         except Exception as e:
             log.warning("legacy msg: %s", e)
-    store.write_json(LEGACY, d)
+    save()
 
 
 def legacy_forget(cid: str):
@@ -1009,6 +1012,11 @@ async def _publish(bot: Bot, cid: str, chat: int):
         return
     if meta.get("rights") and not meta.get("rights_ok"):   # уже проверяли: не загружаем второй раз, ждём решения
         return await _rights_stop(bot, chat, cid, meta, mf, {"rights": meta["rights"], "again": True})
+    if B.recutting(meta):   # иначе вышли бы оба: и старый, и новый
+        mf.write_text(json.dumps({**meta, "approved": False}, ensure_ascii=False))
+        _give_back(cid)
+        log.info("%s не выложил: клип перерезается", cid)
+        return
     if meta.get("camp"):   # условия кампании стримера: без обязательных тегов просмотры не засчитают
         _, miss = _dress(meta)
         if miss:
@@ -2537,6 +2545,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         meta = store.read_json(mf, {}) or {}
         if not meta:
             return await c.answer("Клип уже удалён", show_alert=True)
+        if B.recutting(meta):
+            return await c.answer("Клип перерезается: новый придёт на место этого", show_alert=True)
         allow(cid)
         await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer("Поставил в очередь на выкладку")

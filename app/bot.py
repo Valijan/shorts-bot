@@ -3448,21 +3448,31 @@ def recut_range(meta: dict) -> list | None:
     return [float(km.group(1)), float(km.group(2))] if km and int(km.group(2)) > int(km.group(1)) else None
 
 
+def out_vid(meta: dict) -> str:
+    """Ролик на YouTube, которым этот клип уже вышел; пусто — не выходил."""
+    was = (store.read_json(PUB_KEYS, {}) or {}).get(meta.get("key") or "") or {}
+    return _yt_id(meta.get("yt_url", "")) or _yt_id(was.get("url", ""))
+
+
 def recut_over(meta: dict, kind: str) -> dict:
     """Настройки перерезки клипа: тот же кусок, новый клип займёт место старого."""
     over, key = {"content": kind, "content_lock": 1}, meta.get("key") or ""
     if span := recut_range(meta):   # только этот кусок, а не всё видео заново
         over.update(ranges=[span], clips=1, pick="best")
-    vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
+    # клип сам мог быть перерезкой ещё не удалённого ролика: тогда новый заменит и тот ролик
+    vid = out_vid(meta) or (meta.get("replace") or {}).get("vid") or ""
     if vid or key:
         over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
+        # в эти соцсети клип уже ушёл — новый туда второй раз не пойдёт
+        if skip := sorted({p for p in (meta.get("skip") or []) + (meta.get("done") or []) if p != "yt"}):
+            over["_replace"]["skip"] = skip
     return over
 
 
 def recutting(meta: dict) -> bool:
-    """Перерезка этого клипа ждёт очереди нарезки или идёт сейчас."""
+    """Перерезка этого клипа ждёт очереди нарезки или идёт сейчас. Новый клип с тем же ключом — уже замена."""
     key = meta.get("key")
-    return bool(key) and any(((j.get("over") or {}).get("_replace") or {}).get("key") == key
+    return bool(key) and any(not j.get("_replaced") and ((j.get("over") or {}).get("_replace") or {}).get("key") == key
                              for j in [*queue._queue, STATE.get("job") or {}])
 
 
@@ -4742,14 +4752,17 @@ async def worker(bot: Bot):
                 cap += "\n" + pp
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
-            if rep and rep.get("vid") and job.get("_replaced") is True:
+            if rep and (rep.get("vid") or rep.get("skip")) and job.get("_replaced") is True:
                 job["_replaced"] = "done"
                 if yt:   # старый ролик удалим, когда новый выйдет на YouTube (ui.publish), не раньше
                     mf = OUTBOX / f"{yt['id']}.json"
                     meta = store.read_json(mf, {}) or {}
-                    meta["replace"] = rep
+                    if rep.get("vid"):
+                        meta["replace"] = rep
+                    if rep.get("skip"):
+                        meta["skip"] = rep["skip"]
                     mf.write_text(json.dumps(meta, ensure_ascii=False))
-                else:
+                elif rep.get("vid"):
                     await bot.send_message(chat, "ℹ️ Публикация выключена — старый ролик на канале не трогаю. "
                                                  f"Удалить вручную: https://youtube.com/shorts/{rep['vid']}")
             kb = None

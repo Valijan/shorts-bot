@@ -149,6 +149,9 @@ def test_two_taps_make_one_job(desk):
     ([["label", "x"]], {**SRC, "content": "movie", "chan": "kino"}),
     ([["kind", "x"], ["label", "y"]], SRC),
     ([["title", "x"]], SRC),
+    ([["short", "x"]], SRC),
+    ([["label", "x"]], {**SRC, "done": ["yt"], "only": ["ig"]}),     # уже вышел: перерезка удалила бы ролик с канала
+    ([["label", "x"]], {**SRC, "yt_url": "https://youtu.be/abcdefghijk"}),
     ([], SRC)])
 def test_nothing_to_offer(desk, probs, meta):
     desk.put("a", probs, **meta)
@@ -192,3 +195,72 @@ def test_archive_keeps_streamer(desk, monkeypatch, tmp_path):
     assert got["К0"]["camp"] == "one" and got["К0"]["uid"] == OWNER and "camp" not in got["К1"]
     assert got["К0"]["only"] == ["ig"] and "#aaa" in ui.qa_need(got["К0"])["title"]
     assert time.time() - digest._load()[0]["ts"] < 60
+
+
+def test_replacement_is_not_taken_for_the_old_clip(desk):
+    desk.put("a", [["label", "x"]], **SRC)
+    _act(desk)
+    B.queue._queue[0]["_replaced"] = True   # новый клип с тем же ключом уже пришёл
+    assert not cards.info("a", desk.meta("a"))["stop"]
+
+
+def test_recut_remembers_where_clip_already_went(desk):
+    old = {**SRC, "replace": {"vid": "abcdefghijk"}, "skip": ["ig"], "done": ["yt", "tt"]}
+    assert B.recut_over(old, "mlbb")["_replace"] == {"vid": "abcdefghijk", "key": SRC["key"], "chan": "game",
+                                                     "skip": ["ig", "tt"]}
+
+
+@pytest.mark.parametrize("who,camp,job_uid,force", [
+    (8, "one", 8, "one"), (9, "one", OWNER, "one"), (8, "gone", 8, None)])
+def test_recut_keeps_streamer_of_the_one_who_cut(desk, monkeypatch, who, camp, job_uid, force):
+    monkeypatch.setattr(B, "get_camps", lambda uid: CAMPS if uid in (OWNER, 8) else {})
+    desk.put("a", [["label", "x"]], camp=camp, uid=who, **SRC)
+    assert _act(desk)[0] == 200
+    job = B.queue._queue[0]
+    assert job["uid"] == job_uid and job["over"].get("camp_force") == force
+
+
+def test_clip_with_replacement_on_the_way_is_left_alone(desk):
+    desk.put("a", TAGS, recut=True)
+    assert not asyncio.run(verdict.scan_once()) and "camp" not in desk.meta("a")
+
+
+def test_old_label_remark_survives_when_ai_is_down(desk):
+    desk.put("a", TAGS, ai=False, qa=["на видео не видно «X»", "нет тега #aaa в названии"])
+    assert cards.info("a", desk.meta("a"))["fix"] == ""
+    assert any("не видно" in x for x in desk.of("a")["why"])
+
+
+def test_outage_mark_does_not_become_a_ban(desk):
+    desk.put("a", TAGS, only=["yt"])
+    before = ui._want(desk.meta("a"), "game")
+    asyncio.run(verdict.scan_once())
+    assert desk.meta("a")["camp"] == "one" and ui._want(desk.meta("a"), "game") == before
+
+
+def test_old_clip_is_not_published_during_recut(desk, monkeypatch):
+    desk.put("a", [["label", "x"]], approved=True, qa_ok=True, **SRC)
+    B.queue.put_nowait({"over": B.recut_over(desk.meta("a"), "mlbb")})
+    monkeypatch.setattr(ui.ytupload, "upload", lambda *a, **k: pytest.fail("вышел старый клип"))
+    asyncio.run(ui._publish(desk.bot, "a", OWNER))
+    assert desk.meta("a")["approved"] is False and (desk.out / "a.mp4").exists()
+
+
+def test_no_publishing_while_recut_is_being_queued(desk):
+    desk.put("a", [["label", "x"]], **SRC)
+    cards.FIXING.add("a")
+    with pytest.raises(cards.Refuse, match="перерезается"):
+        cards.decide(desk.bot, "a", "yes", OWNER, desk.of("a")["key"])
+
+
+def test_fixed_clip_does_not_return_to_old_list(desk):
+    desk.put("b", [["label", "x"]])
+    ui.store.write_json(ui.LEGACY, {"cids": ["a", "b"], "msg": {}})
+    desk.put("a")
+
+    async def send(*a, **k):
+        ui.legacy_forget("a")
+        return SimpleNamespace(message_id=3)
+    desk.bot.send_message = send
+    asyncio.run(ui._legacy_hold(desk.bot, OWNER, "b", desk.meta("b")))
+    assert ui.store.read_json(ui.LEGACY, {}) == {"cids": ["b"], "msg": {str(OWNER): 3}}

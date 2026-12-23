@@ -58,9 +58,13 @@ def why_not(meta: dict) -> str:
     return ""
 
 
+def _recutting(cid: str, meta: dict) -> str:
+    return RECUTTING if cid in FIXING or ui.B.recutting(meta) else ""
+
+
 def info(cid: str, meta: dict) -> dict:
     ch = ui.B.meta_chan(meta)
-    stop, v = why_not(meta) or (RECUTTING if ui.B.recutting(meta) else ""), verdict.of(cid, meta)
+    stop, v = why_not(meta) or _recutting(cid, meta), verdict.of(cid, meta)
     q = ui._q() + [[cid, 0]]
     pos = next((k for k, x in enumerate(ui.chan_queue(ch, q), 1) if x[0] == cid), 0)
     when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
@@ -76,7 +80,7 @@ def decide(bot, cid: str, act: str, chat: int, seen: str = ""):
     meta = dict(pending()).get(cid)
     if meta is None:
         raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
-    if act == "yes" and (stop := why_not(meta) or (RECUTTING if ui.B.recutting(meta) else "")):
+    if act == "yes" and (stop := why_not(meta) or _recutting(cid, meta)):
         raise Refuse(stop)
     v = verdict.of(cid, meta)
     if act == "yes" and v["level"] == "red" and seen != v["key"]:
@@ -90,7 +94,7 @@ async def fix(bot, cid: str, chat: int) -> str:
     meta = dict(pending()).get(cid)
     if meta is None:
         raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
-    if ui.B.recutting(meta) or cid in FIXING:
+    if _recutting(cid, meta):
         raise Refuse(RECUTTING)
     what = verdict.fixable(meta)
     if what == "tags" and verdict.own_tags(meta, sure=False):
@@ -100,11 +104,14 @@ async def fix(bot, cid: str, chat: int) -> str:
     if what != "recut":
         raise Refuse("Исправить это бот уже не может")
     over = ui.B.recut_over(meta, meta["content"])
-    if meta.get("camp"):   # чей стрим, уже известно; иначе стримера определит нарезка
-        over["camp_force"] = meta["camp"]
+    # режем с настройками того, у кого есть эта кампания; кампании больше нет — стримера определит нарезка
+    main, camp = next(iter(ui.cfg.ALLOWED_USERS), 0), meta.get("camp")
+    uid = next((u for u in (meta.get("uid"), main, chat) if u and camp and camp in ui.B.get_camps(u)), 0)
+    if uid:
+        over["camp_force"] = camp
     FIXING.add(cid)   # задание встаёт в очередь не сразу: сначала сообщение в чат
     try:
-        await ui.B.queue_recut(bot, chat, chat, meta, over, "этот кусок заново")
+        await ui.B.queue_recut(bot, chat, uid or meta.get("uid") or chat, meta, over, "этот кусок заново")
     finally:
         FIXING.discard(cid)
     return "Перережу заново, новый клип придёт на место этого"
@@ -121,7 +128,8 @@ async def _later(bot, cid: str, act: str, chat: int, known: str = ""):
     await asyncio.sleep(HOLD_S)
     HOLD.pop(cid, None)
     try:
-        if cid not in dict(pending()):   # за эти секунды клип решили в чате
+        meta = dict(pending()).get(cid)
+        if meta is None or act == "yes" and _recutting(cid, meta):   # за эти секунды клип решили в чате
             return
         if act == "yes":
             if known:   # замечания были на экране; остальное проверка перед выкладкой ещё остановит
@@ -347,12 +355,12 @@ def card_kb(cid: str, x: dict, sure: bool = False):
 
 
 def card_text(x: dict, left: int) -> str:
-    why = [f"• {html.escape(s[:110])}" for s in x["why"][:6]]
+    why = [f"• {html.escape(s[:95])}" for s in x["why"][:6]]
     if len(x["why"]) > 6:
         why.append(f"…и ещё {len(x['why']) - 6}")
     return "\n".join([f"<b>{html.escape(x['title'][:120])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
                       f"<b>{verdict.NAMES[x['level']]}</b>" + (": замечаний нет" if x["level"] == "green" else ""),
-                      *why, *(f"💡 {html.escape(s[:160])}" for s in x["hints"][:1]),
+                      *why, *(f"💡 {html.escape(s[:110])}" for s in x["hints"][:1]),
                       *([RECUTTING] if x["stop"] == RECUTTING else []), f"Осталось: {left}"])
 
 

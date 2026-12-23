@@ -15,7 +15,7 @@ FILMS = cfg.DATA_DIR / "film-rights.json"   # {фильм: {клип: [block|cla
 BLOCK_DAYS = 180         # более старая блокировка — повод сомневаться, а не запрещать
 TRIES, PAUSE = 3, 600    # ИИ не ответил — столько попыток с такой паузой
 RED = {"label", "tag", "forbid", "file"}   # замечания проверки, с которыми клип не засчитают или не примут
-RECUT = {"label", "forbid", "dark", "short", "mute", "file", "tag"}   # замечания, которые может убрать новая нарезка
+RECUT = {"label", "forbid", "file"}   # замечания, которые уберёт новая нарезка того же куска
 NAMES = {"green": "🟢 Можно", "yellow": "🟡 Сомнительно", "red": "🔴 Нельзя", "wait": "⚪ Проверяю"}
 
 
@@ -117,12 +117,14 @@ def _camp_by_label(meta: dict, label: str) -> str:
 def tags_camp(meta: dict, sure: bool = True) -> str:
     """Чьи теги дописать клипу, который остановлен из-за них; пусто — нечего или неизвестно.
     sure — только если ИИ видел на видео надпись этого стримера; без неё решает владелец кнопкой."""
-    if meta.get("camp") or meta.get("content") not in ai.GAME_KINDS:
-        return ""
+    if meta.get("camp") or meta.get("recut") or meta.get("content") not in ai.GAME_KINDS:
+        return ""   # recut — клипу уже режут замену («Перерезать все»), выпускать его незачем
     exp, pre = _current(meta)
     codes = {c for c, _ in pre.get("problems") or []}
     if "tag" not in codes or codes & {"label", "forbid", "file"} or sure and not pre["ai"]:
         return ""
+    if not pre["ai"] and any(not is_note("", str(p)) and not str(p).startswith("нет тега") for p in meta.get("qa") or []):
+        return ""   # раньше ИИ видел и другую ошибку: теги её не исправят
     return _camp_by_label(meta, exp.get("label") or "")
 
 
@@ -132,6 +134,8 @@ def own_tags(meta: dict, sure: bool = True) -> bool:
         return False
     pre = meta["pre"]
     meta["camp"] = camp
+    if meta.get("only") == ["yt"]:   # без кампании это старая пометка сбоя, а с ней стало бы запретом соцсетей
+        meta.pop("only")
     ui._dress(meta)
     exp = ui.qa_need(meta)
     left = [[c, p] for c, p in pre["problems"] if c != "tag"]
@@ -149,9 +153,10 @@ def fixable(meta: dict) -> str:
         return ""
     if tags_camp(meta, sure=False):
         return "tags"
+    # уже вышедший клип перерезают в чате: там сказано, что старый ролик удалится с канала;
     # фильм склеен из кусков: по общему промежутку вышел бы другой ролик; у «kind» неизвестно, игра это или фильм
     if meta.get("content") not in ai.GAME_KINDS or not (meta.get("src_url") or meta.get("src_tg")) \
-            or not ui.B.recut_range(meta):
+            or not ui.B.recut_range(meta) or meta.get("done") or meta.get("yt_sent") or ui.B.out_vid(meta):
         return ""
     codes = {c for c, _ in _current(meta)[1].get("problems") or []}
     return "recut" if codes & RECUT and "kind" not in codes else ""

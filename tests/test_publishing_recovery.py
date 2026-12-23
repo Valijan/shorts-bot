@@ -55,7 +55,7 @@ def box(monkeypatch, tmp_path):
     monkeypatch.setattr(ui, "DISPATCHED", {})
     monkeypatch.setattr(ui, "B", SimpleNamespace(
         OUTBOX=tmp_path, YTQ=Q(), get_global=lambda: glob, yt_chan=lambda c: "game", meta_chan=lambda m: "game",
-        CHAN_ICON={"game": "🎮 Игры"}, note_published=lambda *a: None))
+        CHAN_ICON={"game": "🎮 Игры"}, note_published=lambda *a: None, recutting=lambda m: False))
     return SimpleNamespace(q=q, put=put, sent=sent, glob=glob, add=add, bot=Bot(), dir=tmp_path)
 
 
