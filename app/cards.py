@@ -9,7 +9,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile, InlineKeyboardButton as Btn, WebAppInfo
 
 from . import config as cfg
-from . import panel, pubsched, store, tunnel, ui, ytupload
+from . import panel, pubsched, store, tunnel, ui, verdict, ytupload
 
 log = logging.getLogger(__name__)
 FEED = cfg.DATA_DIR / "cards.json"   # одно сообщение «Ждут решения»: {"chat", "mid", "sig"}
@@ -55,25 +55,27 @@ def why_not(meta: dict) -> str:
 
 def info(cid: str, meta: dict) -> dict:
     ch = ui.B.meta_chan(meta)
-    stop = why_not(meta)
-    notes = [] if stop else [str(x) for x in meta.get("qa") or []]
-    if meta.get("adult"):
-        notes.append("похоже на 18+" + (f": {', '.join(meta['reasons'])}" if meta.get("reasons") else ""))
+    stop, v = why_not(meta), verdict.of(cid, meta)
     q = ui._q() + [[cid, 0]]
     pos = next((k for k, x in enumerate(ui.chan_queue(ch, q), 1) if x[0] == cid), 0)
     when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
     return {"id": cid, "title": ui._no_tags(meta.get("title") or "Клип"), "chan": ch, "name": ui.B.chan_name(ch),
-            "when": when, "notes": notes, "stop": stop, "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
+            "when": when, "level": v["level"], "why": v["why"], "key": v["key"], "stop": stop,
+            "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
 
 
-def decide(bot, cid: str, act: str, chat: int):
-    """Решение принято. Выполнится через HOLD_S секунд, до этого его можно отменить."""
+def decide(bot, cid: str, act: str, chat: int, seen: str = ""):
+    """Решение принято. Выполнится через HOLD_S секунд, до этого его можно отменить.
+    seen — ключ оценки, которую владелец видел: с «Нельзя» выкладываем, только если он видел именно её."""
     meta = dict(pending()).get(cid)
     if meta is None:
         raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
     if act == "yes" and (stop := why_not(meta)):
         raise Refuse(stop)
-    HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat))}
+    v = verdict.of(cid, meta)
+    if act == "yes" and v["level"] == "red" and seen != v["key"]:
+        raise Refuse("Оценка изменилась — «Нельзя»: " + "; ".join(v["why"][:2]))
+    HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat, v["qa"] and seen == v["key"]))}
 
 
 def undo(cid: str):
@@ -83,15 +85,14 @@ def undo(cid: str):
     x["task"].cancel()
 
 
-async def _later(bot, cid: str, act: str, chat: int):
+async def _later(bot, cid: str, act: str, chat: int, known: bool = False):
     await asyncio.sleep(HOLD_S)
     HOLD.pop(cid, None)
     try:
         if cid not in dict(pending()):   # за эти секунды клип решили в чате
             return
         if act == "yes":
-            meta = ui._meta(cid)
-            if meta.get("qa") or meta.get("rights"):   # замечания были на экране; новый клип проверка ещё ждёт
+            if known:   # замечания были на экране; остальное проверка перед выкладкой ещё остановит
                 ui.allow(cid)
             await ui.pub_enqueue(bot, cid, chat, silent=True)
         else:
@@ -253,9 +254,9 @@ def new_clip(chat: int):
     DIRTY.setdefault(chat, time.time())
 
 
-def feed_view(n: int):
+def feed_view(n: int, levels: str = ""):
     app = app_btn("🎬 Открыть")
-    text = f"🎬 <b>Ждут решения: {n}</b>"
+    text = f"🎬 <b>Ждут решения: {n}</b>" + (f"\n{levels}" if levels else "")
     if not app and tunnel.STATE["why"]:
         text += "\nПриложение сейчас не открывается, решай здесь."
     return text, ui.kb(*([[app]] if app else []), [Btn(text="Показать в чате", callback_data="ui:card")])
@@ -281,7 +282,7 @@ async def feed_once(bot, owner: int = 0):
             store.write_json(FEED, {})
             await _drop(bot, d["chat"], d["mid"])
         return
-    text, markup = feed_view(n)
+    text, markup = feed_view(n, await asyncio.to_thread(verdict.counts))
     sig = panel.sig(text, markup)
     ready = [c for c, t in DIRTY.items() if not ui.B.STATE.get("job") or time.time() - t > 600]
     chat = ready[0] if ready else owner if not d else 0
@@ -309,6 +310,17 @@ async def feed(bot, owner):
             log.exception("ждут решения")
 
 
+def card_kb(cid: str, x: dict, sure: bool = False):
+    """Кнопки карточки в чате. sure — владелец нажал «Выложить» на клипе с оценкой «Нельзя», переспрашиваем."""
+    if sure:
+        return ui.kb([Btn(text="⚠️ Выложить всё равно", callback_data=f"ui:card:yes:{cid}:{x['key']}")],
+                     [Btn(text="Отмена", callback_data=f"ui:card:back:{cid}")])
+    row = [Btn(text="🗑 Удалить", callback_data=f"ui:card:no:{cid}")]
+    if not x["stop"]:
+        row.insert(0, Btn(text="📤 Выложить", callback_data=f"ui:card:{'sure' if x['level'] == 'red' else 'yes'}:{cid}:{x['key']}"))
+    return ui.kb(row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
+
+
 async def chat_card(bot, chat: int, old: int = 0, start: str | None = None):
     """То же самое без приложения: один клип в чате, после решения на его месте следующий."""
     todo = pending()
@@ -323,12 +335,10 @@ async def chat_card(bot, chat: int, old: int = 0, start: str | None = None):
     cid, meta = todo[at]
     x = info(cid, meta)
     cap = "\n".join([f"<b>{html.escape(x['title'][:200])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
-                     *(f"⚠️ {html.escape(s[:200])}" for s in ([x["stop"]] if x["stop"] else x["notes"])[:3]),
+                     f"<b>{verdict.NAMES[x['level']]}</b>" + (": замечаний нет" if x["level"] == "green" else ""),
+                     *(f"• {html.escape(s[:200])}" for s in x["why"][:4]),
                      f"Осталось: {len(todo) - at}"])
-    row = [Btn(text="🗑 Удалить", callback_data=f"ui:card:no:{cid}")]
-    if not x["stop"]:
-        row.insert(0, Btn(text="📤 Выложить", callback_data=f"ui:card:yes:{cid}"))
-    markup = ui.kb(row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
+    markup = card_kb(cid, x)
     try:
         await bot.send_video(chat, FSInputFile(ui.B.OUTBOX / f"{cid}.mp4"), caption=cap, supports_streaming=True,
                              request_timeout=600, reply_markup=markup, disable_notification=True)
@@ -341,11 +351,18 @@ async def on_card(c, bot, parts: list):
     """Кнопки ui:card…"""
     act, cid = (parts[2], parts[3]) if len(parts) > 3 else ("", "")
     chat = c.message.chat.id
+    if act in ("sure", "back") and (meta := dict(pending()).get(cid)):
+        await c.answer()
+        try:
+            await c.message.edit_reply_markup(reply_markup=card_kb(cid, info(cid, meta), act == "sure"))
+        except TelegramBadRequest:
+            pass
+        return
     ids = [x for x, _ in pending()]
     start = ([*ids, ""][ids.index(cid) + 1]) if cid in ids else None   # после решения — следующий, а не первый
     if act in ("yes", "no"):
         try:
-            decide(bot, cid, act, chat)
+            decide(bot, cid, act, chat, parts[4] if len(parts) > 4 else "")
         except Refuse as e:
             await c.answer(str(e)[:190], show_alert=True)
             if cid in ids:   # выложить нельзя, но удалить можно — клип остаётся на месте

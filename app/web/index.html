@@ -24,6 +24,9 @@ nav button{flex:1;min-height:54px;border-radius:0;color:var(--dim)}nav button[ar
 .say h1{font-size:19px;line-height:1.25;margin:4px 0 6px;font-weight:700;overflow-wrap:anywhere}.say p{margin:0 0 4px;font-size:15px;color:#dfe3e6}
 .tag{display:inline-block;border-radius:7px;padding:3px 9px;font-size:14px;font-weight:600;color:#fff;background:var(--game)}.tag.kino{background:var(--kino)}
 .warn{background:#ffd54a;color:#211a00!important;border-radius:9px;padding:7px 10px;font-weight:600}.warn.stop{background:#ff8175;color:#2b0500!important}
+.ver{margin:0 0 7px;border-radius:11px;padding:8px 11px;background:#33393f;color:#fff}.ver b{display:block;font-size:17px}.ver span{display:block;font-size:15px;line-height:1.3;margin-top:3px;overflow-wrap:anywhere}
+.ver.green{background:#a5ecc4;color:#04260f}.ver.yellow{background:#ffd54a;color:#211a00}.ver.red{background:#ff8175;color:#2b0500}
+#ask{position:absolute;inset:0;z-index:8;background:#0009;display:flex;align-items:flex-end}#ask>div{width:100%;background:var(--bg);border-radius:22px 22px 0 0;padding:20px 16px 16px;display:grid;gap:8px}#ask b{font-size:21px}#ask p{margin:0 0 4px;overflow-wrap:anywhere}#ask button{min-height:54px;background:var(--card)}#ask button.go{background:var(--no);color:#fff}
 .mark{position:absolute;top:34px;border:4px solid;border-radius:12px;padding:6px 14px;font-size:25px;font-weight:800;opacity:0;background:#000a}
 .mark.y{left:18px;color:#5fe39d;transform:rotate(-10deg)}.mark.n{right:18px;color:#ff8c82;transform:rotate(10deg)}
 .top{position:absolute;inset:12px 12px auto;display:flex;justify-content:space-between;align-items:center;pointer-events:none;z-index:2}
@@ -68,12 +71,21 @@ const fail=e=>say('Не получилось',e.message,'Повторить',()=
 
 // ---------- решения ----------
 async function loadClips(){const d=await api('cards');got=Date.now();clips=d.clips.filter(c=>!hidden.has(c.id));clips.left=d.left}
+const LV={green:'Можно',yellow:'Сомнительно',red:'Нельзя',wait:'Проверяю'};
+function ver(c){const e=el('div','ver '+c.level);e.append(el('b','',LV[c.level]));const w=c.why.length?c.why:[c.level=='green'?'Замечаний нет':'Ещё смотрю клип, решать уже можно'];for(const t of w)e.append(el('span','',t));return e}
+function ask(c,yes){const a=el('div'),d=el('div'),g=el('button','go','Выложить всё равно'),n=el('button','','Отмена');a.id='ask';d.setAttribute('role','dialog');d.append(el('b','','Этот клип лучше не выкладывать'));
+  for(const t of c.why)d.append(el('p','',t));g.onclick=()=>{a.remove();yes()};n.onclick=()=>a.remove();a.onclick=e=>{if(e.target==a)a.remove()};d.append(g,n);a.append(d);document.querySelector('main').append(a);n.focus()}
+async function fresh(){   // оценка «Проверяю» меняется на готовую прямо на экране
+  if(tab!='deck'||document.hidden||busy||!clips.slice(0,2).some(c=>c.level=='wait'))return;
+  const d=await api('cards');for(const n of d.clips){const c=clips.find(x=>x.id==n.id);if(!c||c.key==n.key)continue;Object.assign(c,{level:n.level,why:n.why,key:n.key,stop:n.stop,when:n.when});
+    for(const x of[cur,next])if(x&&x.c==c)x.querySelector('.ver').replaceWith(ver(c))}
+  if(cur&&clips[0])count()}
 function build(c,back){
   const x=el('div','clip'+(back?' back':'')),v=el('video');x.v=v;x.c=c;
   v.playsInline=true;v.loop=true;v.muted=!sound;v.preload=back?'metadata':'auto';if(c.cover)v.poster=c.cover;v.src=c.video;
   const w=el('div','wait',''),s=el('div','say');x.append(v,w);
   const tag=el('span','tag'+(c.chan=='kino'?' kino':''),c.name);s.append(tag,el('h1','',c.title));
-  if(c.stop)s.append(el('p','warn stop',c.stop));for(const n of c.notes.slice(0,3))s.append(el('p','warn',n));
+  s.append(ver(c));
   if(c.when)s.append(el('p','',c.when[0].toUpperCase()+c.when.slice(1)));
   const k=el('input','seek');k.type='range';k.min=0;k.max=1000;k.value=0;k.setAttribute('aria-label','Перемотка');s.append(k);
   let drag=false;k.oninput=()=>{drag=true;if(v.duration)v.currentTime=k.value/1000*v.duration};k.onchange=()=>drag=false;
@@ -107,13 +119,14 @@ function step(dir){
   if(Date.now()-got>6e5){return loadClips().then(render).catch(fail)}
   if(next){cur=next;cur.classList.remove('back');cur.v.preload='auto'}show()}
 let busy=false;
-async function pick(k){
+async function pick(k,sure){
   $('toast').hidden=true;
   const c=clips[0];if(!c||!cur)return;if(busy)return back(cur);
   if(k=='yes'&&c.stop){buzz('heavy');toast(c.stop);back(cur);return}
+  if(k=='yes'&&c.level=='red'&&!sure){back(cur);return ask(c,()=>{if(clips[0]==c)pick('yes',1)})}
   if(k=='later'){if(clips.length<2)return toast('Это последний клип');clips.push(clips.shift());return step(0)}
   busy=true;clips.shift();hidden.add(c.id);done[k]++;buzz('medium');step(k=='yes'?1:-1);
-  try{const r=await api('act',{id:c.id,do:k});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
+  try{const r=await api('act',{id:c.id,do:k,key:c.key});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
     if(clips.length){if(cur)count()}else loadClips().then(()=>setTimeout(render,250)).catch(fail)}
   catch(e){done[k]--;hidden.delete(c.id);toast(e.message);loadClips().then(render).catch(fail)}
   busy=false}
@@ -153,10 +166,11 @@ function drawPlan(){
 async function change(id,k){if(busy)return;busy=true;buzz();try{await api('act',{id,do:k});if(k=='off'){open='';hidden.delete(id)}await loadPlan()}catch(e){toast(e.message);loadPlan().catch(fail)}busy=false}
 
 function go(t){
-  tab=t;document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-selected',b.dataset.t==t));
+  if($('ask'))$('ask').remove();tab=t;document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-selected',b.dataset.t==t));
   if(t=='deck'){$('plan').hidden=true;loadClips().then(render).catch(fail)}else{stopAll();$('deck').hidden=true;loadPlan().catch(fail)}}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>go(b.dataset.t));
 document.addEventListener('visibilitychange',()=>{if(document.hidden){if(cur)cur.v.pause()}else if(Date.now()-got>6e5)go(tab);else if(tab=='plan')loadPlan().catch(fail)});
 setInterval(()=>{if(tab=='plan'&&!document.hidden&&!busy)loadPlan().catch(()=>{})},30000);
+setInterval(()=>fresh().catch(()=>{}),8000);
 go('deck');
 }</script></body></html>

@@ -3258,6 +3258,13 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         allow = [plats[p] for p in (eff.get("camp_req") or {}).get("platforms", []) if p in plats]
         if allow:
             meta["only"] = allow
+    if A.get("film_risk") and content == "movie":   # для оценки клипа до решения (verdict.py)
+        meta["risk"] = A["film_risk"]
+    beep = eff.get("censor", "off")
+    if chk.get("heavy") and (beep == "off" or beep == "games" and content == "movie"):
+        meta["swear"] = chk["heavy"]
+    if (r.get("applied") or {}).get("music"):
+        meta["music"] = True
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
     if st is not None:   # что должно и чего не должно быть на видео — для проверки перед выкладкой (qa)
@@ -4815,6 +4822,8 @@ async def worker(bot: Bot):
                         and pipeline._with_detected(st, A).get("content") == "movie"):
                     title = A.get("src_title") or pipeline.film_name(A) or job.get("file_name") or job.get("label", "")
                     v = await asyncio.to_thread(rights.check, title)
+                    if v["level"] in ("high", "medium"):
+                        A["film_risk"] = v["level"]
                     if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
                         key = rights_hold(job)
                         await bot.send_message(chat, rights.text(v) + "\n\n⏸ Не режу, чтобы канал не ловил блокировки. "
@@ -5266,7 +5275,7 @@ def clean_leftovers():
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
 ui.B = sys.modules[__name__]
-from . import cards, tunnel, webapp  # noqa: E402
+from . import cards, tunnel, verdict, webapp  # noqa: E402
 
 
 async def main():
@@ -5329,6 +5338,7 @@ async def main():
     asyncio.create_task(ui.autopilot(bot))
     asyncio.create_task(ui.live_home(bot))
     asyncio.create_task(webapp.start(bot, cfg.BOT_TOKEN))
+    asyncio.create_task(verdict.loop())
     asyncio.create_task(cards.feed(bot, lambda: next(iter(cfg.ALLOWED_USERS), 0)))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
