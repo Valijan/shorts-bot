@@ -90,7 +90,9 @@ async def _later(bot, cid: str, act: str, chat: int):
         if cid not in dict(pending()):   # за эти секунды клип решили в чате
             return
         if act == "yes":
-            ui.allow(cid)
+            meta = ui._meta(cid)
+            if meta.get("qa") or meta.get("rights"):   # замечания были на экране; новый клип проверка ещё ждёт
+                ui.allow(cid)
             await ui.pub_enqueue(bot, cid, chat, silent=True)
         else:
             await _delete(cid)
@@ -187,8 +189,10 @@ def plan() -> dict:
                     free.append({"chan": ch, "n": 1, "ts": t.timestamp(), "day": _day(t, now), "time": t.strftime("%H:%M")})
                 prev = t
     items.sort(key=lambda x: (x["ts"] == 0, x["ts"]))
+    stops = {ch: _hold(ch) or (f"лимит YouTube до {ui._fmt_ts(t)}" if (t := ytupload.limit_until(ch)) else "")
+             for ch in ui.B.CHAN_ICON}
     return {"items": items, "free": free, "waves": waves,
-            "hold": [{"chan": ch, "why": h} for ch in ui.B.CHAN_ICON if (h := _hold(ch))]}
+            "hold": [{"chan": ch, "why": h} for ch, h in stops.items() if h]}
 
 
 def _same(a: str, b: str) -> bool:
@@ -213,8 +217,14 @@ def move(cid: str, step: int):
             if _same(cid, other):
                 raise Refuse("Это части одной сцены, они выходят по порядку")
             keys = pubsched.sort_keys(mine, ui._meta, ui.made_ts)
-            for a, b in ((cid, other), (other, cid)):
-                _save(a, {**ui._meta(a), "ord": list(keys[b])})
+            ids[i], ids[j] = other, cid
+            new = {**keys, cid: keys[other], other: keys[cid]}
+            if keys[cid] == keys[other]:   # одинаковые ключи: нумеруем всех с таким ключом в новом порядке
+                new.update({c: (*keys[c], n) for n, c in enumerate(c for c in ids if keys[c] == keys[cid])})
+            mates = {_series(cid), _series(other)} - {""}   # у частей сцены ключи общие — сохраняем их вместе
+            for c in ids:
+                if new[c] != keys[c] or c in (cid, other) or _series(c) in mates:
+                    _save(c, {**ui._meta(c), "ord": list(new[c])})
             return
     raise Refuse("Клипа уже нет в плане")
 
@@ -254,8 +264,11 @@ def feed_view(n: int):
 async def _drop(bot, chat, mid):
     try:
         await bot.delete_message(chat, mid)
-    except TelegramBadRequest:   # уже удалено или старше 48 часов
-        pass
+    except TelegramBadRequest:   # уже удалено или старше 48 часов: хотя бы убираем старое число и кнопки
+        try:
+            await bot.edit_message_text("Это сообщение устарело.", chat_id=chat, message_id=mid)
+        except TelegramBadRequest:
+            pass
 
 
 async def feed_once(bot, owner: int = 0):
@@ -296,11 +309,11 @@ async def feed(bot, owner):
             log.exception("ждут решения")
 
 
-async def chat_card(bot, chat: int, old: int = 0, skip: str = ""):
+async def chat_card(bot, chat: int, old: int = 0, start: str | None = None):
     """То же самое без приложения: один клип в чате, после решения на его месте следующий."""
     todo = pending()
     ids = [c for c, _ in todo]
-    at = ids.index(skip) + 1 if skip in ids else 0
+    at = len(ids) if start == "" else ids.index(start) if start in ids else 0   # "" — дошли до конца
     if old:
         await _drop(bot, chat, old)
     if at >= len(todo):
@@ -328,13 +341,17 @@ async def on_card(c, bot, parts: list):
     """Кнопки ui:card…"""
     act, cid = (parts[2], parts[3]) if len(parts) > 3 else ("", "")
     chat = c.message.chat.id
+    ids = [x for x, _ in pending()]
+    start = ([*ids, ""][ids.index(cid) + 1]) if cid in ids else None   # после решения — следующий, а не первый
     if act in ("yes", "no"):
         try:
             decide(bot, cid, act, chat)
         except Refuse as e:
             await c.answer(str(e)[:190], show_alert=True)
+            if cid in ids:   # выложить нельзя, но удалить можно — клип остаётся на месте
+                return
         else:
             await c.answer("Поставлю в очередь" if act == "yes" else "Удалю")
     else:
         await c.answer()
-    await chat_card(bot, chat, c.message.message_id if act else 0, cid if act == "next" else "")
+    await chat_card(bot, chat, c.message.message_id if act else 0, start if act else None)

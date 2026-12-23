@@ -53,8 +53,8 @@ def ensure() -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _kill_old():
-    """После аварийного выхода бота прошлый туннель мог остаться: закрываем его, а не чужую программу."""
+def kill_old():
+    """Закрывает туннель перед выходом бота и оставшийся после аварии. Проверяем имя: чужую программу не трогаем."""
     try:
         pid = int(PID.read_text())
     except (OSError, ValueError):
@@ -100,8 +100,11 @@ async def _ping(s: aiohttp.ClientSession, url: str) -> bool:
     try:
         async with s.get(f"{url}/ping") as r:
             return r.status == 204
-    except aiohttp.ClientConnectorDNSError:   # не ответил роутер, а не туннель
-        return True
+    except aiohttp.ClientConnectorDNSError:   # имя пропало у роутера или совсем? Спрашиваем напрямую
+        try:
+            return await _visible(s, url.split("//")[1])
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return True   # нет интернета на ПК — туннель сам восстановится
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return False
 
@@ -144,7 +147,7 @@ async def run(port: int, on) -> None:
     if os.name != "nt":
         STATE["why"] = "приложение работает только на домашнем ПК"
         return
-    await asyncio.to_thread(_kill_old)
+    await asyncio.to_thread(kill_old)
     while True:
         if not on():
             STATE["why"] = ""

@@ -109,12 +109,13 @@ function step(dir){
 let busy=false;
 async function pick(k){
   $('toast').hidden=true;
-  const c=clips[0];if(!c||busy||!cur)return;
+  const c=clips[0];if(!c||!cur)return;if(busy)return back(cur);
   if(k=='yes'&&c.stop){buzz('heavy');toast(c.stop);back(cur);return}
   if(k=='later'){if(clips.length<2)return toast('Это последний клип');clips.push(clips.shift());return step(0)}
-  busy=true;clips.shift();hidden.add(c.id);buzz('medium');step(k=='yes'?1:-1);
-  try{const r=await api('act',{id:c.id,do:k});done[k]++;clips.gone=(clips.gone||0)+1;if(clips.length&&$('left'))count();undo(c,k,r.hold)}
-  catch(e){hidden.delete(c.id);toast(e.message);loadClips().then(render).catch(fail)}
+  busy=true;clips.shift();hidden.add(c.id);done[k]++;buzz('medium');step(k=='yes'?1:-1);
+  try{const r=await api('act',{id:c.id,do:k});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
+    if(clips.length){if(cur)count()}else loadClips().then(()=>setTimeout(render,250)).catch(fail)}
+  catch(e){done[k]--;hidden.delete(c.id);toast(e.message);loadClips().then(render).catch(fail)}
   busy=false}
 function undo(c,k,sec){
   const u=$('undo');u.firstChild.textContent=k=='yes'?'Поставлю в очередь':'Удалю клип';u.hidden=false;clearTimeout(ut);ut=setTimeout(()=>u.hidden=true,(sec-1)*1000);

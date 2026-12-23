@@ -229,6 +229,119 @@ def test_take_off_returns_clip_to_decisions(app):
         ui.PUBLISHING["cid"] = None
 
 
+def test_new_clip_is_still_checked_before_publishing(app):
+    app.add("a", expect={"label": "x"})   # проверка идёт перед выкладкой, замечаний владелец ещё не видел
+
+    async def go():
+        cards.decide(app.bot, "a", "yes", OWNER)
+        await asyncio.sleep(0.15)
+    asyncio.run(go())
+    assert app.meta("a")["approved"] and "qa_ok" not in app.meta("a")
+
+
+def test_scene_order_survives_moves_around_it(app):
+    app.add("s1", True, made=100, series="s", part=1)
+    app.add("s2", True, made=100, series="s", part=2)
+    app.add("a", True, made=50)
+    cards.move("a", -1)
+    app.add("s3", True, made=100, series="s", part=3)
+    got = app.ids()
+    assert [c for c in got if c[0] == "s"] == ["s1", "s2", "s3"]
+    cards.move("s2", -1) if got.index("s2") - got.index("s1") > 1 else None
+    cards.take_off("s1")
+    m = app.meta("s1")
+    app.add("s1", True, **{k: v for k, v in m.items() if k not in ("title", "chan", "content", "adult", "approved")})
+    assert [c for c in app.ids() if c[0] == "s"] == ["s1", "s2", "s3"]
+
+
+def test_every_move_moves(app):
+    for c in "abc":
+        app.add(c, True, made=100)   # одинаковое время: порядок держался только на очереди
+    for c, step, want in (("c", -1, "acb"), ("c", -1, "cab"), ("a", 1, "cba"), ("c", 1, "bca")):
+        cards.move(c, step)
+        assert "".join(app.ids()) == want
+    cards.take_off("c")
+    ui._q_save(ui._q() + [["c", OWNER]])
+    before = app.ids()
+    cards.move(before[-1], -1)
+    assert app.ids() == [before[0], before[2], before[1]]
+
+
+def test_bulk_button_does_not_cancel_fresh_delete(app, monkeypatch):
+    app.add("a")
+    monkeypatch.setitem(cards.HOLD, "a", {"act": "no"})
+    put = []
+
+    async def enq(bot, cid, *a, **k):
+        put.append(cid)
+
+    async def none(*a, **k):
+        pass
+    monkeypatch.setattr(ui, "pub_enqueue", enq)
+    monkeypatch.setattr(ui, "show", none)
+    c = SimpleNamespace(data="ui:q_pub", answer=none, from_user=SimpleNamespace(id=OWNER),
+                        message=SimpleNamespace(chat=SimpleNamespace(id=OWNER), message_id=1))
+    asyncio.run(ui.on_ui(c, app.bot))
+    assert put == []
+
+
+def test_later_in_chat_goes_on_from_the_same_place(app):
+    for i, n in enumerate("abc"):
+        app.add(n)
+    ids = [c for c, _ in cards.pending()]
+
+    async def none(*a, **k):
+        pass
+
+    async def go():
+        for act, cid in (("next", ids[0]), ("yes", ids[1])):
+            await cards.on_card(SimpleNamespace(answer=none, message=SimpleNamespace(
+                chat=SimpleNamespace(id=OWNER), message_id=1)), app.bot, ["ui", "card", act, cid])
+        assert ids[2] in app.bot.sent[-1]
+        cards.undo(ids[1])
+    asyncio.run(go())
+
+
+def test_limit_is_named_in_plan(app, monkeypatch):
+    monkeypatch.setattr(ui.ytupload, "limit_until", lambda ch: time.time() + 3600 if ch == "game" else 0)
+    assert [h["chan"] for h in cards.plan()["hold"]] == ["game"]
+
+
+def test_vanished_address_counts_as_dead(monkeypatch):
+    import aiohttp
+
+    class S:
+        def get(self, *a, **k):
+            raise aiohttp.ClientConnectorDNSError(SimpleNamespace(ssl=None, host="x", port=443, is_ssl=True), OSError("x"))
+    seen = []
+
+    async def vis(s, host):
+        seen.append(host)
+        return False
+    monkeypatch.setattr(tunnel, "_visible", vis)
+    assert asyncio.run(tunnel._ping(S(), "https://a-b.trycloudflare.com")) is False and seen == ["a-b.trycloudflare.com"]
+
+
+def test_guest_without_chat_does_not_break_menu_button(monkeypatch):
+    got = []
+
+    class M:
+        async def set_chat_menu_button(self, chat_id, menu_button):
+            got.append(chat_id)
+            if chat_id == 1:
+                raise RuntimeError("chat not found")
+
+    async def stop(_):
+        if len(got) > 3 or got.count("tick") > 2:
+            raise asyncio.CancelledError
+        got.append("tick")
+    monkeypatch.setattr(webapp.cfg, "ALLOWED_USERS", [1, 2])
+    monkeypatch.setattr(webapp.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(webapp._menu(M()))
+    assert [x for x in got if x != "tick"] == [1, 2]
+
+
 def test_old_order_without_manual_moves_is_unchanged():
     m = {"a": {"camp": "x"}, "b": {}, "c": {}}
     made = {"a": 1, "b": 2, "c": 3}
@@ -275,7 +388,7 @@ def test_without_tunnel_clips_are_decided_in_chat(app):
     async def go():
         await cards.chat_card(app.bot, OWNER)
         assert "Осталось: 2" in app.bot.sent[-1]
-        await cards.chat_card(app.bot, OWNER, 1, cards.pending()[0][0])
+        await cards.chat_card(app.bot, OWNER, 1, cards.pending()[1][0])
         assert "Осталось: 1" in app.bot.sent[-1] and app.bot.gone == [1]
     asyncio.run(go())
     assert cards.app_btn() is None

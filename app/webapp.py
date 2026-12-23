@@ -20,7 +20,7 @@ from . import config as cfg
 log = logging.getLogger(__name__)
 PAGE = Path(__file__).parent / "web" / "index.html"
 INIT_TTL = 86400         # подпись Telegram старше суток не принимаем
-LINK_TTL = 900           # ссылка на видео живёт 15 минут
+LINK_TTL = 900           # ссылка на видео живёт от 15 до 30 минут
 KEY = secrets.token_bytes(32)   # подпись ссылок на видео; новая при каждом запуске
 CID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 KINDS = {"mp4": "video/mp4", "jpg": "image/jpeg"}
@@ -48,7 +48,7 @@ def _sig(name: str, exp: int) -> str:
 
 
 def link(name: str) -> str:
-    exp = int(time.time()) + LINK_TTL
+    exp = (int(time.time()) // LINK_TTL + 2) * LINK_TTL   # 15–30 минут; ссылка не меняется — телефон не качает заново
     return f"/f/{name}?e={exp}&s={_sig(name, exp)}"
 
 
@@ -69,7 +69,8 @@ async def guard(req: web.Request, handler):
         log.exception("мини-приложение")
         res = web.Response(status=500)
     if not res.prepared:
-        res.headers.update(HEAD)
+        for k, v in HEAD.items():
+            res.headers.setdefault(k, v)
     return res
 
 
@@ -93,12 +94,14 @@ def make_app(bot, token: str) -> web.Application:
 
     async def cards_get(req):
         who(req)
-        todo = cards.pending()
-        return web.json_response({"left": len(todo), "clips": [_links(cards.info(c, m), True) for c, m in todo[:60]]})
+        def read():
+            todo = cards.pending()
+            return {"left": len(todo), "clips": [_links(cards.info(c, m), True) for c, m in todo[:60]]}
+        return web.json_response(await asyncio.to_thread(read))   # читает файлы всей очереди
 
     async def plan_get(req):
         who(req)
-        p = cards.plan()
+        p = await asyncio.to_thread(cards.plan)
         return web.json_response({**p, "items": [_links(x) for x in p["items"]]})
 
     async def act(req):
@@ -147,16 +150,16 @@ def make_app(bot, token: str) -> web.Application:
 
 async def _menu(bot):
     """Кнопка у поля ввода всегда ведёт на текущий адрес; приложения нет — обычное меню команд."""
-    seen = None
+    seen, retry = {}, {}
     while True:
         url = tunnel.STATE["url"]
-        if url != seen:
+        for u in [u for u in cfg.ALLOWED_USERS if seen.get(u) != url and time.time() > retry.get(u, 0)]:
             btn = MenuButtonWebApp(text="Клипы", web_app=WebAppInfo(url=url + "/")) if url else MenuButtonDefault()
             try:
-                for u in cfg.ALLOWED_USERS:
-                    await bot.set_chat_menu_button(chat_id=u, menu_button=btn)
-                seen = url
-            except Exception as e:
+                await bot.set_chat_menu_button(chat_id=u, menu_button=btn)
+                seen[u] = url
+            except Exception as e:   # например, гость ещё не писал боту: остальным это не мешает
+                retry[u] = time.time() + 600
                 log.warning("кнопка меню: %s", e)
         await asyncio.sleep(5)
 

@@ -129,6 +129,9 @@ def sort_keys(items: list, meta_of, made_of) -> dict:
     for c, m in metas.items():
         t = group[m["series"]] if m.get("series") else made[c]
         out[c] = tuple(m.get("ord") or (0 if m.get("camp") else 1, -t, m.get("series") or "", m.get("part", 0)))
+    for s in group:   # места сцены раздаём её частям по порядку: вторая часть никогда не выйдет раньше первой
+        ids = sorted((c for c, m in metas.items() if m.get("series") == s), key=lambda c: (metas[c].get("part", 0), out[c]))
+        out.update(zip(ids, sorted(out[c] for c in ids)))
     return out
 
 

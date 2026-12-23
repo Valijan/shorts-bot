@@ -1275,6 +1275,7 @@ async def do_update(m: Message):
             PLANNED["exit"] = True
             jobs_sync()
         finally:
+            tunnel.kill_old()
             os._exit(0)
 
 
@@ -5249,6 +5250,7 @@ async def heartbeat(beat: Path, bot: Bot):
                                        + (" Продолжу это видео сам." if job.get("type") == "new" else "")), 30)
             except Exception:
                 pass
+            tunnel.kill_old()
             os._exit(6)
         await asyncio.sleep(20)
 
@@ -5264,7 +5266,7 @@ def clean_leftovers():
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
 ui.B = sys.modules[__name__]
-from . import cards, webapp  # noqa: E402
+from . import cards, tunnel, webapp  # noqa: E402
 
 
 async def main():

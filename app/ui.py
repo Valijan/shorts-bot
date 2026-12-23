@@ -2002,6 +2002,8 @@ def queue_view():
     keep = _gint("q_keep", 30)
     if sched_mode() == "waves" and any(len(chan_queue(ch)) > keep for ch in B.CHAN_ICON):
         rows.append([Btn(text=f"🧹 Оставить {keep} свежих", callback_data="ui:q_keep")])
+    if (n := len(cards.pending())):
+        rows.append([Btn(text=f"👀 Решать по одному ({n})", callback_data="ui:card")])
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
     if (n := sum(1 for x in rc if x[2] == "ask")):
@@ -2277,7 +2279,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             pass
         return
     elif act in ("q_pub", "q_ask"):
-        todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")]
+        todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")
+                and cid not in cards.HOLD]   # только что решён в приложении
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
