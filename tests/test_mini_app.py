@@ -11,7 +11,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from app import bot as B
-from app import cards, panel, pubsched, tunnel, ui, webapp
+from app import cards, panel, pubsched, tunnel, ui, verdict, webapp
 
 TOKEN, OWNER = "1:test", 7
 
@@ -56,6 +56,9 @@ def app(monkeypatch, tmp_path):
     for n in ("PUBQ", "RETRYQ", "SCHED_NEXT", "BROKEN"):
         monkeypatch.setattr(ui, n, tmp_path / n)
     monkeypatch.setattr(cards, "FEED", tmp_path / "feed.json")
+    monkeypatch.setattr(verdict, "FILMS", tmp_path / "films.json")
+    monkeypatch.setattr(B, "get_settings", lambda uid: dict(B.DEFAULTS))
+    monkeypatch.setattr(B, "get_camps", lambda uid: {})
     monkeypatch.setattr(cards, "HOLD", {})
     monkeypatch.setattr(cards, "DIRTY", {})
     monkeypatch.setattr(cards, "HOLD_S", 0.05)
@@ -141,12 +144,15 @@ def test_delete_can_be_undone_then_happens(app):
 
 
 def test_yes_puts_in_queue_and_accepts_notes(app):
-    app.add("a", qa=["тихо"], rights="claim")
+    app.add("a", qa=["тихо"], rights="claim", expect={"content": "mlbb"})
+    exp = ui.qa_need(app.meta("a"))
+    app.add("a", qa=["тихо"], rights="claim", expect={"content": "mlbb"}, pre=verdict.pack(exp, {"ok": True, "ai": True}))
 
     async def go():
-        cards.decide(app.bot, "a", "yes", OWNER)
+        key = verdict.of("a", app.meta("a"))["key"]
+        cards.decide(app.bot, "a", "yes", OWNER, key)
         with pytest.raises(cards.Refuse):
-            cards.decide(app.bot, "a", "yes", OWNER)
+            cards.decide(app.bot, "a", "yes", OWNER, key)
         await asyncio.sleep(0.15)
     asyncio.run(go())
     m = app.meta("a")
@@ -360,10 +366,10 @@ def test_one_message_instead_of_a_pile(app):
         B.STATE["job"] = None
         await cards.feed_once(app.bot)
         await cards.feed_once(app.bot)
-        assert app.bot.sent == ["🎬 <b>Ждут решения: 3</b>"] and not app.bot.edits
+        assert app.bot.sent == ["🎬 <b>Ждут решения: 3</b>\n⚪ 3"] and not app.bot.edits
         (app.out / "a.json").unlink()
         await cards.feed_once(app.bot)
-        assert app.bot.edits == ["🎬 <b>Ждут решения: 2</b>"]
+        assert app.bot.edits == ["🎬 <b>Ждут решения: 2</b>\n⚪ 2"]
         app.add("d")
         cards.new_clip(OWNER)
         await cards.feed_once(app.bot)

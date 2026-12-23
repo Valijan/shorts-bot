@@ -15,6 +15,7 @@ import os
 import shutil
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -555,8 +556,7 @@ async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
 def _legacy_drop(cids: list[str]):
     _q_save([x for x in _q() if x[0] not in cids])
     for c in cids:
-        for ext in ("mp4", "json", "jpg"):
-            (B.OUTBOX / f"{c}.{ext}").unlink(missing_ok=True)
+        drop_files(c)
 
 
 def legacy_groups(metas: dict) -> tuple[dict, list]:
@@ -812,11 +812,34 @@ def _hold_ban(mf: Path, meta: dict, ban: str):
     mf.write_text(json.dumps(meta, ensure_ascii=False))
 
 
-def allow(cid: str):
-    """Владелец посмотрел и решил выложить: замечания проверки больше не держат клип."""
+def drop_files(cid: str):
+    """Удалить клип. Windows не отдаёт файл, пока его читает проверка или докачивает телефон, — тогда
+    дожидаемся в фоне: без данных (json) клипа для бота уже нет."""
+    (B.OUTBOX / f"{cid}.json").unlink(missing_ok=True)
+
+    def rest(tries: int) -> bool:
+        for n in range(tries):
+            try:
+                for ext in ("mp4", "jpg"):
+                    (B.OUTBOX / f"{cid}.{ext}").unlink(missing_ok=True)
+                return True
+            except OSError:
+                if n + 1 < tries:
+                    time.sleep(2)
+        if tries > 1:
+            log.warning("не удалил клип %s: файл занят", cid)
+        return False
+    if not rest(1):
+        threading.Thread(target=rest, args=(60,), daemon=True).start()
+
+
+def allow(cid: str, qa: bool = True):
+    """Владелец посмотрел и решил выложить: замечания больше не держат клип. qa=False — он видел только
+    претензию правообладателя, а проверка качества ещё не закончена."""
     mf = B.OUTBOX / f"{cid}.json"
     meta = store.read_json(mf, {}) or {}
-    meta["qa_ok"] = True
+    if qa:
+        meta["qa_ok"] = True
     if meta.get("rights") == "claim":   # блокировку пропустить нельзя
         meta.pop("rights")
         meta["rights_ok"] = True
@@ -834,6 +857,36 @@ def hold_banned() -> int:
     if held:   # только из очереди: сами файлы остаются
         _q_save([x for x in _q() if x[0] not in held])
     return len(held)
+
+
+def _dress(meta: dict) -> tuple[str, list]:
+    """Дописывает в название и описание клипа теги его кампании. Возвращает (теги, чего не хватало)."""
+    # кампании того, кто нарезал клип; у старых клипов uid нет — как раньше, владелец
+    main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
+    owner = meta.get("uid") or main
+    camp = B.get_camps(owner).get(meta["camp"], {}) if owner else {}
+    if not (camp.get("tags") or "").strip() and main and owner != main:   # нет кампании или тегов — у владельца
+        camp = B.get_camps(main).get(meta["camp"], {})
+    tags = camp.get("tags", "")
+    miss = B.camp_check(meta, {"camp_tags": tags})
+    if any("описании" in x for x in miss):
+        meta["desc"] = (meta.get("desc", "").rstrip() + "\n" + tags).strip()
+    if any("названии" in x for x in miss):
+        meta["title"], _ = B.camp_dress(meta["title"], meta.get("desc", ""),
+                                        {"camp_id": meta["camp"], "camp_tags": tags, "camp_req": {}})
+    return tags, miss
+
+
+def qa_need(meta: dict) -> dict | None:
+    """Требования, по которым клип проверят перед выкладкой: с текущими тегами стримера. None — неизвестны."""
+    m = dict(meta)
+    exp = m.get("expect") or (_legacy_expect(m) if m.get("content") else None)
+    if not exp:
+        return None
+    exp = dict(exp)
+    if m.get("camp"):   # теги — текущие у стримера (их могли поменять после нарезки)
+        exp["tags"] = _dress(m)[0]
+    return {**exp, "title": m.get("title", ""), "desc": m.get("desc", "")}
 
 
 async def _publish(bot: Bot, cid: str, chat: int):
@@ -854,20 +907,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
     if meta.get("rights") and not meta.get("rights_ok"):   # уже проверяли: не загружаем второй раз, ждём решения
         return await _rights_stop(bot, chat, cid, meta, mf, {"rights": meta["rights"], "again": True})
     if meta.get("camp"):   # условия кампании стримера: без обязательных тегов просмотры не засчитают
-        # кампании того, кто нарезал клип; у старых клипов uid нет — как раньше, владелец
-        main = next(iter(cfg.ALLOWED_USERS), 0) or B.get_global().get("auto_chat", 0)
-        owner = meta.get("uid") or main
-        camp = B.get_camps(owner).get(meta["camp"], {}) if owner else {}
-        if not (camp.get("tags") or "").strip() and main and owner != main:   # нет кампании или тегов — у владельца
-            camp = B.get_camps(main).get(meta["camp"], {})
-        tags = camp.get("tags", "")
-        miss = B.camp_check(meta, {"camp_tags": tags})
+        _, miss = _dress(meta)
         if miss:
-            if any("описании" in x for x in miss):
-                meta["desc"] = (meta.get("desc", "").rstrip() + "\n" + tags).strip()
-            if any("названии" in x for x in miss):
-                meta["title"], _ = B.camp_dress(meta["title"], meta.get("desc", ""),
-                                                {"camp_id": meta["camp"], "camp_tags": tags, "camp_req": {}})
             mf.write_text(json.dumps(meta, ensure_ascii=False))
             log.info("кампания %s: дописал в описание %s", meta["camp"], ", ".join(miss))
     # у фильмов свои площадки и свои аккаунты TikTok/Instagram (отдельный профиль браузера) — ниши не смешиваются
@@ -891,10 +932,10 @@ async def _publish(bot: Bot, cid: str, chat: int):
         meta.update(expect=_legacy_expect(meta), legacy=True)
     if meta.get("expect") and not meta.get("qa_ok") and not meta.get("done"):
         # проверка по требованиям перед выкладкой: надпись стримера/канала на видео, теги, длина, монтаж
-        exp = {**meta["expect"], "title": meta["title"], "desc": meta.get("desc", "")}
-        if meta.get("camp"):   # теги — текущие у стримера (их могли поменять после нарезки)
-            exp["tags"] = tags
-        qr = await asyncio.to_thread(qa.check, f, exp)
+        exp = qa_need(meta)
+        if not (qr := verdict.ready(meta, exp)):   # проверили заранее, требования те же — второй раз не нужно
+            qr = await asyncio.to_thread(qa.check, f, exp)
+            meta["pre"] = verdict.pack(exp, qr)
         if meta.get("legacy") and qr["ok"] and not qr.get("ai"):
             # надпись старого клипа не прочитана (ИИ недоступен) — вслепую не выпускаем: в общую пачку,
             # там можно выложить как есть (по кругу в очередь не возвращаем — иначе крутится вечно)
@@ -928,6 +969,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
                     log.warning("qa msg fallback: %s", e2)
             return
         meta["qa_ok"] = True
+        meta.pop("qa", None)   # прошлые замечания больше не верны
         if not qr.get("ai"):
             meta["qa_note"] = "надписи на видео не проверены — ИИ недоступен"
         mf.write_text(json.dumps(meta, ensure_ascii=False))
@@ -1013,6 +1055,8 @@ async def _publish(bot: Bot, cid: str, chat: int):
         _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0)
         if res.get("thumb_off"):
             await _thumb_off(bot, chat, chan, res)
+        if p == "yt" and res.get("rights_seen"):
+            verdict.note_rights(cid, meta, res["rights_seen"])
         if p == "yt" and res.get("rights"):   # YouTube сам нашёл чужое до публикации — клип не вышел, канал цел
             return await _rights_stop(bot, chat, cid, meta, mf, res)
         if p == "yt" and res.get("ok"):
@@ -1895,13 +1939,9 @@ def ready_clips() -> list[tuple[str, dict, str]]:
     всё, что ещё не вышло."""
     sched, busy = {c for c, _ in _q()}, _busy_cids()
     retry = {x[0]: x[2] for x in _retry_load()}
-    out, files = [], []
-    for mf in B.OUTBOX.glob("*.json") if B.OUTBOX.exists() else []:
-        try:
-            files.append((mf.stat().st_mtime, mf))
-        except OSError:   # клип вышел и удалён, пока читали папку
-            continue
-    for ts, mf in sorted(files):
+    out = []
+    # по времени нарезки, а не записи json: его переписывает и фоновая проверка
+    for ts, mf in sorted((made_ts(mf.stem), mf) for mf in B.OUTBOX.glob("*.json")) if B.OUTBOX.exists() else []:
         cid = mf.stem
         if not (B.OUTBOX / f"{cid}.mp4").exists():
             continue
@@ -2530,4 +2570,4 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     await c.answer()
 
 
-from . import cards  # noqa: E402  (в конце: cards использует функции этого файла)
+from . import cards, verdict  # noqa: E402  (в конце: cards использует функции этого файла)

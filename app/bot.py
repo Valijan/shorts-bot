@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -3258,6 +3258,14 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         allow = [plats[p] for p in (eff.get("camp_req") or {}).get("platforms", []) if p in plats]
         if allow:
             meta["only"] = allow
+    if A.get("film_risk") and content == "movie":   # для оценки клипа до решения (verdict.py)
+        meta["risk"] = A["film_risk"]
+    beep = eff.get("censor", "off")
+    if chk.get("heavy") and (beep == "off" or beep == "games" and content == "movie"):
+        meta["swear"] = chk["heavy"]
+    ap = r.get("applied") or {}
+    if ap.get("music") or ap.get("track"):   # под клипом или в эдите про героя
+        meta["music"] = True
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
     if st is not None:   # что должно и чего не должно быть на видео — для проверки перед выкладкой (qa)
@@ -3361,8 +3369,7 @@ def forget_old(rep: dict):
     if olds:
         ui._q_save([x for x in ui._q() if x[0] not in olds])
         for o in olds:
-            for ext in ("mp4", "json", "jpg"):
-                (OUTBOX / f"{o}.{ext}").unlink(missing_ok=True)
+            ui.drop_files(o)
 
 
 async def delete_old_video(bot: Bot, chat: int, rep: dict):
@@ -3525,8 +3532,7 @@ async def on_ytup(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ytno:"))
 async def on_ytno(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    for ext in ("mp4", "json", "jpg"):
-        (OUTBOX / f"{cid}.{ext}").unlink(missing_ok=True)
+    ui.drop_files(cid)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
@@ -4815,6 +4821,8 @@ async def worker(bot: Bot):
                         and pipeline._with_detected(st, A).get("content") == "movie"):
                     title = A.get("src_title") or pipeline.film_name(A) or job.get("file_name") or job.get("label", "")
                     v = await asyncio.to_thread(rights.check, title)
+                    if v["level"] in ("high", "medium"):
+                        job["film_risk"] = v["level"]   # переживёт перезапуск посреди фильма
                     if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
                         key = rights_hold(job)
                         await bot.send_message(chat, rights.text(v) + "\n\n⏸ Не режу, чтобы канал не ловил блокировки. "
@@ -4825,6 +4833,7 @@ async def worker(bot: Bot):
                         continue
                     if v["level"] != "notfilm":
                         await note(rights.text(v))
+                A["film_risk"] = job.get("film_risk", "")
                 if test:
                     clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
                     if not clips:
@@ -5266,7 +5275,7 @@ def clean_leftovers():
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
 ui.B = sys.modules[__name__]
-from . import cards, tunnel, webapp  # noqa: E402
+from . import cards, tunnel, verdict, webapp  # noqa: E402
 
 
 async def main():
@@ -5329,6 +5338,7 @@ async def main():
     asyncio.create_task(ui.autopilot(bot))
     asyncio.create_task(ui.live_home(bot))
     asyncio.create_task(webapp.start(bot, cfg.BOT_TOKEN))
+    asyncio.create_task(verdict.loop())
     asyncio.create_task(cards.feed(bot, lambda: next(iter(cfg.ALLOWED_USERS), 0)))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats

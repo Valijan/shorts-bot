@@ -1299,6 +1299,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 if step == 2:   # шаг «Проверка»: YouTube ищет чужой контент ещё до публикации
                     _wait_uploaded(page)
                     found = _wait_checks(page, shot_dir / f"checks_{chan}.png", title)
+                    res["rights_seen"] = found   # бот запомнит ответ для других клипов этого фильма
                     if found == "block" or found == "claim" and not rights_ok:
                         res["rights"] = found
                         raise RuntimeError("YouTube до публикации нашёл чужой контент")

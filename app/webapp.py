@@ -115,7 +115,7 @@ def make_app(bot, token: str) -> web.Application:
             raise web.HTTPBadRequest()
         try:
             if do in ("yes", "no"):
-                cards.decide(bot, cid, do, uid)
+                cards.decide(bot, cid, do, uid, str(d.get("key") or ""))
             elif do == "undo":
                 cards.undo(cid)
             elif do in ("up", "down"):

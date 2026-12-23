@@ -52,44 +52,49 @@ def check(path: Path, expect: dict) -> dict:
     """expect: content (mlbb/pubg/movie…), label (что должно быть написано), forbid (чего быть не должно),
     tags (теги стримера), title, desc. → {"ok", "problems": [...], "labels": [...], "shot": bytes|None}."""
     probs: list[str] = []
+    codes: list[str] = []   # что за замечание — рядом с текстом, для оценки клипа
+
+    def add(code: str, text: str):
+        codes.append(code)
+        probs.append(text)
     try:
         info = media.probe(path)
     except Exception as e:
-        return {"ok": False, "problems": [f"файл не читается: {e}"], "labels": [], "shot": None}
+        return {"ok": False, "problems": [f"файл не читается: {e}"], "labels": [], "shot": None, "codes": ["file"]}
     dur = float(info.get("duration") or 0)
     game = expect.get("content") in ("mlbb", "pubg")
     if game and dur < GAME_MIN - 0.3:
-        probs.append(f"короче 15 с ({dur:.0f} с) — стримеры такие не засчитывают")
+        add("short", f"короче 15 с ({dur:.0f} с) — стримеры такие не засчитывают")
     if not info.get("audio"):
-        probs.append("нет звука")
+        add("mute", "нет звука")
     elif (mute := media.silence(path)) > max(media.MUTE_MAX, dur * 0.15):
-        probs.append(f"{mute:.0f} с из {dur:.0f} без звука")
+        add("mute", f"{mute:.0f} с из {dur:.0f} без звука")
     imgs = frames(path, dur)
     if imgs and _dark(imgs):
-        probs.append("чёрный экран")
+        add("dark", "чёрный экран")
     for t in (expect.get("tags") or "").split():
         if t and not earn._has(t, expect.get("title", "")):
-            probs.append(f"нет тега {t} в названии")
+            add("tag", f"нет тега {t} в названии")
     seen = ai.read_frames(imgs) if imgs else {}
     labels = seen.get("labels", [])
     if seen:
         if expect.get("label") and not has_label(expect["label"], labels):
-            probs.append(f"на видео не видно «{expect['label']}»"
-                         + (f" (написано: {', '.join(labels)[:80]})" if labels else " (надписей нет)"))
+            add("label", f"на видео не видно «{expect['label']}»"
+                + (f" (написано: {', '.join(labels)[:80]})" if labels else " (надписей нет)"))
         for bad in expect.get("forbid") or []:
             if bad and has_label(bad, labels):
-                probs.append(f"на видео чужая надпись «{bad}»")
+                add("forbid", f"на видео чужая надпись «{bad}»")
         kind = seen.get("kind")
         if game and kind == "film":
-            probs.append("похоже на фильм, а нарезано как игра")
+            add("kind", "похоже на фильм, а нарезано как игра")
         if expect.get("content") == "movie" and kind == "game":
-            probs.append("похоже на игру, а нарезано как фильм")
+            add("kind", "похоже на игру, а нарезано как фильм")
         # свободный текст ИИ («проблем нет», «лицо под субтитрами») не повод держать ролик — только
         # подсказка к уже найденным замечаниям
         note = (seen.get("notes") or "").strip()
         if probs and note and not re.fullmatch(r"(?i)[\s.\-—]*(нет|ok|ок|пусто|норм\w*|проблем нет|всё хорошо)?[\s.]*", note):
-            probs.append("ИИ заметил: " + note)
-    return {"ok": not probs, "problems": probs, "labels": labels, "ai": bool(seen),
+            add("note", "ИИ заметил: " + note)
+    return {"ok": not probs, "problems": probs, "codes": codes, "labels": labels, "ai": bool(seen),
             "shot": imgs[len(imgs) // 2] if imgs else None}
 
 
