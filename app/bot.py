@@ -2478,7 +2478,7 @@ async def _livetest(bot: Bot, chat: int, tags: str):
         await bot.send_message(chat, f"❌ Живая проверка упала: {html.escape(str(e)[:300])}")
     finally:
         LIVETEST["on"] = False
-    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt") and ui.allowed(k, "game")]
     if keys:
         names = ", ".join({"ig": "Instagram", "tt": "TikTok"}[k] for k in keys)
         await bot.send_message(
@@ -2502,7 +2502,11 @@ async def on_livetest(c: CallbackQuery, bot: Bot):
         pass
     if not start:
         return
-    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt") and ui.allowed(k, "game")]
+    if not keys:   # кнопка из старого сообщения: для игр остался только Instagram
+        LIVETEST["on"] = False
+        await c.message.answer(ui.NO_GAME_IG + ".")
+        return
     try:
         status = await c.message.answer("🧪 Загружаю тест в соцсети…")
         steps, shots, d = await asyncio.to_thread(livetest.run_social, keys,
@@ -3442,6 +3446,40 @@ async def delete_old_video(bot: Bot, chat: int, rep: dict):
                                f"Удали вручную в Studio: https://youtube.com/shorts/{vid}")
 
 
+def recut_range(meta: dict) -> list | None:
+    """Время куска в исходнике из ключа клипа; None — не сохранилось."""
+    km = re.search(r"\|(\d+)\|(\d+)$", meta.get("key") or "")
+    return [float(km.group(1)), float(km.group(2))] if km and int(km.group(2)) > int(km.group(1)) else None
+
+
+def out_vid(meta: dict) -> str:
+    """Ролик на YouTube, которым этот клип уже вышел; пусто — не выходил."""
+    was = (store.read_json(PUB_KEYS, {}) or {}).get(meta.get("key") or "") or {}
+    return _yt_id(meta.get("yt_url", "")) or _yt_id(was.get("url", ""))
+
+
+def recut_over(meta: dict, kind: str) -> dict:
+    """Настройки перерезки клипа: тот же кусок, новый клип займёт место старого."""
+    over, key = {"content": kind, "content_lock": 1}, meta.get("key") or ""
+    if span := recut_range(meta):   # только этот кусок, а не всё видео заново
+        over.update(ranges=[span], clips=1, pick="best")
+    # клип сам мог быть перерезкой ещё не удалённого ролика: тогда новый заменит и тот ролик
+    vid = out_vid(meta) or (meta.get("replace") or {}).get("vid") or ""
+    if vid or key:
+        over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
+        # в эти соцсети клип уже ушёл — новый туда второй раз не пойдёт
+        if skip := sorted({p for p in (meta.get("skip") or []) + (meta.get("done") or []) if p != "yt"}):
+            over["_replace"]["skip"] = skip
+    return over
+
+
+def recutting(meta: dict) -> bool:
+    """Перерезка этого клипа ждёт очереди нарезки или идёт сейчас. Новый клип с тем же ключом — уже замена."""
+    key = meta.get("key")
+    return bool(key) and any(not j.get("_replaced") and ((j.get("over") or {}).get("_replace") or {}).get("key") == key
+                             for j in [*queue._queue, STATE.get("job") or {}])
+
+
 @router.callback_query(F.data.startswith("recut:"))
 async def on_recut(c: CallbackQuery):
     parts = c.data.split(":")
@@ -3470,16 +3508,10 @@ async def on_recut(c: CallbackQuery):
         if c.message.text:   # наше меню «как перерезать» — правим его
             return await c.message.edit_text("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
         return await c.message.answer("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
-    over = {"content": kind, "content_lock": 1}
+    over = recut_over(meta, kind)
     if kind in pipeline.GAMES:
         over["camp_force"] = arg if arg in camps else "-"
-    key = meta.get("key") or ""
-    km = re.search(r"\|(\d+)\|(\d+)$", key)
-    if km and int(km.group(2)) > int(km.group(1)):   # только этот кусок, а не всё видео заново
-        over.update(ranges=[[float(km.group(1)), float(km.group(2))]], clips=1, pick="best")
-    vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
-    if vid or key:
-        over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
+    vid = (over.get("_replace") or {}).get("vid")
     who = ("как фильм" if kind == "movie" else "как игру" +
            (f" ({camps[arg]['name']})" if arg in camps else " (без стримера)"))
     await queue_recut(c.bot, c.message.chat.id, uid, meta, over, who + (" — старый ролик удалю с канала" if vid else ""))
@@ -3572,12 +3604,14 @@ async def yt_status_lines() -> list[str]:
 @router.callback_query(F.data.startswith("ytup:"))
 async def on_ytup(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
+    stop = ui.nowhere(store.read_json(OUTBOX / f"{cid}.json", {}) or {})
+    if not stop:
+        await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass
-    await c.answer("В очереди на YouTube")
+    await c.answer(ui.NO_GAME_IG if stop else "В очереди на YouTube", show_alert=stop)
 
 
 @router.callback_query(F.data.startswith("ytno:"))
@@ -4724,14 +4758,17 @@ async def worker(bot: Bot):
                 cap += "\n" + pp
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
-            if rep and rep.get("vid") and job.get("_replaced") is True:
+            if rep and (rep.get("vid") or rep.get("skip")) and job.get("_replaced") is True:
                 job["_replaced"] = "done"
                 if yt:   # старый ролик удалим, когда новый выйдет на YouTube (ui.publish), не раньше
                     mf = OUTBOX / f"{yt['id']}.json"
                     meta = store.read_json(mf, {}) or {}
-                    meta["replace"] = rep
+                    if rep.get("vid"):
+                        meta["replace"] = rep
+                    if rep.get("skip"):
+                        meta["skip"] = rep["skip"]
                     mf.write_text(json.dumps(meta, ensure_ascii=False))
-                else:
+                elif rep.get("vid"):
                     await bot.send_message(chat, "ℹ️ Публикация выключена — старый ролик на канале не трогаю. "
                                                  f"Удалить вручную: https://youtube.com/shorts/{rep['vid']}")
             kb = None
@@ -4776,7 +4813,8 @@ async def worker(bot: Bot):
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
-                await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
+                camp = st.get("camp_id") if r.get("content") in pipeline.GAMES else ""
+                await asyncio.to_thread(digest.archive, r, adult, camp or "", st.get("_uid") or 0)   # для подборки (/digest)
             if yt and not yt["block"] and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
                 await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
 

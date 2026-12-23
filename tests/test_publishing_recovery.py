@@ -53,10 +53,17 @@ def box(monkeypatch, tmp_path):
     monkeypatch.setattr(ui.srccache, "save_recut", lambda *a: None)
     monkeypatch.setattr(ui, "PUBLISHING", {"cid": None})
     monkeypatch.setattr(ui, "DISPATCHED", {})
+    chan = {"game": "🎮 Игры"}
+
+    def kino():
+        """Тот же ящик, но киноканал: Instagram есть только у него."""
+        chan.clear()
+        chan["kino"] = "🎥 Кино"
+        glob["kino_day"] = "0"
     monkeypatch.setattr(ui, "B", SimpleNamespace(
-        OUTBOX=tmp_path, YTQ=Q(), get_global=lambda: glob, yt_chan=lambda c: "game", meta_chan=lambda m: "game",
-        CHAN_ICON={"game": "🎮 Игры"}, note_published=lambda *a: None))
-    return SimpleNamespace(q=q, put=put, sent=sent, glob=glob, add=add, bot=Bot(), dir=tmp_path)
+        OUTBOX=tmp_path, YTQ=Q(), get_global=lambda: glob, yt_chan=lambda c: next(iter(chan)),
+        meta_chan=lambda m: next(iter(chan)), CHAN_ICON=chan, note_published=lambda *a: None, recutting=lambda m: False))
+    return SimpleNamespace(q=q, put=put, sent=sent, glob=glob, add=add, bot=Bot(), dir=tmp_path, kino=kino)
 
 
 def _break(hours_ago, n=0, key="ig.game"):
@@ -64,6 +71,7 @@ def _break(hours_ago, n=0, key="ig.game"):
 
 
 def test_instagram_only_clip_has_its_own_slot(box):
+    box.kino()
     box.add("ig1", IG)
     box.add("yt1")
     asyncio.run(ui._dispatch())
@@ -71,24 +79,26 @@ def test_instagram_only_clip_has_its_own_slot(box):
     asyncio.run(ui._dispatch())
     assert box.put == ["yt1", "ig1"]
     st = ui._next_load()
-    assert st["game"]["sent"] == 1 and st["game_side"]["sent"] == 1
+    assert st["kino"]["sent"] == 1 and st["kino_side"]["sent"] == 1
 
 
 def test_waits_while_instagram_is_off_then_probes(box):
+    box.kino()
     box.add("ig1", IG)
-    _break(1)
+    _break(1, key="ig.kino")
     asyncio.run(ui._dispatch())
     assert not box.put and len(box.q) == 1
-    _break(4)
+    _break(4, key="ig.kino")
     asyncio.run(ui._dispatch())
     assert box.put == ["ig1"]
 
 
 def test_now_mode_keeps_waiting_clip(box):
+    box.kino()
     box.glob["sched"] = "now"
     box.add("ig1", IG)
     box.add("yt1")
-    _break(1)
+    _break(1, key="ig.kino")
     asyncio.run(ui._dispatch())
     assert box.put == ["yt1"] and box.q == [["ig1", 1]]
 
@@ -124,32 +134,36 @@ def _publish(box, monkeypatch, cid, ig_ok, unsure=False):
 
 
 def test_instagram_only_never_goes_to_youtube(box, monkeypatch):
+    box.kino()
     box.add("r1", {"only": ["ig"]})
-    _break(1)
+    _break(1, key="ig.kino")
     assert _publish(box, monkeypatch, "r1", True) == []
     assert box.q == [["r1", 1]] and (box.dir / "r1.mp4").exists()
 
 
 def test_failed_probe_keeps_clip(box, monkeypatch):
+    box.kino()
     box.add("r1", {"only": ["ig"]})
-    _break(4)
+    _break(4, key="ig.kino")
     assert _publish(box, monkeypatch, "r1", False) == ["ig"]
     assert box.q == [["r1", 1]] and (box.dir / "r1.mp4").exists()
-    assert ui.broken()["ig.game"]["n"] == 1 and not ui.plat_ready("ig", "game")
+    assert ui.broken()["ig.kino"]["n"] == 1 and not ui.plat_ready("ig", "kino")
 
 
 def test_successful_probe_turns_instagram_on(box, monkeypatch):
-    box.glob["platforms"] = ["yt", "ig"]
+    box.kino()
+    box.glob["platforms_kino"] = ["yt", "ig"]
     box.add("c1")
-    _break(4)
+    _break(4, key="ig.kino")
     assert _publish(box, monkeypatch, "c1", True) == ["yt", "ig"]
     assert not ui.broken() and "снова работает" in box.sent[-1]
 
 
 def test_broken_instagram_does_not_stop_youtube(box, monkeypatch):
-    box.glob["platforms"] = ["yt", "ig"]
+    box.kino()
+    box.glob["platforms_kino"] = ["yt", "ig"]
     box.add("c1")
-    _break(1)
+    _break(1, key="ig.kino")
     assert _publish(box, monkeypatch, "c1", True) == ["yt"]
     m = json.loads((box.dir / "c1.json").read_text())   # YouTube вышел, Instagram клип подождёт в очереди
     assert m["only"] == ["ig"] and [x[0] for x in box.q] == ["c1"]
@@ -157,11 +171,12 @@ def test_broken_instagram_does_not_stop_youtube(box, monkeypatch):
 
 def test_unconfirmed_post_is_never_repeated(box, monkeypatch):
     """«Поделиться» нажато, подтверждения нет: клип мог выйти — в очередь он не возвращается."""
+    box.kino()
     box.add("r1", {"only": ["ig"]})
     box.q.clear()   # _dispatch вынимает клип из очереди до выкладки
     assert _publish(box, monkeypatch, "r1", False, unsure=True) == ["ig"]
     assert box.q == [] and not (box.dir / "r1.mp4").exists()
-    assert "проверь профиль" in box.sent[-1] and not ui.plat_ready("ig", "game")
+    assert "проверь профиль" in box.sent[-1] and not ui.plat_ready("ig", "kino")
 
 
 def test_error_after_share_is_unconfirmed(monkeypatch):
@@ -228,10 +243,11 @@ def test_accounts_break_separately(box):
 
 
 def test_now_mode_probes_with_one_clip_and_quietly(box):
+    box.kino()
     box.glob["sched"] = "now"
     for i in range(4):
         box.add(f"ig{i}", IG)
-    _break(4)
+    _break(4, key="ig.kino")
     asyncio.run(ui._dispatch())
     assert box.put == ["ig0"] and len(box.q) == 3 and not box.sent
     ui.PUBLISHING["cid"] = "ig0"   # проба ещё идёт
@@ -240,6 +256,7 @@ def test_now_mode_probes_with_one_clip_and_quietly(box):
 
 
 def test_side_clips_per_wave_and_queue_line(box, monkeypatch):
+    box.kino()
     for i in range(4):
         box.add(f"ig{i}", IG)
     now = {"m": 0}
@@ -248,9 +265,9 @@ def test_side_clips_per_wave_and_queue_line(box, monkeypatch):
     for now["m"] in range(0, 200, 5):
         asyncio.run(ui._dispatch())
     assert len(box.put) == ui.SIDE_PER_WAVE
-    assert ui.side_line("game", box.q) == "   📲 только в соцсети: 2"
-    _break(1)
-    assert "Instagram не работает, проба" in ui.side_line("game", box.q)
+    assert ui.side_line("kino", box.q) == "   📲 только в соцсети: 2"
+    _break(1, key="ig.kino")
+    assert "Instagram не работает, проба" in ui.side_line("kino", box.q)
 
 
 def test_enqueue_says_why_clip_waits(box):
@@ -292,6 +309,7 @@ def test_success_goes_to_day_message_and_failure_speaks(box, monkeypatch):
 
 def test_retries_do_not_repeat_the_clip_in_day_message(box, monkeypatch):
     """Instagram принял, TikTok нет: клип пробуется снова, но в списке дня он один и без ложного «вышло»."""
+    box.kino()
     box.glob["tt_on"] = True
     box.add("r1", {"only": ["ig", "tt"]})
     box.q.clear()

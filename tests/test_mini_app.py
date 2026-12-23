@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -120,7 +121,7 @@ def test_owner_sees_clip_and_video_only_by_signed_link(app):
         exp = int(time.time()) - 1
         assert (await c.get(f"/f/a1.mp4?e={exp}&s={webapp._sig('a1.mp4', exp)}")).status == 403
         page = await c.get("/")
-        assert "a1" not in await page.text() and "{{" not in await page.text()
+        assert "a1" not in re.sub(r'nonce="[^"]*"', "", await page.text()) and "{{" not in await page.text()
         for body in ({"id": "../x", "do": "no"}, {"id": "a1", "do": "boom"}, {"id": "a1"}, [1]):
             assert (await c.post("/api/act", headers=h, json=body)).status == 400
     web(app, go)

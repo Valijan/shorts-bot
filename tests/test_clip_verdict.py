@@ -193,7 +193,8 @@ def test_red_in_chat_asks_first(desk):
 
 
 def test_long_list_of_reasons_fits_caption():
-    x = {"title": "Т" * 300, "name": "К", "when": "", "level": "red", "why": ["п" * 300] * 9}
+    x = {"title": "Т" * 300, "name": "К", "when": "", "level": "red", "why": ["п" * 300] * 9, "hints": ["ИИ заметил: " + "п" * 400],
+         "stop": ""}
     t = cards.card_text(x, 5)
     assert len(t) < 1024 and "и ещё 3" in t
 

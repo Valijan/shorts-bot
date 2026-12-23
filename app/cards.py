@@ -18,6 +18,11 @@ HOLD: dict = {}                      # клип → {"act", "task"}: решен�
 DIRTY: dict = {}                     # чат → когда туда пришёл новый клип, о котором ещё не сказали
 
 
+FIXING: set = set()                  # клипы, перерезку которых прямо сейчас ставим в очередь
+RECUTTING = "Клип перерезается: новый придёт на место этого"
+FIX = {"tags": "Исправить: дописать теги", "recut": "Исправить: перерезать"}
+
+
 class Refuse(Exception):
     """Действие невозможно; текст — причина для владельца."""
 
@@ -48,19 +53,28 @@ def why_not(meta: dict) -> str:
     """Почему клип нельзя выложить; пусто — можно."""
     if meta.get("rights") == "block":
         return "YouTube заблокирует этот ролик: авторские права"
+    if ui.ig_campaign(meta):
+        return "Кампания разрешает только Instagram, а игры туда не идут"
+    if ui.nowhere(meta):
+        return ui.NO_GAME_IG
     if meta.get("content") == "movie" and (ban := ui.B.film_banned(ui.clip_film(meta.get("title", "")))):
         return f"«{ban}» в списке /banfilm"
     return ""
 
 
+def _recutting(cid: str, meta: dict) -> str:
+    return RECUTTING if cid in FIXING or ui.B.recutting(meta) else ""
+
+
 def info(cid: str, meta: dict) -> dict:
     ch = ui.B.meta_chan(meta)
-    stop, v = why_not(meta), verdict.of(cid, meta)
+    stop, v = why_not(meta) or _recutting(cid, meta), verdict.of(cid, meta)
     q = ui._q() + [[cid, 0]]
     pos = next((k for k, x in enumerate(ui.chan_queue(ch, q), 1) if x[0] == cid), 0)
     when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
     return {"id": cid, "title": ui._no_tags(meta.get("title") or "Клип"), "chan": ch, "name": ui.B.chan_name(ch),
             "when": when, "level": v["level"], "why": v["why"], "key": v["key"], "stop": stop,
+            "hints": v["hints"], "fix": verdict.fixable(meta),
             "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
 
 
@@ -70,13 +84,41 @@ def decide(bot, cid: str, act: str, chat: int, seen: str = ""):
     meta = dict(pending()).get(cid)
     if meta is None:
         raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
-    if act == "yes" and (stop := why_not(meta)):
+    if act == "yes" and (stop := why_not(meta) or _recutting(cid, meta)):
         raise Refuse(stop)
     v = verdict.of(cid, meta)
     if act == "yes" and v["level"] == "red" and seen != v["key"]:
         raise Refuse("Оценка изменилась — «Нельзя»: " + "; ".join(v["why"][:2]))
     known = seen == v["key"] and ("all" if v["qa"] else "rights" if meta.get("rights") == "claim" else "")
     HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat, known or ""))}
+
+
+async def fix(bot, cid: str, chat: int) -> str:
+    """Кнопка «Исправить». Возвращает, что сделано."""
+    meta = dict(pending()).get(cid)
+    if meta is None:
+        raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
+    if _recutting(cid, meta):
+        raise Refuse(RECUTTING)
+    what = verdict.fixable(meta)
+    if what == "tags" and verdict.own_tags(meta, sure=False):
+        meta.pop("_ts", None)
+        verdict.save_fixed(cid, meta)
+        return "Теги стримера дописаны"
+    if what != "recut":
+        raise Refuse("Исправить это бот уже не может")
+    over = ui.B.recut_over(meta, meta["content"])
+    # режем с настройками того, у кого есть эта кампания; кампании больше нет — стримера определит нарезка
+    main, camp = next(iter(ui.cfg.ALLOWED_USERS), 0), meta.get("camp")
+    uid = next((u for u in (meta.get("uid"), main, chat) if u and camp and camp in ui.B.get_camps(u)), 0)
+    if uid:
+        over["camp_force"] = camp
+    FIXING.add(cid)   # задание встаёт в очередь не сразу: сначала сообщение в чат
+    try:
+        await ui.B.queue_recut(bot, chat, uid or meta.get("uid") or chat, meta, over, "этот кусок заново")
+    finally:
+        FIXING.discard(cid)
+    return "Перережу заново, новый клип придёт на место этого"
 
 
 def undo(cid: str):
@@ -90,7 +132,8 @@ async def _later(bot, cid: str, act: str, chat: int, known: str = ""):
     await asyncio.sleep(HOLD_S)
     HOLD.pop(cid, None)
     try:
-        if cid not in dict(pending()):   # за эти секунды клип решили в чате
+        meta = dict(pending()).get(cid)
+        if meta is None or act == "yes" and _recutting(cid, meta):   # за эти секунды клип решили в чате
             return
         if act == "yes":
             if known:   # замечания были на экране; остальное проверка перед выкладкой ещё остановит
@@ -311,16 +354,18 @@ def card_kb(cid: str, x: dict, sure: bool = False):
     row = [Btn(text="🗑 Удалить", callback_data=f"ui:card:no:{cid}")]
     if not x["stop"]:
         row.insert(0, Btn(text="📤 Выложить", callback_data=f"ui:card:{'sure' if x['level'] == 'red' else 'yes'}:{cid}:{x['key']}"))
-    return ui.kb(row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
+    fixes = [[Btn(text=f"🔧 {FIX[x['fix']]}", callback_data=f"ui:card:fix:{cid}")]] if x["fix"] else []
+    return ui.kb(*fixes, row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
 
 
 def card_text(x: dict, left: int) -> str:
-    why = [f"• {html.escape(s[:110])}" for s in x["why"][:6]]
+    why = [f"• {html.escape(s[:95])}" for s in x["why"][:6]]
     if len(x["why"]) > 6:
         why.append(f"…и ещё {len(x['why']) - 6}")
     return "\n".join([f"<b>{html.escape(x['title'][:120])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
                       f"<b>{verdict.NAMES[x['level']]}</b>" + (": замечаний нет" if x["level"] == "green" else ""),
-                      *why, f"Осталось: {left}"])
+                      *why, *(f"💡 {html.escape(s[:110])}" for s in x["hints"][:1]),
+                      *([RECUTTING] if x["stop"] == RECUTTING else []), f"Осталось: {left}"])
 
 
 async def _redraw(msg, cid: str, sure: bool = False):
@@ -371,6 +416,12 @@ async def on_card(c, bot, parts: list):
         else:   # подтверждают только то, что было на экране
             await c.answer("Оценка изменилась, посмотри причины ещё раз", show_alert=True)
         return await _redraw(c.message, cid, act == "sure" and same)
+    if act == "fix":
+        try:
+            await c.answer(await fix(bot, cid, chat), show_alert=True)
+        except Refuse as e:
+            await c.answer(str(e)[:190], show_alert=True)
+        return await _redraw(c.message, cid)
     ids = [x for x, _ in pending()]
     start = ([*ids, ""][ids.index(cid) + 1]) if cid in ids else None   # после решения — следующий, а не первый
     if act in ("yes", "no"):
