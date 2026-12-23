@@ -116,6 +116,10 @@ def make_app(bot, token: str) -> web.Application:
         try:
             if do in ("yes", "no"):
                 cards.decide(bot, cid, do, uid, str(d.get("key") or ""))
+            elif do == "fix":
+                said = await cards.fix(bot, cid, uid)
+                now = dict(cards.pending()).get(cid)
+                return web.json_response({"say": said, "clip": _links(cards.info(cid, now), True) if now else None})
             elif do == "undo":
                 cards.undo(cid)
             elif do in ("up", "down"):

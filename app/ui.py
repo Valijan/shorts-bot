@@ -635,6 +635,13 @@ async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
     store.write_json(LEGACY, d)
 
 
+def legacy_forget(cid: str):
+    """Клип исправлен: кнопки сообщения о старых клипах («Удалить все») его больше не касаются."""
+    d = store.read_json(LEGACY, {}) or {}
+    if cid in d.get("cids", []):
+        store.write_json(LEGACY, {**d, "cids": [x for x in d["cids"] if x != cid]})
+
+
 def _legacy_drop(cids: list[str]):
     _q_save([x for x in _q() if x[0] not in cids])
     for c in cids:
@@ -1035,6 +1042,10 @@ async def _publish(bot: Bot, cid: str, chat: int):
         if not (qr := verdict.ready(meta, exp)):   # проверили заранее, требования те же — второй раз не нужно
             qr = await asyncio.to_thread(qa.check, f, exp)
             meta["pre"] = verdict.pack(exp, qr)
+        if not qr["ok"] and verdict.own_tags(meta):   # не хватало тегов, а чей клип — видно на видео
+            qr = verdict.ready(meta, qa_need(meta))
+            legacy_forget(cid)
+            log.info("%s: клип кампании %s, дописал теги", cid, meta["camp"])
         if meta.get("legacy") and qr["ok"] and not qr.get("ai"):
             # надпись старого клипа не прочитана (ИИ недоступен) — вслепую не выпускаем: в общую пачку,
             # там можно выложить как есть (по кругу в очередь не возвращаем — иначе крутится вечно)
@@ -1819,7 +1830,8 @@ async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
         tags = B.YT_TAGS.get(i["content"]) or B.YT_TAGS[chan]
         title = (i.get("title") or ("Момент из фильма" if chan == "kino" else "Момент со стрима")).strip()
         meta = {"title": title, "desc": f"{title}\n\n{tags}", "adult": False, "reasons": [],
-                "content": i["content"], "chan": chan, "only": [plat], "approved": True}
+                "content": i["content"], "chan": chan, "only": [plat], "approved": True,
+                **{k: i[k] for k in ("camp", "uid") if i.get(k)}}   # теги стримера допишет _dress
         (B.OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
         i.setdefault("posted", []).append(plat)   # второй раз этот клип в эту соцсеть не уйдёт
         for size, mf, m in here:   # и сам клип, если ещё ждёт YouTube, туда же не пойдёт

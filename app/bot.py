@@ -3442,6 +3442,30 @@ async def delete_old_video(bot: Bot, chat: int, rep: dict):
                                f"Удали вручную в Studio: https://youtube.com/shorts/{vid}")
 
 
+def recut_range(meta: dict) -> list | None:
+    """Время куска в исходнике из ключа клипа; None — не сохранилось."""
+    km = re.search(r"\|(\d+)\|(\d+)$", meta.get("key") or "")
+    return [float(km.group(1)), float(km.group(2))] if km and int(km.group(2)) > int(km.group(1)) else None
+
+
+def recut_over(meta: dict, kind: str) -> dict:
+    """Настройки перерезки клипа: тот же кусок, новый клип займёт место старого."""
+    over, key = {"content": kind, "content_lock": 1}, meta.get("key") or ""
+    if span := recut_range(meta):   # только этот кусок, а не всё видео заново
+        over.update(ranges=[span], clips=1, pick="best")
+    vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
+    if vid or key:
+        over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
+    return over
+
+
+def recutting(meta: dict) -> bool:
+    """Перерезка этого клипа ждёт очереди нарезки или идёт сейчас."""
+    key = meta.get("key")
+    return bool(key) and any(((j.get("over") or {}).get("_replace") or {}).get("key") == key
+                             for j in [*queue._queue, STATE.get("job") or {}])
+
+
 @router.callback_query(F.data.startswith("recut:"))
 async def on_recut(c: CallbackQuery):
     parts = c.data.split(":")
@@ -3470,16 +3494,10 @@ async def on_recut(c: CallbackQuery):
         if c.message.text:   # наше меню «как перерезать» — правим его
             return await c.message.edit_text("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
         return await c.message.answer("🔁 Чей это стрим? От этого ник на видео и теги.", reply_markup=kbd)
-    over = {"content": kind, "content_lock": 1}
+    over = recut_over(meta, kind)
     if kind in pipeline.GAMES:
         over["camp_force"] = arg if arg in camps else "-"
-    key = meta.get("key") or ""
-    km = re.search(r"\|(\d+)\|(\d+)$", key)
-    if km and int(km.group(2)) > int(km.group(1)):   # только этот кусок, а не всё видео заново
-        over.update(ranges=[[float(km.group(1)), float(km.group(2))]], clips=1, pick="best")
-    vid = _yt_id(meta.get("yt_url", "")) or _yt_id(((store.read_json(PUB_KEYS, {}) or {}).get(key) or {}).get("url", ""))
-    if vid or key:
-        over["_replace"] = {"vid": vid, "key": key, "chan": meta.get("chan") or ("kino" if "|movie|" in key else "game")}
+    vid = (over.get("_replace") or {}).get("vid")
     who = ("как фильм" if kind == "movie" else "как игру" +
            (f" ({camps[arg]['name']})" if arg in camps else " (без стримера)"))
     await queue_recut(c.bot, c.message.chat.id, uid, meta, over, who + (" — старый ролик удалю с канала" if vid else ""))
@@ -4776,7 +4794,8 @@ async def worker(bot: Bot):
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
-                await asyncio.to_thread(digest.archive, r, adult)   # для недельной подборки (/digest)
+                camp = st.get("camp_id") if r.get("content") in pipeline.GAMES else ""
+                await asyncio.to_thread(digest.archive, r, adult, camp or "", st.get("_uid") or 0)   # для подборки (/digest)
             if yt and not yt["block"] and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
                 await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
 

@@ -8,13 +8,14 @@ import re
 import time
 
 from . import config as cfg
-from . import qa, store, ui
+from . import ai, earn, qa, store, ui
 
 log = logging.getLogger(__name__)
 FILMS = cfg.DATA_DIR / "film-rights.json"   # {фильм: {клип: [block|claim|clean, время]}}
 BLOCK_DAYS = 180         # более старая блокировка — повод сомневаться, а не запрещать
 TRIES, PAUSE = 3, 600    # ИИ не ответил — столько попыток с такой паузой
 RED = {"label", "tag", "forbid", "file"}   # замечания проверки, с которыми клип не засчитают или не примут
+RECUT = {"label", "forbid", "dark", "short", "mute", "file", "tag"}   # замечания, которые может убрать новая нарезка
 NAMES = {"green": "🟢 Можно", "yellow": "🟡 Сомнительно", "red": "🔴 Нельзя", "wait": "⚪ Проверяю"}
 
 
@@ -95,15 +96,81 @@ def ready(meta: dict, exp: dict) -> dict | None:
     return {"ok": pre["ok"], "problems": [p for _, p in pre["problems"]], "codes": [c for c, _ in pre["problems"]], "ai": True}
 
 
+# ---------- что можно исправить ----------
+
+def is_note(code: str, text: str) -> bool:
+    """Вольное замечание ИИ: подсказка владельцу, а не причина держать клип."""
+    return code == "note" or text.startswith("ИИ заметил:")
+
+
+def _camp_by_label(meta: dict, label: str) -> str:
+    """Кампания с такой надписью на видео; пусто — нет или подходит не одна."""
+    main = next(iter(cfg.ALLOWED_USERS), 0) or ui.B.get_global().get("auto_chat", 0)
+    for uid in dict.fromkeys((meta.get("uid") or main, main)):
+        hit = [k for k, c in (ui.B.get_camps(uid) if uid else {}).items()
+               if (c.get("tags") or "").strip() and qa._norm(label) and qa._norm(c.get("label") or "") == qa._norm(label)]
+        if hit:
+            return hit[0] if len(hit) == 1 else ""
+    return ""
+
+
+def tags_camp(meta: dict, sure: bool = True) -> str:
+    """Чьи теги дописать клипу, который остановлен из-за них; пусто — нечего или неизвестно.
+    sure — только если ИИ видел на видео надпись этого стримера; без неё решает владелец кнопкой."""
+    if meta.get("camp") or meta.get("content") not in ai.GAME_KINDS:
+        return ""
+    exp, pre = _current(meta)
+    codes = {c for c, _ in pre.get("problems") or []}
+    if "tag" not in codes or codes & {"label", "forbid", "file"} or sure and not pre["ai"]:
+        return ""
+    return _camp_by_label(meta, exp.get("label") or "")
+
+
+def own_tags(meta: dict, sure: bool = True) -> bool:
+    """Отнести клип к кампании и дописать её теги. Видео прежнее, поэтому проверка остаётся в силе без замечаний о них."""
+    if not (camp := tags_camp(meta, sure)):
+        return False
+    pre = meta["pre"]
+    meta["camp"] = camp
+    ui._dress(meta)
+    exp = ui.qa_need(meta)
+    left = [[c, p] for c, p in pre["problems"] if c != "tag"]
+    left += [["tag", f"нет тега {t} в названии"] for t in exp["tags"].split() if not earn._has(t, exp["title"])]
+    real = [p for c, p in left if not is_note(c, p)]
+    meta["pre"] = {**pre, "fp": _print(exp), "problems": left, "ok": not real}
+    if meta.pop("qa", None) and real:
+        meta["qa"] = real
+    return True
+
+
+def fixable(meta: dict) -> str:
+    """Что сделает кнопка «Исправить»: "tags" — допишет теги, "recut" — перережет кусок заново, "" — нечего или нечем."""
+    if meta.get("rights") == "block" or ui.B.recutting(meta):
+        return ""
+    if tags_camp(meta, sure=False):
+        return "tags"
+    # фильм склеен из кусков: по общему промежутку вышел бы другой ролик; у «kind» неизвестно, игра это или фильм
+    if meta.get("content") not in ai.GAME_KINDS or not (meta.get("src_url") or meta.get("src_tg")) \
+            or not ui.B.recut_range(meta):
+        return ""
+    codes = {c for c, _ in _current(meta)[1].get("problems") or []}
+    return "recut" if codes & RECUT and "kind" not in codes else ""
+
+
 def _next() -> tuple[str, dict, dict] | None:
     from . import cards
     for cid, meta in cards.pending():
         if meta.get("qa_ok"):
             continue
         exp, pre = _current(meta)
-        if exp and (not pre or not _done(pre) and time.time() - pre["t"] > PAUSE):
+        if exp and (not pre or tags_camp(meta) or not _done(pre) and time.time() - pre["t"] > PAUSE):
             return cid, exp, pre
     return None
+
+
+def save_fixed(cid: str, meta: dict):
+    (ui.B.OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
+    ui.legacy_forget(cid)
 
 
 async def scan_once() -> bool:
@@ -112,6 +179,9 @@ async def scan_once() -> bool:
     if not cards.on() or ui.B.STATE.get("job") or not (x := await asyncio.to_thread(_next)):
         return False
     cid, exp, pre = x
+    if pre and (meta := store.read_json(ui.B.OUTBOX / f"{cid}.json", None)) and own_tags(meta):
+        save_fixed(cid, meta)
+        return True
     try:
         r = await asyncio.to_thread(qa.check, ui.B.OUTBOX / f"{cid}.mp4", exp)
     except Exception as e:
@@ -138,8 +208,8 @@ async def loop():
 # ---------- оценка ----------
 
 def of(cid: str, meta: dict) -> dict:
-    """{"level", "why": [тексты, худшие первыми], "key", "qa"}. key — что именно видел владелец; qa — есть ли
-    замечания, которые проверка перед выкладкой иначе остановит."""
+    """{"level", "why": [тексты, худшие первыми], "hints", "key", "qa"}. key — что именно видел владелец; qa — есть
+    ли замечания, которые проверка перед выкладкой иначе остановит; hints — подсказки ИИ, на оценку не влияют."""
     from . import cards
     why, held, wait = [], False, False
     if stop := cards.why_not(meta):
@@ -166,11 +236,13 @@ def of(cid: str, meta: dict) -> dict:
     exp, pre = _current(meta)
     old = [] if meta.get("rights") else [str(x) for x in meta.get("qa") or [] if not str(x).endswith("в списке /banfilm")]
     if pre and (pre["ok"] or pre["problems"]) and (pre["ai"] or not old):
-        held |= bool(pre["problems"])
-        why += [("red" if c in RED else "yellow", p) for c, p in pre["problems"]]
-    elif old:
-        held = True
-        why += [("yellow", p) for p in old]
+        found = [("red" if c in RED else "yellow", p) for c, p in pre["problems"] if not is_note(c, p)]
+        hints = [p for c, p in pre["problems"] if is_note(c, p)]
+    else:
+        found = [("yellow", p) for p in old if not is_note("", p)]
+        hints = [p for p in old if is_note("", p)]
+    held |= bool(found)
+    why += found
     if not meta.get("qa_ok"):
         if not exp or pre and _done(pre) and not pre["ai"] and not any(c == "file" for c, _ in pre["problems"]):
             held = True
@@ -183,7 +255,7 @@ def of(cid: str, meta: dict) -> dict:
     if level == "red" and wait:
         texts.append("проверка видео ещё идёт: если найдёт что-то ещё, клип вернётся к тебе")
     key = hashlib.sha1(json.dumps([level, wait, texts], ensure_ascii=False).encode()).hexdigest()[:8]
-    return {"level": level, "why": texts, "key": key, "qa": held and not wait}
+    return {"level": level, "why": texts, "hints": hints, "key": key, "qa": held and not wait}
 
 
 def counts() -> str:
