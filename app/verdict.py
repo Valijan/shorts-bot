@@ -155,6 +155,12 @@ def of(cid: str, meta: dict) -> dict:
         why.append(("yellow", "в речи мат, и он не запикан"))
     if meta.get("music"):
         why.append(("yellow", "бот наложил музыку"))
+    if (p := meta.get("probe")) == "block":
+        why.append(("red", "проба прав: YouTube заблокировал кусок этого фильма"))
+    elif p == "claim":
+        why.append(("yellow", "проба прав: на фильм есть претензия, доход может уйти правообладателю"))
+    elif p == "":
+        why.append(("yellow", "права на фильм не проверены"))
     if risk := meta.get("risk"):
         why.append(("yellow", "студия фильма часто блокирует клипы" if risk == "high" else "студия фильма иногда блокирует клипы"))
     exp, pre = _current(meta)

@@ -1145,63 +1145,162 @@ def _wait_checks(page, shot: Path, title: str = "") -> str:
     return got
 
 
+def _refused(chan: str) -> dict:
+    """Почему сейчас на канал не грузим, даже не открывая браузер; пусто — можно."""
+    if needs_verify(chan):   # пока владелец не подтвердил личность
+        return {"error": verify_msg(chan)}
+    if paused(chan):         # страйк за авторские права — владелец разбирается, бот ничего не грузит
+        return {"error": f"загрузки на «{_chan(chan)['name']}» на паузе: {paused(chan)}. Снять паузу — в 📊 Статистике."}
+    if limit_until(chan):    # суточный лимит — ждём, не дёргаем YouTube
+        return {"error": limit_msg(chan), "limit": limit_until(chan)}
+    return {}
+
+
+def _open_upload(ctx, page, chan: str):
+    """Открыть окно загрузки именно нужного канала. Другой канал или нет входа — ошибка, ничего не грузим."""
+    want = _chan(chan)
+    # сначала прямо в Studio нужного канала (у владельца несколько каналов — Studio сама
+    # переключается по ссылке); не вышло — через youtube.com/upload (канал по умолчанию)
+    got = ""
+    for url in (f"{STUDIO}/channel/{want['id']}/videos/upload?d=ud", UPLOAD):
+        page.goto(url, wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(3000)
+        if not _logged_in(page) or not _has_cookies(ctx):
+            raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации")
+        try:
+            page.wait_for_url(CHAN_RE, timeout=60000)
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
+        got = _page_channel(page)
+        if got == want["id"]:
+            return
+    raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
+                       f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))
+
+
+def _send_file(page, path: Path, res: dict):
+    """Отдать файл Studio. В res — file_sent и draft_id: id нового видео только из окна загрузки."""
+    _rx = r"(?:shorts/|youtu\.be/|v=|/video/)([\w-]{11})"
+    try:   # id, которые уже были на странице, — их удалять нельзя ни при каком сбое
+        before = set(re.findall(_rx, page.content()))
+    except Exception:
+        before = None
+    page.locator("input[type=file]").first.set_input_files(str(path))
+    res["file_sent"] = True
+    try:   # нужен, чтобы при сбое убрать черновик
+        a = page.locator("ytcp-uploads-dialog span.video-url-fadeable a").first
+        a.wait_for(timeout=30000)
+        m = re.search(_rx, a.get_attribute("href") or "")
+        if m and before is not None and m.group(1) not in before:
+            res["draft_id"] = m.group(1)
+    except Exception:
+        pass
+
+
+def _not_for_kids(page):
+    if not _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
+                               "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"]):
+        log.warning("youtube: не отметилось «не для детей» — «Далее» может не нажаться")
+
+
+def _next_step(page):
+    if not _click_first(page, ["#next-button"], 15000):
+        raise RuntimeError("не нажимается «Далее» в окне загрузки")
+    page.wait_for_timeout(1500)
+
+
+def _page_trouble(page, chan: str, res: dict):
+    """После ошибки: суточный лимит или просьба подтвердить личность — запомнить и записать в res."""
+    try:
+        body = page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        body = ""
+    if LIMIT_RE.search(body):
+        _limit_flag(chan).write_text(str(time.time() + LIMIT_HOURS * 3600 + 600))
+        _note_limit(chan)
+        res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
+        try:   # закрываем окно загрузки, чтобы в Studio не копились пустые черновики
+            _click_first(page, ["#close-button", "ytcp-button#close-button"], 3000)
+        except Exception:
+            pass
+    elif _verify_visible(page):
+        _verify_flag(chan).write_text(time.strftime("%Y-%m-%d %H:%M"))
+        res["verify"] = True
+        res["error"] = verify_msg(chan)
+
+
+def _drop_draft(page, res: dict) -> bool:
+    try:
+        res["draft_deleted"] = _delete_video(page, res["draft_id"])
+    except Exception as e:
+        log.warning("черновик %s не удалён: %s", res["draft_id"], e)
+    return bool(res.get("draft_deleted"))
+
+
+def probe(path: Path, chan: str = "kino", on_draft=None) -> dict:
+    """Спросить YouTube о правах, ничего не публикуя: загрузка → шаг «Проверка» → удаление своего черновика.
+    {'answer': block/claim/clean/"", 'error', 'draft': ссылка, если черновик остался, 'file_sent'}.
+    on_draft(id) — черновик появился: оборвётся всё — о нём всё равно узнает владелец."""
+    from playwright.sync_api import sync_playwright
+    res = {"answer": "", "error": "", "draft": "", "file_sent": False}
+    if no := _refused(chan):
+        return {**res, **no}
+    shot_dir = cfg.DATA_DIR / "yt-shots"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    title = "proba " + time.strftime("%d%m%H%M")
+    with sync_playwright() as p:
+        ctx = _context(p, headless=True, chan=chan)
+        page = ctx.new_page()
+        try:
+            _open_upload(ctx, page, chan)
+            _send_file(page, path, res)
+            if on_draft and res.get("draft_id"):
+                on_draft(res["draft_id"])
+            _type_box(page, "#title-textarea #textbox", title)
+            _not_for_kids(page)
+            for _ in range(2):   # «Сведения» → «Дополнения» → «Проверка»; дальше и до «Опубликовать» не идём
+                _next_step(page)
+            _wait_uploaded(page)
+            res["answer"] = _wait_checks(page, shot_dir / f"probe_{chan}.png", title)
+        except Exception as e:
+            res["error"] = str(e)[:300]
+            log.warning("проба прав: %s", e)
+            _page_trouble(page, chan, res)
+        finally:
+            try:
+                if res.get("draft_id"):
+                    if not _drop_draft(page, res):
+                        res["draft"] = f"https://youtube.com/shorts/{res['draft_id']}"
+                elif res["file_sent"] and not res.get("limit"):
+                    res["draft"] = f"{STUDIO}/channel/{_chan(chan)['id']}/videos/upload"
+            finally:
+                ctx.close()
+    if res["file_sent"] and not res.get("limit"):   # YouTube считает и такие загрузки
+        try:
+            _note_upload(chan)
+        except Exception as e:
+            log.warning("журнал загрузок: %s", e)
+    return res
+
+
 def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PUBLIC",
            shot_dir: Path | None = None, chan: str = "game", thumb: Path | None = None, count: bool = True,
            on_publish=None, rights_ok: bool = False) -> dict:
     """{'ok', 'url', 'error', 'shot', 'private_fallback'}. count=False — не считать в суточный лимит (тест).
     on_publish(id видео или "") — зовём прямо перед «Опубликовать»: дальше клип мог выйти, что бы ни случилось."""
     from playwright.sync_api import sync_playwright
-    want = _chan(chan)
     shot_dir = shot_dir or (cfg.DATA_DIR / "yt-shots")
     shot_dir.mkdir(parents=True, exist_ok=True)
     res = {"ok": False, "url": "", "error": "", "shot": None, "private_fallback": False}
-    if needs_verify(chan):   # пока владелец не подтвердил личность — даже не открываем браузер
-        res["error"] = verify_msg(chan)
-        return res
-    if paused(chan):         # страйк за авторские права — владелец разбирается, бот ничего не грузит
-        res["error"] = f"загрузки на «{want['name']}» на паузе: {paused(chan)}. Снять паузу — в 📊 Статистике."
-        return res
-    if limit_until(chan):    # суточный лимит — ждём, не дёргаем YouTube
-        res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
-        return res
+    if no := _refused(chan):
+        return {**res, **no}
     with sync_playwright() as p:
         ctx = _context(p, headless=True, chan=chan)
         page = ctx.new_page()
         try:
-            # сначала прямо в Studio нужного канала (у владельца несколько каналов — Studio сама
-            # переключается по ссылке); не вышло — через youtube.com/upload (канал по умолчанию)
-            got = ""
-            for url in (f"{STUDIO}/channel/{want['id']}/videos/upload?d=ud", UPLOAD):
-                page.goto(url, wait_until="domcontentloaded", timeout=90000)
-                page.wait_for_timeout(3000)
-                if not _logged_in(page) or not _has_cookies(ctx):
-                    raise RuntimeError(f"не выполнен вход в YouTube — нажми «Войти: {want['name']}» в меню публикации")
-                try:
-                    page.wait_for_url(CHAN_RE, timeout=60000)
-                except Exception:
-                    pass
-                page.wait_for_timeout(2000)
-                got = _page_channel(page)
-                if got == want["id"]:
-                    break
-            if got != want["id"]:
-                raise RuntimeError(f"в браузере выбран не тот канал ({got or 'не открылся'}), а нужен "
-                                   f"«{want['name']}» — ничего не загрузил. " + no_channel(chan))
-            _rx = r"(?:shorts/|youtu\.be/|v=|/video/)([\w-]{11})"
-            try:   # id, которые уже были на странице, — их удалять нельзя ни при каком сбое
-                before = set(re.findall(_rx, page.content()))
-            except Exception:
-                before = None
-            page.locator("input[type=file]").first.set_input_files(str(path))
-            res["file_sent"] = True
-            try:   # id нового видео — только из окна загрузки; нужен, чтобы при сбое убрать черновик
-                a = page.locator("ytcp-uploads-dialog span.video-url-fadeable a").first
-                a.wait_for(timeout=30000)
-                m = re.search(_rx, a.get_attribute("href") or "")
-                if m and before is not None and m.group(1) not in before:
-                    res["draft_id"] = m.group(1)
-            except Exception:
-                pass
+            _open_upload(ctx, page, chan)
+            _send_file(page, path, res)
             _type_box(page, "#title-textarea #textbox", title[:100])
             try:
                 try:
@@ -1272,9 +1371,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                             res["thumb_off"] = str(shot_dir / "thumb_fail.png")
             else:
                 log.info("обложки нет: %s", thumb)
-            if not _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
-                                       "[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"]):
-                log.warning("youtube: не отметилось «не для детей» — «Далее» может не нажаться")
+            _not_for_kids(page)
             if adult:
                 found = _click_first(page, ["tp-yt-paper-radio-button[name='VIDEO_AGE_RESTRICTION_SELF']",
                                             "[name='VIDEO_AGE_RESTRICTION_SELF']"], 2500)
@@ -1304,9 +1401,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                         res["rights"] = found
                         raise RuntimeError("YouTube до публикации нашёл чужой контент")
                     res["rights_unknown"] = not found
-                if not _click_first(page, ["#next-button"], 15000):
-                    raise RuntimeError("не нажимается «Далее» в окне загрузки")
-                page.wait_for_timeout(1500)
+                _next_step(page)
             if not _click_first(page, [f"tp-yt-paper-radio-button[name='{visibility}']", f"[name='{visibility}']"],
                                 10000):
                 raise RuntimeError("не нашёл выбор видимости")
@@ -1358,23 +1453,9 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
             res["ok"] = True
         except Exception as e:
             res["error"] = str(e)[:300]
-            try:
-                body = page.locator("body").inner_text(timeout=3000)
-            except Exception:
-                body = ""
-            if LIMIT_RE.search(body):
-                _limit_flag(chan).write_text(str(time.time() + LIMIT_HOURS * 3600 + 600))
-                _note_limit(chan)
-                res["error"], res["limit"] = limit_msg(chan), limit_until(chan)
-                try:   # закрываем окно загрузки, чтобы в Studio не копились пустые черновики
-                    _click_first(page, ["#close-button", "ytcp-button#close-button"], 3000)
-                except Exception:
-                    pass
-            elif _verify_visible(page):
-                _verify_flag(chan).write_text(time.strftime("%Y-%m-%d %H:%M"))
-                res["verify"] = True
-                res["error"] = verify_msg(chan) + (" Это видео осталось черновиком в Studio — "
-                                                   "его можно удалить или опубликовать вручную.")
+            _page_trouble(page, chan, res)
+            if res.get("verify"):
+                res["error"] += " Это видео осталось черновиком в Studio — его можно удалить или опубликовать вручную."
             shot = shot_dir / f"fail_{int(time.time())}.png"
             try:
                 page.screenshot(path=str(shot), full_page=False)
@@ -1388,11 +1469,7 @@ def upload(path: Path, title: str, desc: str, adult: bool, visibility: str = "PU
                 res["error"] += (f" Видео могло выйти: https://youtube.com/shorts/{res['draft_id']} — "
                                  "проверь в Studio, прежде чем выкладывать снова.")
             elif res.get("draft_id") and not res.get("verify"):
-                try:
-                    res["draft_deleted"] = _delete_video(page, res["draft_id"])
-                except Exception as e2:
-                    log.warning("черновик %s не удалён: %s", res["draft_id"], e2)
-                if not res.get("draft_deleted"):
+                if not _drop_draft(page, res):
                     res["error"] += (f" Черновик остался в Studio (https://youtube.com/shorts/{res['draft_id']}) — "
                                      "удали его, чтобы не было дубля.")
             elif res.get("file_sent") and not res.get("published") and not res.get("limit"):

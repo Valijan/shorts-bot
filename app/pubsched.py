@@ -97,19 +97,22 @@ def give_back(state: dict) -> dict:
     return s
 
 
-def upcoming(now: datetime, state: dict, times: list, n: int, gap: int, count: int, not_before: float = 0) -> list:
-    """Примерно когда выйдут следующие count роликов канала (datetime каждого)."""
-    out = []
+def upcoming(now: datetime, state: dict, times: list, n: int, gap: int, count: int, not_before: float = 0,
+             day: int = 0, today: int = 0) -> list:
+    """Примерно когда выйдут следующие count роликов канала (datetime каждого).
+    day — не больше стольких в сутки (0 — без предела), today — сколько из них сегодня уже вышло."""
+    out, went = [], {now.date(): today}
     cursor = datetime.fromtimestamp(max(now.timestamp(), not_before), now.tzinfo)
-    ahead = count // per_day(times, n) + 3
+    ahead = count // per_day(times, n, day) + 3
     for w in _starts(now, times, back=1, ahead=ahead):
         end = w + timedelta(minutes=(n - 1) * gap, seconds=GRACE)
         if end <= cursor:
             continue
         for i in range(sent_in(state, w), n):
             t = max(w + timedelta(minutes=i * gap), cursor)
-            if t > end:
+            if t > end or day and went.get(t.date(), 0) >= day:
                 break
+            went[t.date()] = went.get(t.date(), 0) + 1
             out.append(t)
             cursor = t + timedelta(minutes=gap / 2)
             if len(out) >= count:
@@ -145,8 +148,9 @@ def order(items: list, meta_of, made_of=None) -> list:
     return sorted(items, key=lambda it: keys[it[0]])
 
 
-def per_day(times: list, n: int) -> int:
-    return max(1, len(times) * n)
+def per_day(times: list, n: int, day: int = 0) -> int:
+    n = max(1, len(times) * n)
+    return min(n, day) if day else n
 
 
 def stock_days(count: int, daily: int) -> float:

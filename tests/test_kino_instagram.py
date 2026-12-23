@@ -104,7 +104,7 @@ def test_instagram_failure_keeps_the_clip(box, monkeypatch):
 def test_clip_does_not_wait_for_what_it_cannot_have(box, monkeypatch):
     _broken(time.time())
     _sites(monkeypatch)
-    box.glob["platforms_kino"] = ["yt", "tt"]   # TikTok выключен целиком
+    box.glob.update(platforms_kino=["yt", "tt"], kino_day=0)   # TikTok выключен целиком
     box.add("t", KINO)
     _run(box, "t")
     box.glob["platforms_kino"] = ["yt", "ig"]

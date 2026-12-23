@@ -83,9 +83,9 @@ def test_choose_resume_and_neighbours(monkeypatch):
 
 
 def test_hero_filter_in_choose(monkeypatch):
-    seen = {}
+    seen, st = {}, {"content": "movie", "_rights": "clean"}
 
-    def llm(segs, n, lmin, lmax, lang, content, signals, extra=""):
+    def llm(segs, n, lmin, lmax, lang, content, signals, extra="", parts=False):
         seen["extra"] = extra
         return [{"start": 100.0, "end": 200.0, "title": "", "score": 9, "type": "best"},
                 {"start": 600.0, "end": 700.0, "title": "", "score": 5, "type": "best"}]
@@ -93,13 +93,13 @@ def test_hero_filter_in_choose(monkeypatch):
     monkeypatch.setattr(ai, "pick_llm", llm)
     monkeypatch.setattr(ai, "snap_story", lambda clips, *a: clips)
     A = _A(3600, hero_t=[600.0, 620.0, 640.0, 660.0], hero_step=10)
-    assert [c["start"] for c in pipeline.choose(A, {"content": "movie"}, 5)] == [600]
+    assert [c["start"] for c in pipeline.choose(A, st, 5)] == [600]
     assert "600-663" in seen["extra"]
-    assert len(pipeline.choose({**A, "hero_t": None}, {"content": "movie"}, 5)) == 2 and seen["extra"] == ""
-    assert pipeline.choose({**A, "hero_t": []}, {"content": "movie"}, 5) == []
-    monkeypatch.setattr(ai, "pick_llm", lambda *a: [])
+    assert len(pipeline.choose({**A, "hero_t": None}, st, 5)) == 2 and seen["extra"] == ""
+    assert pipeline.choose({**A, "hero_t": []}, st, 5) == []
+    monkeypatch.setattr(ai, "pick_llm", lambda *a, **k: [])
     monkeypatch.setattr(ai, "pick_heuristic", lambda *a: pytest.fail("слабыми сценами не добиваем"))
-    assert pipeline.choose(A, {"content": "movie"}, 5) == []
+    assert pipeline.choose(A, st, 5) == []
 
 
 def test_mood_batches_keep_order(monkeypatch):

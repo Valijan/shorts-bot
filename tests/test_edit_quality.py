@@ -1,4 +1,4 @@
-"""OpenSpec edit-quality: фильмы 2–3 минуты, вырезка пауз, наезд, бит под сценой, подписи действий."""
+"""OpenSpec edit-quality и reference-editing: длина фильмов, вырезка пауз, наезд, бит под сценой, подписи действий."""
 from app import fx, pipeline, subs
 
 
@@ -6,12 +6,14 @@ def _w(s, e, w="слово"):
     return {"s": s, "e": e, "w": w}
 
 
-def test_movie_length_120_179():
-    lmin, lmax = pipeline.lengths_for({"content": "movie", "length": "auto"})
-    assert (lmin, lmax) == (120, 168)
-    # даже если в настройках короткая длина — фильм 2–3 минуты
-    assert pipeline.lengths_for({"content": "movie", "length": "short"}) == (120, 168)
-    assert lmax + 11 <= 179   # сцена + эдит
+def test_movie_length_depends_on_rights():
+    st = {"content": "movie", "length": "auto"}
+    assert pipeline.lengths_for({**st, "_rights": "clean"}) == (60, 120)
+    assert pipeline.lengths_for({**st, "length": "short", "_rights": "clean"}) == (60, 120)
+    for r in ("", "claim", "block"):   # без чистой пробы весь ролик с эдитом — короче минуты
+        assert pipeline.lengths_for({**st, "_rights": r})[1] + 6 <= 59
+        assert pipeline.lengths_for({**st, "_rights": r, "kino_outro": "off"})[1] <= 59
+    assert pipeline.lengths_for(st)[1] <= 59   # про права ничего не известно
     assert pipeline.lengths_for({"content": "mlbb", "length": "auto"}) == (15, 30)
 
 

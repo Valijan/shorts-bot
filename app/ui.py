@@ -29,7 +29,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 
 from . import config as cfg
 from . import store
-from . import digest, live, panel, pubsched, qa, social, srccache, ytapi, ytupload
+from . import digest, live, outro, panel, pubsched, qa, social, srccache, ytapi, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -87,6 +87,67 @@ def wave_cfg() -> tuple:
             _int("wave_n", pubsched.DEFAULT_N), _int("wave_gap", pubsched.DEFAULT_GAP))
 
 
+KINO_DAY = 1              # роликов в сутки на YouTube-канал кино, пока владелец не выбрал другое (0 — без предела)
+KINO_DAYS = (1, 2, 3, 0)
+CAPPED_DAYS = 30          # столько дней живёт клип в очереди канала с дневным пределом
+_KINO_TITLE = re.compile(r"#(кино|фильм|сериал)(?!\w)", re.I)
+
+
+def day_cap(chan: str) -> int:
+    """Сколько роликов в сутки можно на YouTube этого канала; 0 — без предела."""
+    if chan != "kino" or "yt" not in (B.get_global().get("platforms_kino") or ["yt"]):
+        return 0
+    try:
+        n = int(B.get_global().get("kino_day", KINO_DAY))
+    except (TypeError, ValueError):
+        return KINO_DAY
+    return n if n in KINO_DAYS else KINO_DAY
+
+
+def pub_chan(x: dict) -> str:
+    """Канал записи журнала. У старых записей его нет — узнаём по тегам в названии."""
+    return x.get("chan") or ("kino" if _KINO_TITLE.search(x.get("title") or "") else "game")
+
+
+def day_sent(chan: str) -> int:
+    """Сколько роликов сегодня (местные сутки) вышло на YouTube канала — по журналу, поэтому переживает перезапуск."""
+    now = now_local()
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    n, maybe, sure = 0, set(), set()   # «мог выйти» тоже занимает место; подтвердился — второй раз не считаем
+    try:
+        lines = PUBLOG.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for ln in reversed(lines):
+        try:
+            x = json.loads(ln)
+            if x["ts"] < start - 3600:   # записи идут по времени: дальше только прошлые дни
+                break
+        except (ValueError, KeyError, TypeError):
+            continue
+        if x["ts"] >= start and x.get("plat") == "yt" and pub_chan(x) == chan:
+            if x.get("ok"):
+                n += 1
+                sure.add(x.get("title"))
+            elif x.get("maybe"):
+                maybe.add(x.get("title"))
+    return n + len(maybe - sure)
+
+
+def day_left(chan: str) -> int | None:
+    """Сколько ещё можно сегодня; None — предела нет."""
+    cap = day_cap(chan)
+    return max(0, cap - day_sent(chan)) if cap else None
+
+
+def plan_times(chan: str, count: int) -> list:
+    """Когда выйдут ближайшие ролики канала на YouTube: волны, лимит YouTube и дневной предел."""
+    times, n, gap = wave_cfg()
+    cap = day_cap(chan)
+    return pubsched.upcoming(now_local(), _state(_next_load(), chan), times, n, gap, count, ytupload.limit_until(chan),
+                             cap, day_sent(chan) if cap else 0) if count else []
+
+
 def _state(nxt: dict, chan: str) -> dict:
     st = (nxt or {}).get(chan)
     return st if isinstance(st, dict) else {}   # старый формат (число) — с чистого листа
@@ -113,9 +174,9 @@ def _fmt_ts(ts: float) -> str:
 def eta(chan: str, pos: int) -> str:
     """Примерно когда выйдет ролик, стоящий pos-м (с 1) в очереди канала."""
     if sched_mode() == "now":
-        return "сейчас"
-    times, n, gap = wave_cfg()
-    ts = pubsched.upcoming(now_local(), _state(_next_load(), chan), times, n, gap, pos, ytupload.limit_until(chan))
+        left = day_left(chan)
+        return "в ближайшие минуты" if left is None or pos <= left else "в другой день — на сегодня предел YouTube-канала выбран"
+    ts = plan_times(chan, pos)
     return _fmt_ts(ts[-1].timestamp()) if len(ts) >= pos else "позже"
 
 
@@ -195,6 +256,8 @@ def expire_old(now: float | None = None) -> int:
     Число удалённых копим за день для сводки, отдельных сообщений не шлём."""
     now = now or time.time()
     ttl = _gint("q_ttl_days", 7) * 86400
+    # при дневном пределе клип ждёт дольше не по своей вине: неделя запаса не должна пропадать
+    life = {ch: max(ttl, CAPPED_DAYS * 86400) if day_cap(ch) else ttl for ch in B.CHAN_ICON}
     since = since_ts()
     busy = _busy_cids()
     # канал стоял из-за страйка или проверки личности — клипы ждали не по своей вине: срок не идёт,
@@ -204,7 +267,8 @@ def expire_old(now: float | None = None) -> int:
         stops = {**stops, **stopped}
         store.write_json(STOPS, stops)
     old = {c for c, _ in _q() if c not in busy and made_ts(c)
-           and (now - made_ts(c) > ttl and now - float(stops.get(B.yt_chan(c)) or 0) > ttl or made_ts(c) < since)}
+           and (now - made_ts(c) > life.get(B.yt_chan(c), ttl) and now - float(stops.get(B.yt_chan(c)) or 0) > ttl
+                or made_ts(c) < since)}
     _drop_queued(old)
     if old:
         day = now_local().strftime("%Y-%m-%d")
@@ -242,7 +306,8 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
     except Exception:
         pass
     me, chan = _meta(cid), B.yt_chan(cid)
-    if sched_mode() == "now" and not (side_off(me, chan) if side_only(me) else to_yt(me, chan) and yt_held(chan)):
+    if sched_mode() == "now" and not (side_off(me, chan) if side_only(me)
+                                      else to_yt(me, chan) and (yt_held(chan) or day_cap(chan))):
         await B.YTQ.put((cid, chat))
         return
     q = _q()
@@ -264,8 +329,10 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
     mine = chan_queue(chan, q)
     n = next((k for k, x in enumerate(mine, 1) if x[0] == cid), len(mine))
     if not silent:
+        when = eta(chan, n)
+        when = when if when.startswith(("в ", "позже")) else f"в {when}"
         await bot.send_message(chat, f"🗓 В очереди {B.CHAN_ICON[chan]}: {n}-й из {len(mine)}. "
-                                     f"Выйдет примерно в {eta(chan, n)}.")
+                                     f"Выйдет примерно {when}.")
 
 
 def q_counts() -> str:
@@ -415,6 +482,12 @@ async def _dispatch():
         q = _q()
     if sched_mode() == "now":   # расписание выключили — выкладываем всё, что ждало
         ready, probing = [], {B.yt_chan(c) for c in _busy_cids() if c}
+        left = {ch: day_left(ch) for ch in B.CHAN_ICON}   # предел в сутки; то, что уже выкладывается, тоже считаем
+        for c in _busy_cids() - {None}:
+            if left.get(B.yt_chan(c)) and to_yt(_meta(c), B.yt_chan(c)):
+                left[B.yt_chan(c)] -= 1
+        if any(v is not None for v in left.values()):   # выйдут не все — значит, по порядку очереди
+            q = [x for ch in B.CHAN_ICON for x in chan_queue(ch, q)] + [x for x in q if side_only(_meta(x[0]))]
         for x in q:
             m, ch = _meta(x[0]), B.yt_chan(x[0])
             if side_only(m):
@@ -430,6 +503,10 @@ async def _dispatch():
                 if ch in probing:
                     continue
                 probing.add(ch)
+            if not side_only(m) and to_yt(m, ch) and left.get(ch) is not None:
+                if not left[ch]:
+                    continue
+                left[ch] -= 1
             ready.append(x)
         _q_save([x for x in q if x not in ready])
         for cid, chat in ready:
@@ -449,7 +526,8 @@ async def _dispatch():
         side = [x for x in q if B.yt_chan(x[0]) == chan and side_only(_meta(x[0]))
                 and side_ready(_meta(x[0]), chan)]
         main = chan_queue(chan, q)
-        if ytupload.limit_until(chan) > now or yt_held(chan):   # YouTube ждёт; кому он не нужен — выходят
+        # YouTube ждёт (лимит, сбой, на сегодня хватит); кому он не нужен — выходят
+        if ytupload.limit_until(chan) > now or yt_held(chan) or day_left(chan) == 0:
             main = [x for x in main if not to_yt(_meta(x[0]), chan)]
         # слоты YouTube и соцсетей считаются отдельно: клип «только Instagram» не отнимает выход на YouTube
         for slot, mine, per in ((chan, main, n),
@@ -470,9 +548,13 @@ async def _dispatch():
         store.write_json(SCHED_NEXT, nxt)
 
 
-def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = "", uid: int = 0):
+def _log_pub(plat: str, title: str, res: dict, pattern: str = "", camp: str = "", uid: int = 0, chan: str = ""):
     x = {"ts": time.time(), "plat": plat, "title": title, "ok": res.get("ok"),
          "url": res.get("url", ""), "pattern": pattern, "camp": camp}
+    if chan:
+        x["chan"] = chan
+    if res.get("published") and not res.get("ok"):   # «Опубликовать» нажато, но вышел ли клип — неизвестно
+        x["maybe"] = True
     if uid:   # чьи кампании: замер просмотров (views_snapshots) берёт их по этому uid
         x["uid"] = uid
     with PUBLOG.open("a", encoding="utf-8") as f:
@@ -778,6 +860,20 @@ async def publish(bot: Bot, cid: str, chat: int):
         PUBLISHING["cid"] = None
 
 
+async def _track_off(bot: Bot, chat: int, meta: dict, answer: str):
+    """Претензия на клип чистого фильма с известным треком — виноват, скорее всего, трек: больше его не берём."""
+    if answer not in ("claim", "block") or not meta.get("track") or meta.get("probe") != "clean":
+        return
+    tid, name = meta["track"]
+    outro.set_rights(tid, answer, "претензия на готовый клип")
+    try:
+        await bot.send_message(chat, f"🎵 Трек «{html.escape(name)}» больше не ставлю в эдит: YouTube нашёл чужой контент "
+                                     "в клипе с ним, а сам фильм проверку прошёл.",
+                               reply_markup=kb([Btn(text="Вернуть трек", callback_data=f"ui:track:{tid}")]))
+    except Exception as e:
+        log.warning("сообщение о треке: %s", e)
+
+
 async def _rights_stop(bot: Bot, chat: int, cid: str, meta: dict, mf: Path, res: dict):
     """Проверка YouTube нашла чужой контент: клип остаётся у владельца, на другие площадки тоже не идёт."""
     block = res["rights"] == "block"
@@ -926,6 +1022,9 @@ async def _publish(bot: Bot, cid: str, chat: int):
     if not by_hand and to_yt(meta, chan) and yt_held(chan):
         put_back(cid, chat)   # клип шёл следом за тем, который не приняли
         return
+    if not by_hand and to_yt(meta, chan) and day_left(chan) == 0:
+        put_back(cid, chat)   # на сегодня хватит: повтор после лимита или перезапуска предел не обходит
+        return
     if not meta.get("expect") and not meta.get("qa_ok") and not meta.get("done") and meta.get("content"):
         # клип нарезан до появления проверки (в очереди их много, на части — старый неправильный знак):
         # требования берём из текущих настроек того, кто нарезал
@@ -1052,11 +1151,13 @@ async def _publish(bot: Bot, cid: str, chat: int):
             res = await asyncio.to_thread(social.upload, p, f, meta["desc"], chan)
             meta.pop("trying", None)
             save()
-        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0)
+        _log_pub(p, meta["title"], res, meta.get("pattern", ""), meta.get("camp", ""), meta.get("uid") or 0, chan)
         if res.get("thumb_off"):
             await _thumb_off(bot, chat, chan, res)
         if p == "yt" and res.get("rights_seen"):
             verdict.note_rights(cid, meta, res["rights_seen"])
+            if not meta.get("rights_ok"):   # владелец уже решил выложить с претензией — трек не трогаем
+                await _track_off(bot, chat, meta, res["rights_seen"])
         if p == "yt" and res.get("rights"):   # YouTube сам нашёл чужое до публикации — клип не вышел, канал цел
             return await _rights_stop(bot, chat, cid, meta, mf, res)
         if p == "yt" and res.get("ok"):
@@ -1380,13 +1481,12 @@ def _soon(q: list, limit: int = 5) -> list[str]:
     """Ближайшие выходы на YouTube обоих каналов по времени: «19:00 🎮 название»."""
     if sched_mode() == "now":
         return []
-    times, n, gap = wave_cfg()
-    nxt, now, g, out = _next_load(), now_local(), B.get_global(), []
+    g, out = B.get_global(), []
     for ch, icon in B.CHAN_ICON.items():
         if g.get(f"pause_{ch}") == "on" or ytupload.paused(ch):
             continue
         mine = chan_queue(ch, q)[:limit]
-        plan = pubsched.upcoming(now, _state(nxt, ch), times, n, gap, len(mine), ytupload.limit_until(ch)) if mine else []
+        plan = plan_times(ch, len(mine))
         out += [(t, icon.split()[0], c) for t, (c, _) in zip(plan, mine)]
     out.sort(key=lambda x: x[0])
     return [f"{_fmt_ts(t.timestamp())} {icon} {html.escape(_no_tags(_meta(c).get('title') or c)[:40])}" for t, icon, c in out[:limit]]
@@ -1574,7 +1674,7 @@ def pub_view():
             f"Режим: {B.YT_LABELS[mode]} · {SCHED_LABELS[sched]}\n"
             "🎮 игры → " + " + ".join(PLAT_NAMES[p] for p in plats) + "\n"
             "🎥 фильмы → " + " + ".join(PLAT_NAMES[p] for p in kplats)
-            + (wave_line() if sched == "waves" else ""))
+            + (wave_line() if sched == "waves" else kino_day_line()))
     off = [(p, ch, t) for ch, pp in (("game", plats), ("kino", kplats)) for p in ("ig", "tt")
            if p in pp and (t := next_probe(p, ch))]
     if off:
@@ -1593,7 +1693,7 @@ def pub_view():
     app = cards.on()
     look = [Btn(text="🎬 Клипы на решение: " + ("одним окном" if app else "все в чат"),
                 callback_data=f"ui:g:cards:{'off' if app else 'on'}")]
-    return text, kb(modes, look, pl, kpl, *([b] for b in again), sc, *waves,
+    return text, kb(modes, look, pl, kpl, *([b] for b in again), sc, *waves, *([kino_day_row()] if "yt" in kplats else []),
                     [Btn(text="🔑 Аккаунты и доступ", callback_data="ui:accounts"),
                      Btn(text="📲 Старые клипы", callback_data="ui:repost")],
                     [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back()])
@@ -1604,10 +1704,21 @@ def _near(steps, cur, d):
     return steps[max(0, min(len(steps) - 1, i + d))]
 
 
+def kino_day_line() -> str:
+    cap = day_cap("kino")
+    return f"\n🎥 Кино на YouTube: не больше {cap} в сутки" if cap else ""
+
+
+def kino_day_row() -> list:
+    cur = day_cap("kino")
+    return [Btn(text=("✅ " if cur == n else "") + (f"🎥 {n}/д" if n else "🎥 все"),
+                callback_data=f"ui:g:kino_day:{n}") for n in KINO_DAYS]
+
+
 def wave_line() -> str:
     times, n, gap = wave_cfg()
     return (f"\n🌊 Волны: {pubsched.fmt_times(times)} — в каждую по {n} на канал, шаг {gap} мин "
-            f"({pubsched.per_day(times, n)} в сутки на канал)")
+            f"({pubsched.per_day(times, n)} в сутки на канал)" + kino_day_line())
 
 
 def wave_rows() -> list:
@@ -1865,8 +1976,8 @@ def set_view(uid: int, kino: bool = False):
                callback_data=f"ui:s:kino_cap:{n}") for n in (3, 5, 10, 0)]
     rev = [Btn(text=("✅ " if st.get("kino_review", "off") == v else "") + t, callback_data=f"ui:s:kino_review:{v}")
            for v, t in (("off", "Комментарий: выкл"), ("on", "🎙 Комментарий: вкл"))]
-    hero = [Btn(text=("✅ " if st.get("kino_outro", "on") == k else "") + t, callback_data=f"ui:s:kino_outro:{k}")
-            for k, t in (("on", "🎬 Эдит про героя: вкл"), ("off", "выкл"))]
+    hero = [Btn(text=("✅ " if st.get("kino_outro", "auto") == k else "") + t, callback_data=f"ui:s:kino_outro:{k}")
+            for k, t in (("auto", "🎬 Эдит: авто"), ("on", "всегда"), ("off", "выкл"))]
     es = st.get("edit_style", "whip")
     styles = [Btn(text=("✅ " if es == k else "") + t, callback_data=f"ui:s:edit_style:{k}")
               for k, t in (("whip", "⚡ Быстрый со смазом"), ("random", "🎲 Разный"), ("bw", "Ч/Б"),
@@ -2009,7 +2120,8 @@ def queue_view():
             for cid, meta, _ in grp[-5:]:
                 ch = B.CHAN_ICON[B.meta_chan(meta)].split()[0]
                 lines.append(f"   {ch} {html.escape(meta.get('title', '')[:50])} · {_ago(meta['_ts'])} назад")
-        lines.append("<i>Неопубликованные клипы хранятся 7 дней.</i>")
+        lines.append("<i>Неопубликованные клипы хранятся 7 дней" + (
+            f", кино — {CAPPED_DAYS}" if day_cap("kino") else "") + ".</i>")
     else:
         lines.append("\n📦 Неопубликованных клипов нет.")
     if B.YTQ.qsize():
@@ -2018,18 +2130,19 @@ def queue_view():
     if sched_mode() == "waves":
         q, g = _q(), B.get_global()
         times, wn, gap = wave_cfg()
-        nxt_all = _next_load()
         lines.append(f"\n🌊 <b>Выкладка волнами</b>: {pubsched.fmt_times(times)}, по {wn} через {gap} мин")
         for ch in B.CHAN_ICON:
             n = len(chan_queue(ch, q))
             paused = g.get(f"pause_{ch}") == "on"
             lim = ytupload.limit_until(ch)
-            plan = pubsched.upcoming(now_local(), _state(nxt_all, ch), times, wn, gap, min(n, wn), lim) if n else []
+            cap = day_cap(ch)
+            plan = plan_times(ch, min(n, wn))
             when = ("на паузе" if paused else held if (held := yt_held(ch)) else f"лимит YouTube до {_fmt_ts(lim)}" if lim and lim > time.time()
                     else (f"ближайшие {len(plan)}: " + ", ".join(_fmt_ts(t.timestamp()) for t in plan)) if plan
                     else "очередь пуста")
             lines.append(f"{B.CHAN_ICON[ch]}: в очереди {n} · {when}"
-                         + (f" · запаса на {pubsched.stock_days(n, pubsched.per_day(times, wn)):.1f} дн." if n else ""))
+                         + (f" · не больше {cap} в сутки" if cap else "")
+                         + (f" · запаса на {pubsched.stock_days(n, pubsched.per_day(times, wn, cap)):.1f} дн." if n else ""))
             if (extra := side_line(ch, q)):
                 lines.append(extra)
             row = []
@@ -2038,6 +2151,11 @@ def queue_view():
             row.append(Btn(text=("▶️ Снять паузу " if paused else "⏸ Пауза ") + B.CHAN_ICON[ch].split()[0],
                            callback_data=f"ui:q_pause:{ch}"))
             sched_rows.append(row)
+    elif sched_mode() == "now":   # у канала с дневным пределом очередь есть и в режиме «сразу»
+        for ch in B.CHAN_ICON:
+            if (cap := day_cap(ch)) and (n := len(chan_queue(ch, _q()))):
+                lines.append(f"\n{B.CHAN_ICON[ch]}: в очереди {n} · не больше {cap} в сутки · сегодня ещё {day_left(ch)}"
+                             f", остальные завтра и дальше · запаса на {n / cap:.1f} дн.")
     rows = list(sched_rows)
     keep = _gint("q_keep", 30)
     if sched_mode() == "waves" and any(len(chan_queue(ch)) > keep for ch in B.CHAN_ICON):
@@ -2296,7 +2414,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             url = f"https://youtube.com/shorts/{vid}" if vid else ""
             B.note_published(meta.get("key", ""), url)
             _log_pub("yt", meta.get("title", ""), {"ok": True, "url": url}, meta.get("pattern", ""),
-                     meta.get("camp", ""), meta.get("uid") or 0)   # по журналу считается заработок
+                     meta.get("camp", ""), meta.get("uid") or 0, B.meta_chan(meta))   # по журналу считается заработок
             if (old := (meta.get("replace") or {}).get("vid")):
                 await c.message.answer("ℹ️ Это была перерезка. Старый ролик удали вручную: "
                                        f"https://youtube.com/shorts/{old}")
@@ -2505,6 +2623,24 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         n = await repost_old(bot, c.message.chat.id, parts[2], parts[3])
         await c.answer(f"В очередь публикации: {n}" if n else "Нечего выкладывать", show_alert=not n)
         await show(c, pub_view())
+        return
+    elif act == "track":   # владелец решил, что трек ни при чём
+        outro.set_rights(parts[2], "clean", "вернул владелец")
+        await c.answer("Вернул. Трек снова может звучать 30 дней")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    elif act == "pace":   # ответ на итог недели киноканала
+        if parts[2] not in map(str, KINO_DAYS):
+            return await c.answer()
+        B.set_setting(uid, "kino_day", parts[2])
+        await c.answer(f"Кино на YouTube: {parts[2]} в день")
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         return
     elif act == "g":
         B.set_setting(uid, parts[2], parts[3])

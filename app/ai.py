@@ -409,13 +409,14 @@ GOAL = {
   реакции — не обрывай на полуслове и не тяни после финала;
 - сцена должна быть понятна тому, кто фильм не смотрел;
 - ГЛАВНОЕ: в сцене ОДИН персонаж ярко выделяется — переигрывает, давит, хитрит, говорит сильную фразу,
-  показывает характер; по сцене понятно, кто он и чем крут (в конце ролика будет эдит именно про него);
+  показывает характер; по сцене понятно, кто он и чем крут;
 - не бери начальные логотипы, вступительные и финальные титры.
 Требования:""",
     "mlbb": """Это геймплей Mobile Legends: Bang Bang. Ищи до {n} моментов трёх типов:
  kill — убийства, особенно мульти-киллы (Double/Triple Kill, Maniac, Savage), Wiped Out, Shut Down,
         выигранные тимфайты, кражи Лорда/Черепахи, камбэки;
- tip — стример объясняет фишку: сборку, эмблемы, комбо, позиционирование, как контрить;
+ tip — стример ПРАВДА объясняет фишку: сборку, эмблемы, комбо, позиционирование, как контрить. При близкой силе
+        ставь tip раньше реакций; ничего не объясняет — не выдавай обычный бой или шутку за совет;
  funny — смешные моменты: реакция, фейлы, шутки, троллинг, неожиданности.
 Клип начинается за 2–4 с до начала драки и заканчивается сразу после последнего килла/панчлайна.
 НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании», донат-сервисы),
@@ -423,7 +424,8 @@ GOAL = {
 Требования:""",
     "pubg": """Это геймплей PUBG Mobile. Ищи до {n} моментов трёх типов:
  kill — убийства и нокауты, хэдшоты, сквад-вайпы, клатчи 1 против нескольких, Winner Winner Chicken Dinner;
- tip — стример объясняет фишку: раскладка, чувствительность, отдача, ротации, лут, тактика;
+ tip — стример ПРАВДА объясняет фишку: раскладка, чувствительность, отдача, ротации, лут, тактика. При близкой
+        силе ставь tip раньше реакций; ничего не объясняет — не выдавай обычный бой или шутку за совет;
  funny — смешные моменты: реакция, фейлы, троллинг, неожиданности.
 Клип начинается за 2–4 с до перестрелки и заканчивается сразу после последнего килла/панчлайна.
 НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании»), лобби,
@@ -432,7 +434,59 @@ GOAL = {
 }
 
 
-def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", extra="") -> list[dict]:
+GAME_KINDS = ("mlbb", "pubg", "game")
+TIP_BONUS = 0.7      # совет обгоняет реакцию при почти равной оценке (шкала 0–10)
+
+
+def _question(v) -> str:
+    """Вопрос на плашку; без «?» или длиннее плашки — не вопрос, покажем суть момента."""
+    q = clean_title(str(v or ""), 60)
+    return q if q.rstrip().endswith("?") and 6 <= len(q) <= 45 else ""
+
+
+# слова, из которых не понять, что случилось: игра, «стример», «реакция», «момент», «катка»
+_HOLLOW = re.compile(r"mobile|legends?|bang|mlbb|pubg|battlegrounds|мобайл\w*|мобильн\w*|легенд\w*|млбб|пубг\w*|пабг\w*|"
+                     r"стрим\w*|streamer\w*|stream|реакци\w*|reaction|момент\w*|moments?|катк\w*|матч\w*|match|"
+                     r"игр(?:а|ы|е|у|ой|овой|овые|овая|овое)|game(?:play)?|клип\w*|видео|нарезк\w*|разговор\w*|"
+                     r"лучш\w*|best|крут\w*|эпичн\w*|epic|жёстк\w*|жестк\w*|смешн\w*|funny|топ\w*|top|интересн\w*|"
+                     r"эмоци\w*|шок\w*|прикол\w*|угар\w*|вес[её]л\w*|общени\w*|зрител\w*|чат\w*|говор\w*|болта\w*|жесть|"
+                     r"смотр\w*|конца|должен|должны|видеть|увидеть|вот|да|ты|вы|он|она|они|мы|я|всё|все|такой|такое|"
+                     r"insane|crazy|highlights?|reacts?|streams?|live|you|must|see|this|watch|new|my|his|a|an|"
+                     r"oyin\w*|lahza\w*|eng|yaxshi\w*|zor|strimer\w*|reaksiya\w*|kulgili|qiziq\w*|hazil\w*|va|bilan|"
+                     r"обычн\w*|очередн\w*|нов(?:ый|ая|ое|ые)|shorts|the|of|in|on|and|is|"
+                     r"и|в|во|на|с|со|из|от|по|о|об|за|к|у|а|но|не|его|это|как|что|для|после|во время|время|перед|про", re.I)
+
+
+_VERSUS = re.compile(r"\d\s*(?:v|vs|x|х|на|в|против)\s*\d", re.I)   # «1v5», «1 против 5» — уже событие
+_LATIN = str.maketrans({**dict(zip("абвгдезийклмнопрстуфхыэ", "abvgdeziyklmnoprstufhye")), "ё": "e", "ж": "zh", "ц": "ts",
+                        "ч": "ch", "ш": "sh", "щ": "sh", "ю": "yu", "я": "ya", "ь": "", "ъ": ""})
+
+
+def _is_nick(word: str, who: str) -> bool:
+    """Слово — имя стримера, в том числе в падеже и другими буквами: «Сметаны» ↔ SMETANA."""
+    for w in (word, word.translate(_LATIN)):
+        if len(w) >= 4 and (w in who or len(w) >= 6 and w[:-1] in who):
+            return True
+    return False
+
+
+def hollow_title(title: str, nick: str = "") -> bool:
+    """Название ни о чём: без события, героя и пользы («Mobile Legends: реакция стримера после катки»).
+    nick — надпись или теги стримера: его имя о содержании тоже не говорит."""
+    t = re.sub(r"['’‘ʻʼ`]", "", re.sub(r"#\S+|@\S+", " ", (title or "").split("|")[0].lower()))
+    if _VERSUS.search(t):
+        return False
+    words = re.findall(r"[^\W\d_]+", t)
+    who = nick.lower()
+    return not any(len(w) >= 2 and not _HOLLOW.fullmatch(w) and not _is_nick(w, who) for w in words)
+
+
+STRONG = ("win", "threat", "reply")
+SCENE_LOW = 25.0     # законченная сцена короче просьбы — не беда; короче этого — уже не сцена
+SCENE_LONG = 240.0   # длиннее не берём даже ради частей
+
+
+def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", extra="", parts=False) -> list[dict]:
     lines = [f"[{s['s']:.1f}-{s['e']:.1f}] {s['t']}" for s in segments if s["t"]]
     transcript = "\n".join(lines) or "(речи почти нет — опирайся на сигналы)"
     if len(transcript) > 400_000:  # очень длинное видео — берём равномерно
@@ -466,11 +520,18 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
                       "и слышно в фрагменте: не выдумывай героев, счёт и рекорды, без «шок», «ты не поверишь», "
                       "капса и ложной интриги. Самое сильное слово выдели звёздочками.)\n"
                       "и тип: kill, tip, funny или best.")
+        if content in GAME_KINDS:
+            title_rule += (" В поле question — короткий вопрос зрителя (до 40 символов, с «?»), на который ответ "
+                           "ПРЯМО звучит или виден в этом фрагменте: «В кого жать таунт?», «Почему не взяли Лорда?». "
+                           "Честного вопроса нет — пустая строка.")
     hero_field = (', "pattern":"cliff", "hero":"...", "cover":"...", '
-                  '"beats":[{"start":12.3,"end":20.1,"role":"setup"}], "climax":[40.2,44.0]') if content == "movie" else ""
-    soft = max(lmin, lmax - 15)   # кино: после сцены идёт эдит до ~11 с — весь ролик до 179 с
-    length_rule = (f"от {lmin} до {soft} секунд; длиннее {soft} (максимум {lmax}) — только если без последних "
-                   "секунд сцена теряет смысл и ролик не досмотрят" if content == "movie" else f"от {lmin} до {lmax} секунд")
+                  '"beats":[{"start":12.3,"end":20.1,"role":"setup"}], "climax":[40.2,44.0], '
+                  '"strong":"none", "cliff":[]') if content == "movie" else \
+        ', "question":""' if content in GAME_KINDS else ""
+    length_rule = f"от {lmin} до {lmax} секунд"
+    if content == "movie" and lmin > SCENE_LOW:
+        length_rule += (f" (сильная сцена, которая закончилась раньше, может быть и короче, но не меньше {SCENE_LOW:.0f}: "
+                        "не дотягивай её посторонними кадрами)")
     story_rule = ""
     if content == "movie":
         story_rule = (
@@ -485,7 +546,16 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
             "В поле beats — куски в порядке показа, role: hook, setup, conflict, climax или end; если ролик — "
             "одна цельная сцена, дай один кусок. В поле climax — [начало, конец] в секундах фильма самого "
             "сильного момента ролика (внутри одного из кусков, 2–8 с): там поднимется музыка. "
-            "start/end ролика — начало первого и конец последнего куска.\n")
+            "start/end ролика — начало первого и конец последнего куска.\n"
+            "В поле strong — чем заканчивается сцена для её главного персонажа: win — он явно победил или переиграл "
+            "других; threat — сказал угрозу; reply — ответил резко и точно; none — обычный разговор или ты не уверен. "
+            "Большинство сцен — none: не завышай.\n")
+        story_rule += (
+            f"Сцену длиннее {lmax} секунд (до {SCENE_LONG:.0f}) бери, только если это один цельный кусок и внутри есть "
+            "одно-два места, где повисает открытый вопрос: угроза без ответа, дверь открылась — кто там, решение ещё "
+            "не принято. В поле cliff дай секунды фильма, сразу после которых надо оборвать: каждая часть 30–120 "
+            f"секунд. Нет такого места — cliff пустой, а ролик — законченный кусок до {lmax} секунд.\n"
+            if parts else "Поле cliff всегда пустое.\n")
     prompt = f"""Ты — опытный монтажёр YouTube Shorts. Ниже расшифровка видео с таймкодами в секундах.
 
 {goal}
@@ -508,9 +578,12 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
     clips = []
     for c in ask_list(prompt, "clips", 6000 if content == "movie" else 4000):
         try:
+            kind, tip = str(c.get("type", "best")), 0.0
+            if content in GAME_KINDS:   # польза вперёд, но слабый совет сильный бой не обгонит
+                tip = TIP_BONUS if kind == "tip" else 0.0
             clips.append({"start": float(c["start"]), "end": float(c["end"]),
-                          "title": clean_title(str(c.get("title", "")), 60), "score": float(c.get("score", 5)),
-                          "type": str(c.get("type", "best")), "hero": str(c.get("hero", ""))[:30],
+                          "title": clean_title(str(c.get("title", "")), 60), "score": float(c.get("score", 5)) + tip,
+                          "type": kind, "question": _question(c.get("question")) if content in GAME_KINDS else "", "hero": str(c.get("hero", ""))[:30],
                           # обложка тоже без кликбейта (Moonton п.7); от «ШОК!!! 😱» ничего не осталось — возьмём заголовок
                           "cover": re.sub(r"^\W+$", "", clean_title(str(c.get("cover", "")), 40)),
                           "pattern": str(c.get("pattern", ""))[:10],
@@ -546,6 +619,14 @@ def _story_fields(c: dict) -> dict:
                 out["climax"] = (a, b)
         except (ValueError, TypeError):
             pass
+    strong = str(c.get("strong") or "").strip().lower()
+    out["strong"] = strong if strong in STRONG else "none"
+    try:
+        cliff = sorted(float(t) for t in c.get("cliff") or [])
+    except (ValueError, TypeError):
+        cliff = []
+    if cliff and "beats" not in out:   # историю из разных мест фильма на части не делим
+        out["cliff"] = cliff[:2]
     return out
 
 
@@ -703,6 +784,13 @@ def snap_story(clips, segments, cuts, duration, lmin, lmax, busy=()) -> list[dic
         if total > lmax:   # всё равно длинно — подрезаем конец последнего куска
             s, e, r = beats[-1]
             beats[-1] = (s, max(s + 2.0, e - (total - lmax)), r)
+        while (over := sum(e - s for s, e, _ in beats) - lmax) > 0.05:   # предел важнее: урезаем начало самого длинного
+            i = max((i for i, b in enumerate(beats) if b[2] != "hook"), key=lambda i: beats[i][1] - beats[i][0])
+            s, e, r = beats[i]
+            if e - s <= 2.01:
+                break
+            s = min(s + over, e - 2.0)
+            beats[i] = (round(next((x for x in starts if s <= x <= min(s + 5, e - 2.0)), s), 3), e, r)
         story.append({**c, "beats": beats})
     out = snap(plain, segments, cuts, duration, lmin, lmax) if plain else []
 
@@ -983,9 +1071,10 @@ def snap(clips, segments, cuts, duration, lmin, lmax) -> list[dict]:
     words = _speech(segments)
     starts = sorted({s["s"] for s in segments} | set(cuts))
     ends = sorted({s["e"] for s in segments} | set(cuts))
-    out = []
+    out, top = [], lmax
     for c in clips:
         s, e = max(0.0, c["start"]), min(duration, c["end"])
+        lmax = SCENE_LONG if c.get("cliff") else top   # сцену с местом для обрыва разделим на части
         near_s = [x for x in starts if abs(x - s) <= 3]
         if near_s:
             s = min(near_s, key=lambda x: abs(x - s))
@@ -1196,7 +1285,7 @@ def clean_tags(raw: str, base: str = "", title: str = "", limit: int = MAX_TAGS,
 
 def publish_text(clip: dict, segments, content: str, lang: str = "ru", must_tags: str = "") -> dict:
     """Название, описание и хэштеги для YouTube Shorts / TikTok / Reels."""
-    res = _publish_text(clip, segments, content, lang)
+    res = _publish_text(clip, segments, content, lang, must_tags)
     res = pack_fix({k: humanize(v) if isinstance(v, str) else v for k, v in res.items()})
     if must_tags:  # обязательные теги кампании — всегда первыми и не срезаются лимитом
         rest = [t for t in res["tags"].split() if t.lower() not in must_tags.lower().split()]
@@ -1238,7 +1327,7 @@ def _movie_publish(clip: dict, segments, lang: str) -> dict:
     return {"title": title, "desc": (desc + "\n\n" if desc else "") + tags, "tags": tags}
 
 
-def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
+def _publish_text(clip: dict, segments, content: str, lang: str = "ru", nick: str = "") -> dict:
     if content == "movie":
         return _movie_publish(clip, segments, lang)
     base_tags = _BASE_TAGS.get(content, _BASE_TAGS["auto"])
@@ -1263,7 +1352,9 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
                 "реклама, чат) НЕ упоминай, даже если они звучат в ролике. Не выдумывай героев и счёт, "
                 "которых нет в заголовке или речи. Речь распознана автоматически и с ошибками: странные "
                 "слова вроде «газ», «выхлоп», «коляска», «рулить» — это искажённый игровой сленг, а не машины. "
-                "Если по речи момент непонятен — пиши общо про катку/драку/реакцию стримера.")
+                "Название обязано говорить, ЧТО случилось: событие, герой или чему учит клип. Нельзя «реакция "
+                "стримера», «момент из катки», «Mobile Legends: лучшее» без события. Если по речи момент непонятен — "
+                "опирайся на рабочий заголовок, ничего не выдумывая.")
     prompt = f"""Ты SMM-специалист. Напиши текст для публикации короткого вертикального видео
 (YouTube Shorts, TikTok, Reels). Тематика: {game or content}. Тип момента: {clip.get('type', '')}.
 Рабочий заголовок: {clip.get('title', '')}. Что звучит в ролике: {said or '(почти без речи)'}
@@ -1277,6 +1368,11 @@ def _publish_text(clip: dict, segments, content: str, lang: str = "ru") -> dict:
     try:
         data = _json(_claude(prompt, 600, "fast")) or {}
         title = clean_title(str(data.get("title") or ""), 60) or base["title"]
+        if game and hollow_title(title, nick):   # одна попытка переписать; не вышло — рабочий заголовок, если он конкретнее
+            again = _json(_claude(prompt + f"\n\nПрошлый вариант «{title}» не годится: из него не понять, что произошло. "
+                                  "Назови конкретное событие, героя или совет из этого клипа.", 600, "fast")) or {}
+            new = clean_title(str(again.get("title") or ""), 60)
+            title = next((t for t in (new, base["title"]) if t and not hollow_title(t, nick)), title)
         return {"title": title,
                 "desc": strip_links(str(data.get("desc") or ""))[:500] or base["desc"],
                 "tags": clean_tags(str(data.get("tags") or ""), base_tags, f"{title} {clip.get('title', '')}",

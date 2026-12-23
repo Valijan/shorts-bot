@@ -57,6 +57,8 @@ def _shift_clip(c: dict, d: float) -> dict:
         c["beats"] = [(s + d, e + d, r) for s, e, r in c["beats"]]
     if c.get("climax"):
         c["climax"] = (c["climax"][0] + d, c["climax"][1] + d)
+    if c.get("cliff"):
+        c["cliff"] = [t + d for t in c["cliff"]]
     return c
 
 

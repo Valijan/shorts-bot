@@ -72,6 +72,9 @@ def check(path: Path, expect: dict) -> dict:
     imgs = frames(path, dur)
     if imgs and _dark(imgs):
         add("dark", "чёрный экран")
+    if expect.get("content") in ai.GAME_KINDS and expect.get("title") and ai.hollow_title(
+            expect["title"], f"{expect.get('label') or ''} {expect.get('tags') or ''}"):
+        add("title", "название ни о чём: не понять, что происходит в клипе")
     for t in (expect.get("tags") or "").split():
         if t and not earn._has(t, expect.get("title", "")):
             add("tag", f"нет тега {t} в названии")
@@ -156,7 +159,7 @@ def audit_channel(camps: dict, limit: int | None = 30, progress=None, own: str =
             try:
                 f = _download(vid, tmp, cookies)
                 if f:
-                    r = check(f, {**exp, "tags": ""})   # теги уже проверили выше — и в описании тоже
+                    r = check(f, {**exp, "tags": "", "title": ""})   # теги уже проверили выше — и в описании тоже
                     probs += [p for p in r["problems"] if not p.startswith("нет тега")]
                     seen = True
                     f.unlink(missing_ok=True)
