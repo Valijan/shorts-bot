@@ -812,6 +812,17 @@ def _hold_ban(mf: Path, meta: dict, ban: str):
     mf.write_text(json.dumps(meta, ensure_ascii=False))
 
 
+def allow(cid: str):
+    """Владелец посмотрел и решил выложить: замечания проверки больше не держат клип."""
+    mf = B.OUTBOX / f"{cid}.json"
+    meta = store.read_json(mf, {}) or {}
+    meta["qa_ok"] = True
+    if meta.get("rights") == "claim":   # блокировку пропустить нельзя
+        meta.pop("rights")
+        meta["rights_ok"] = True
+    mf.write_text(json.dumps(meta, ensure_ascii=False))
+
+
 def hold_banned() -> int:
     """Фильм запретили: его готовые клипы убираем из очереди разом. Возвращает, сколько их."""
     held, busy = set(), _busy_cids()
@@ -1368,17 +1379,19 @@ def home_view():
                   + f" <i>(посчитано {_ago(e['ts'])} назад)</i>"]
     rc = ready_clips()
     todo, rows = [], []
+    if app := cards.app_btn():
+        rows.append([app])
     if (n := sum(1 for x in rc if x[2] == "wait")):
         todo.append(f"✋ {n} клип(ов) ждут твоего «выложить»")
         rows.append([Btn(text=f"✅ Выложить все {n}", callback_data="ui:q_pub"),
                      Btn(text="👀 Посмотреть", callback_data="ui:queue")])
     if (n := sum(1 for x in rc if x[2] == "ask")):
         todo.append(f"❓ {n} клип(ов) — не прошли проверку или могли уже выйти")
-        if not rows:
+        if len(rows) == bool(app):
             rows.append([Btn(text="👀 Посмотреть", callback_data="ui:queue")])
     if (n := sum(1 for x in rc if x[2] == "adult")):
         todo.append(f"🔞 {n} клип(ов) 18+ — выложить или нет")
-        if not rows:
+        if len(rows) == bool(app):
             rows.append([Btn(text="👀 Решить", callback_data="ui:queue")])
     todo += [f"🛑 {ytupload.CHANNELS[c]['name']}: загрузки на паузе" for c in ytupload.CHANNELS if ytupload.paused(c)]
     if todo:
@@ -1533,7 +1546,10 @@ def pub_view():
     waves = wave_rows() if sched == "waves" else []
     again = [Btn(text=f"▶️ Включить {plat_label(_plat_key(p, ch))} сейчас", callback_data=f"ui:plat_on:{p}:{ch}")
              for p, ch, _ in off]
-    return text, kb(modes, pl, kpl, *([b] for b in again), sc, *waves,
+    app = cards.on()
+    look = [Btn(text="🎬 Клипы на решение: " + ("одним окном" if app else "все в чат"),
+                callback_data=f"ui:g:cards:{'off' if app else 'on'}")]
+    return text, kb(modes, look, pl, kpl, *([b] for b in again), sc, *waves,
                     [Btn(text="🔑 Аккаунты и доступ", callback_data="ui:accounts"),
                      Btn(text="📲 Старые клипы", callback_data="ui:repost")],
                     [Btn(text="❓ Что здесь что", callback_data="ui:help_pub"), back()])
@@ -1853,6 +1869,9 @@ async def live_home(bot: Bot):
 
 async def show(target, view, edit=True):
     text, markup = view
+    msg = target.message if isinstance(target, CallbackQuery) else target
+    if msg and getattr(getattr(msg, "chat", None), "id", 1) < 0:
+        markup = panel.for_chat(msg.chat.id, markup)
     if edit and isinstance(target, CallbackQuery):
         try:
             await target.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
@@ -1983,6 +2002,8 @@ def queue_view():
     keep = _gint("q_keep", 30)
     if sched_mode() == "waves" and any(len(chan_queue(ch)) > keep for ch in B.CHAN_ICON):
         rows.append([Btn(text=f"🧹 Оставить {keep} свежих", callback_data="ui:q_keep")])
+    if (n := len(cards.pending())):
+        rows.append([Btn(text=f"👀 Решать по одному ({n})", callback_data="ui:card")])
     if any(x[2] == "wait" for x in rc):
         rows.append([Btn(text="📤 Выложить все, что ждут", callback_data="ui:q_pub")])
     if (n := sum(1 for x in rc if x[2] == "ask")):
@@ -2221,6 +2242,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, auto_view())
     elif act == "queue":
         await show(c, queue_view())
+    elif act == "card":
+        await cards.on_card(c, bot, parts)
+        return
     elif act in ("sent_ok", "sent_no"):   # владелец посмотрел на канале, вышел ли клип
         cid = parts[2]
         mf = B.OUTBOX / f"{cid}.json"
@@ -2255,7 +2279,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             pass
         return
     elif act in ("q_pub", "q_ask"):
-        todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")]
+        todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")
+                and cid not in cards.HOLD]   # только что решён в приложении
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
@@ -2342,11 +2367,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         meta = store.read_json(mf, {}) or {}
         if not meta:
             return await c.answer("Клип уже удалён", show_alert=True)
-        meta["qa_ok"] = True
-        if meta.get("rights") == "claim":   # блокировку пропустить нельзя
-            meta.pop("rights")
-            meta["rights_ok"] = True
-        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        allow(cid)
         await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer("Поставил в очередь на выкладку")
         try:
@@ -2507,3 +2528,6 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "help":
         await show(c, (HELP, kb([back()])))
     await c.answer()
+
+
+from . import cards  # noqa: E402  (в конце: cards использует функции этого файла)

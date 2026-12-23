@@ -117,24 +117,32 @@ def upcoming(now: datetime, state: dict, times: list, n: int, gap: int, count: i
     return out
 
 
-def order(items: list, meta_of, made_of=None) -> list:
-    """Порядок выхода: сначала клипы кампаний (пока идёт учёт просмотров), потом остальные.
-    С made_of (время создания клипа) — от свежих к старым: новая нарезка не ждёт неделями за завалом.
-    Части одной сцены фильма идут подряд и по порядку частей (время серии — по самой ранней части)."""
-    if made_of is None:
-        return sorted(items, key=lambda it: 0 if meta_of(it[0]).get("camp") else 1)
+def sort_keys(items: list, meta_of, made_of) -> dict:
+    """Ключ порядка каждого клипа. «ord» в данных клипа — место, которое владелец выбрал вручную."""
     metas = {it[0]: meta_of(it[0]) for it in items}
     made = {it[0]: made_of(it[0]) for it in items}
     group: dict = {}
     for c, m in metas.items():
         if m.get("series"):
             group[m["series"]] = min(group.get(m["series"], made[c]), made[c])
+    out = {}
+    for c, m in metas.items():
+        t = group[m["series"]] if m.get("series") else made[c]
+        out[c] = tuple(m.get("ord") or (0 if m.get("camp") else 1, -t, m.get("series") or "", m.get("part", 0)))
+    for s in group:   # места сцены раздаём её частям по порядку: вторая часть никогда не выйдет раньше первой
+        ids = sorted((c for c, m in metas.items() if m.get("series") == s), key=lambda c: (metas[c].get("part", 0), out[c]))
+        out.update(zip(ids, sorted(out[c] for c in ids)))
+    return out
 
-    def key(it):
-        m = metas[it[0]]
-        t = group[m["series"]] if m.get("series") else made[it[0]]
-        return (0 if m.get("camp") else 1, -t, m.get("series") or "", m.get("part", 0))
-    return sorted(items, key=key)
+
+def order(items: list, meta_of, made_of=None) -> list:
+    """Порядок выхода: сначала клипы кампаний (пока идёт учёт просмотров), потом остальные.
+    С made_of (время создания клипа) — от свежих к старым: новая нарезка не ждёт неделями за завалом.
+    Части одной сцены фильма идут подряд и по порядку частей (время серии — по самой ранней части)."""
+    if made_of is None:
+        return sorted(items, key=lambda it: 0 if meta_of(it[0]).get("camp") else 1)
+    keys = sort_keys(items, meta_of, made_of)
+    return sorted(items, key=lambda it: keys[it[0]])
 
 
 def per_day(times: list, n: int) -> int:

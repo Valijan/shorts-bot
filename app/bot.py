@@ -98,7 +98,7 @@ GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "waves", "yt_channel": "",
                    "waves": "1200-1900", "wave_n": 5, "wave_gap": 20, "pause_game": "off", "pause_kino": "off",
-                   "vod_auto": "on", "vod_chat": 0}
+                   "vod_auto": "on", "vod_chat": 0, "cards": "on"}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
@@ -153,7 +153,7 @@ MENUS = {
 GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
                "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat",
-               "q_ttl_days", "q_keep", "q_since"}
+               "q_ttl_days", "q_keep", "q_since", "cards"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
@@ -1275,6 +1275,7 @@ async def do_update(m: Message):
             PLANNED["exit"] = True
             jobs_sync()
         finally:
+            tunnel.kill_old()
             os._exit(0)
 
 
@@ -4695,10 +4696,13 @@ async def worker(bot: Bot):
                    if r.get("yt_dup") else "")
             if len(cap) + len(dup) <= 1024:   # длиннее Telegram не примет, и упала бы вся нарезка
                 cap, dup = cap + dup, ""
-            await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
-                                 height=r.get("h", 1920),
-                                 duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
-                                 request_timeout=600, reply_markup=kb)
+            if yt and (yt["mode"] == "button" or yt["block"]) and cards.for_chat(chat):
+                cards.new_clip(chat)   # клип ждёт решения: одно сообщение на всех, а не видео за видео
+            else:
+                await bot.send_video(chat, FSInputFile(r["path"]), caption=cap, width=r.get("w", 1080),
+                                     height=r.get("h", 1920),
+                                     duration=int(r.get("dur") or (r["end"] - r["start"])), supports_streaming=True,
+                                     request_timeout=600, reply_markup=kb)
             if dup:
                 await bot.send_message(chat, dup.strip(), disable_web_page_preview=True)
             if not yt and r.get("cover") and Path(r["cover"]).exists():   # с публикацией обложка — в «Деталях»
@@ -5246,6 +5250,7 @@ async def heartbeat(beat: Path, bot: Bot):
                                        + (" Продолжу это видео сам." if job.get("type") == "new" else "")), 30)
             except Exception:
                 pass
+            tunnel.kill_old()
             os._exit(6)
         await asyncio.sleep(20)
 
@@ -5261,6 +5266,7 @@ def clean_leftovers():
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
 ui.B = sys.modules[__name__]
+from . import cards, tunnel, webapp  # noqa: E402
 
 
 async def main():
@@ -5322,6 +5328,8 @@ async def main():
     asyncio.create_task(ui.scheduler(bot))
     asyncio.create_task(ui.autopilot(bot))
     asyncio.create_task(ui.live_home(bot))
+    asyncio.create_task(webapp.start(bot, cfg.BOT_TOKEN))
+    asyncio.create_task(cards.feed(bot, lambda: next(iter(cfg.ALLOWED_USERS), 0)))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
         cmds = [BotCommand(command=c, description=d) for c, d in MENU_COMMANDS]

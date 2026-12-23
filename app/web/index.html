@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Клипы</title>
+<script src="https://telegram.org/js/telegram-web-app.js" nonce="{{nonce}}"></script>
+<style>
+:root{--bg:var(--tg-theme-bg-color,#fff);--ink:var(--tg-theme-text-color,#16181b);--dim:var(--tg-theme-hint-color,#6d7680);
+--card:var(--tg-theme-secondary-bg-color,#eef0f2);--go:#1c8a55;--no:#c8372d;--game:#2f6fd6;--kino:#b8661a;--b:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overscroll-behavior:none}
+body{background:var(--bg);color:var(--ink);font:16px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;height:var(--tg-viewport-stable-height,100dvh);overflow:hidden}
+button{font:inherit;font-weight:600;line-height:1.2;border:0;color:inherit;background:none;cursor:pointer;min-height:48px;padding:0 14px;border-radius:14px}
+button:disabled{opacity:.38;cursor:default}button:focus-visible,input:focus-visible{outline:3px solid var(--game);outline-offset:2px}
+[hidden]{display:none!important}
+main{flex:1;min-height:0;position:relative}.pane{position:absolute;inset:0}
+nav{display:flex;border-top:1px solid color-mix(in srgb,var(--dim) 28%,transparent);padding-bottom:var(--b)}
+nav button{flex:1;min-height:54px;border-radius:0;color:var(--dim)}nav button[aria-selected=true]{color:var(--ink);box-shadow:inset 0 3px var(--ink)}
+#deck{display:flex;flex-direction:column;padding:10px 10px 12px;gap:10px}
+#stage{flex:1;min-height:0;position:relative}
+.clip{position:absolute;inset:0;border-radius:22px;overflow:hidden;background:#0c0d0f;color:#fff;touch-action:none;user-select:none}
+.clip.back{transform:scale(.95);opacity:.55;pointer-events:none}
+.clip video{width:100%;height:100%;object-fit:contain;display:block;pointer-events:none}
+.say{position:absolute;inset:auto 0 0;padding:70px 16px 12px;background:linear-gradient(transparent,#000d 62%);pointer-events:none}
+.say h1{font-size:19px;line-height:1.25;margin:4px 0 6px;font-weight:700;overflow-wrap:anywhere}.say p{margin:0 0 4px;font-size:15px;color:#dfe3e6}
+.tag{display:inline-block;border-radius:7px;padding:3px 9px;font-size:14px;font-weight:600;color:#fff;background:var(--game)}.tag.kino{background:var(--kino)}
+.warn{background:#ffd54a;color:#211a00!important;border-radius:9px;padding:7px 10px;font-weight:600}.warn.stop{background:#ff8175;color:#2b0500!important}
+.mark{position:absolute;top:34px;border:4px solid;border-radius:12px;padding:6px 14px;font-size:25px;font-weight:800;opacity:0;background:#000a}
+.mark.y{left:18px;color:#5fe39d;transform:rotate(-10deg)}.mark.n{right:18px;color:#ff8c82;transform:rotate(10deg)}
+.top{position:absolute;inset:12px 12px auto;display:flex;justify-content:space-between;align-items:center;pointer-events:none;z-index:2}
+.top span,.top button{background:#000a;color:#fff;border-radius:12px;padding:0 13px;min-height:44px;display:grid;place-items:center;font-size:15px;font-weight:600;pointer-events:auto}
+.wait{position:absolute;inset:0;display:grid;place-items:center;font-size:15px;color:#dfe3e6;pointer-events:none}
+.seek{pointer-events:auto;width:100%;height:28px;margin:4px 0 0;accent-color:#fff;touch-action:none}
+.act{display:grid;grid-template-columns:1fr .8fr 1fr;gap:8px}.act button{min-height:56px;color:#fff;background:var(--no)}.act button:nth-child(2){background:var(--card);color:var(--ink)}.act button:nth-child(3){background:var(--go)}
+#undo{position:absolute;inset:auto 12px 82px;background:#16181b;color:#fff;border-radius:14px;display:flex;align-items:center;justify-content:space-between;padding-left:16px;z-index:6;box-shadow:0 6px 24px #0006}#undo button{color:#8ec5ff}
+.empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;padding:24px}.empty b{font-size:25px;line-height:1.2}.empty p{margin:0;color:var(--dim);max-width:30ch}.empty button{background:var(--card);margin-top:10px}
+#plan{overflow-y:auto;padding:12px 12px 28px}
+.chips{display:flex;gap:8px}.chips button{min-height:44px;background:var(--card);color:var(--dim)}.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+h2{font-size:22px;margin:22px 4px 8px}.hold{margin:12px 0 0;padding:11px 14px;border-radius:14px;background:color-mix(in srgb,#ffb300 24%,var(--bg))}
+.row{display:grid;grid-template-columns:50px 46px 1fr;gap:12px;align-items:center;width:100%;text-align:left;padding:8px;font-weight:400}
+.item{border-radius:16px}.item.open{background:var(--card)}
+.row time{font-weight:700;font-variant-numeric:tabular-nums;text-align:center}.row img,.row i{width:46px;height:62px;border-radius:9px;object-fit:cover;background:var(--card);display:block}
+.row b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-weight:600;overflow-wrap:anywhere}.row small{font-size:14px;color:var(--dim)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--game);margin-right:6px}.dot.kino{background:var(--kino)}
+.ed{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:2px 8px 10px}.ed button{background:var(--bg)}.ed button:last-child{color:var(--no)}
+.free{margin:4px 8px 4px 70px;padding:10px 14px;border:2px dashed color-mix(in srgb,var(--dim) 45%,transparent);border-radius:14px;color:var(--dim);font-size:15px}
+#toast{position:absolute;inset:14px 14px auto;background:var(--no);color:#fff;border-radius:14px;padding:13px 16px;z-index:9;font-weight:600}
+</style></head><body>
+<main><div id="deck" class="pane" hidden></div><div id="plan" class="pane" hidden></div><div id="msg" class="pane empty">Загружаю…</div>
+<div id="undo" role="status" hidden><span></span><button>Отменить</button></div><div id="toast" role="alert" hidden></div></main>
+<nav role="tablist"><button role="tab" data-t="deck">Решения</button><button role="tab" data-t="plan">План</button></nav>
+<script nonce="{{nonce}}">{
+const $=i=>document.getElementById(i),tg=window.Telegram&&window.Telegram.WebApp;
+const init=(tg&&tg.initData)||new URLSearchParams(location.hash.slice(1)).get('tgWebAppData')||'';
+if(tg){tg.ready();tg.expand();try{tg.disableVerticalSwipes()}catch(e){}}
+const buzz=k=>{try{tg.HapticFeedback.impactOccurred(k||'light')}catch(e){}};
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+let tab='deck',clips=[],got=0,done={yes:0,no:0},sound=false,filter='',open='',cur=null,ut=0,tt=0,hidden=new Set();
+async function api(p,body){
+  let r;try{r=await fetch('/api/'+p,{method:body?'POST':'GET',headers:{'X-Init':init,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined})}
+  catch(e){throw Error('Нет связи с ботом. Проверь, включён ли ПК.')}
+  if(r.status==403)throw Error(init?'Доступ закрыт. Закрой приложение и открой снова из чата с ботом.':'Открой это из чата с ботом.');
+  if(r.status==409)throw Error((await r.json()).error);
+  if(!r.ok)throw Error('Бот не ответил. Закрой приложение и открой снова из чата.');
+  return r.json()}
+function toast(t){$('toast').textContent=t;$('toast').hidden=false;clearTimeout(tt);tt=setTimeout(()=>$('toast').hidden=true,4500)}
+function say(big,small,btn,fn){const m=$('msg');m.replaceChildren(el('b','',big));if(small)m.append(el('p','',small));if(btn){const b=el('button','',btn);b.onclick=fn;m.append(b)}m.hidden=false;$('deck').hidden=$('plan').hidden=true}
+const fail=e=>say('Не получилось',e.message,'Повторить',()=>go(tab));
+
+// ---------- решения ----------
+async function loadClips(){const d=await api('cards');got=Date.now();clips=d.clips.filter(c=>!hidden.has(c.id));clips.left=d.left}
+function build(c,back){
+  const x=el('div','clip'+(back?' back':'')),v=el('video');x.v=v;x.c=c;
+  v.playsInline=true;v.loop=true;v.muted=!sound;v.preload=back?'metadata':'auto';if(c.cover)v.poster=c.cover;v.src=c.video;
+  const w=el('div','wait',''),s=el('div','say');x.append(v,w);
+  const tag=el('span','tag'+(c.chan=='kino'?' kino':''),c.name);s.append(tag,el('h1','',c.title));
+  if(c.stop)s.append(el('p','warn stop',c.stop));for(const n of c.notes.slice(0,3))s.append(el('p','warn',n));
+  if(c.when)s.append(el('p','',c.when[0].toUpperCase()+c.when.slice(1)));
+  const k=el('input','seek');k.type='range';k.min=0;k.max=1000;k.value=0;k.setAttribute('aria-label','Перемотка');s.append(k);
+  let drag=false;k.oninput=()=>{drag=true;if(v.duration)v.currentTime=k.value/1000*v.duration};k.onchange=()=>drag=false;
+  for(const n of['pointerdown','pointermove','pointerup'])k.addEventListener(n,e=>e.stopPropagation());
+  v.ontimeupdate=()=>{if(!drag&&v.duration)k.value=v.currentTime/v.duration*1000};
+  v.onwaiting=()=>w.textContent='Загружаю видео…';v.onplaying=()=>w.textContent='';v.oncanplaythrough=()=>{if(!back||cur==x)warm()};
+  v.onerror=()=>{if(cur!=x)return;if(!x.again){x.again=1;loadClips().then(render).catch(fail)}else w.textContent='Видео не открылось, решить можно по названию'};
+  x.append(s,el('div','mark y','ВЫЛОЖИТЬ'),el('div','mark n','УДАЛИТЬ'));return x}
+let next=null;const warm=()=>{if(next)next.v.preload='auto'};
+function play(x){x.v.muted=!sound;x.v.play().catch(()=>{x.v.muted=true;x.v.play().catch(()=>{x.querySelector('.wait').textContent='Нажми, чтобы запустить'})})}
+function stopAll(){document.querySelectorAll('video').forEach(v=>{v.pause();v.removeAttribute('src');v.load()});cur=next=null}
+function render(){
+  if(tab!='deck')return;stopAll();
+  if(!clips.length){const n=done.yes+done.no;say(n?'Всё решено':'Решать нечего',n?`Выложить: ${done.yes}, удалить: ${done.no}`:'Новые клипы появятся здесь сами.','Обновить',()=>go('deck'));return}
+  $('msg').hidden=true;$('deck').hidden=false;
+  const st=el('div');st.id='stage';const top=el('div','top'),n=el('span','',''),s=el('button','','');n.id='left';
+  const lab=()=>{s.textContent=sound?'Звук включён':'Включить звук'};lab();s.onclick=()=>{sound=!sound;lab();if(cur){cur.v.muted=!sound;play(cur)}};
+  top.append(n,s);st.append(top);
+  const a=el('div','act');for(const[t,k]of[['Удалить','no'],['Позже','later'],['Выложить','yes']]){const b=el('button','',t);b.dataset.k=k;b.onclick=()=>pick(k);a.append(b)}
+  $('deck').replaceChildren(st,a);show()}
+function show(){
+  const st=$('stage');
+  if(!cur){cur=build(clips[0]);st.prepend(cur)}
+  next=null;if(clips[1]){next=build(clips[1],true);st.prepend(next)}
+  swipe(cur);play(cur);count()}
+function count(){$('left').textContent='Осталось: '+Math.max(clips.length,(clips.left||0)-(clips.gone||0));$('deck').querySelector('[data-k=yes]').disabled=!!clips[0].stop}
+function step(dir){
+  const x=cur;cur=null;x.style.transition='transform .22s ease-in,opacity .22s';x.style.transform=`translate(${dir*130}%,${dir?0:-20}%) rotate(${dir*14}deg)`;x.style.opacity=0;
+  x.v.pause();x.v.removeAttribute('src');x.v.load();setTimeout(()=>x.remove(),240);
+  if(!clips.length)return setTimeout(render,240);
+  if(Date.now()-got>6e5){return loadClips().then(render).catch(fail)}
+  if(next){cur=next;cur.classList.remove('back');cur.v.preload='auto'}show()}
+let busy=false;
+async function pick(k){
+  $('toast').hidden=true;
+  const c=clips[0];if(!c||!cur)return;if(busy)return back(cur);
+  if(k=='yes'&&c.stop){buzz('heavy');toast(c.stop);back(cur);return}
+  if(k=='later'){if(clips.length<2)return toast('Это последний клип');clips.push(clips.shift());return step(0)}
+  busy=true;clips.shift();hidden.add(c.id);done[k]++;buzz('medium');step(k=='yes'?1:-1);
+  try{const r=await api('act',{id:c.id,do:k});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
+    if(clips.length){if(cur)count()}else loadClips().then(()=>setTimeout(render,250)).catch(fail)}
+  catch(e){done[k]--;hidden.delete(c.id);toast(e.message);loadClips().then(render).catch(fail)}
+  busy=false}
+function undo(c,k,sec){
+  const u=$('undo');u.firstChild.textContent=k=='yes'?'Поставлю в очередь':'Удалю клип';u.hidden=false;clearTimeout(ut);ut=setTimeout(()=>u.hidden=true,(sec-1)*1000);
+  u.lastChild.onclick=async()=>{u.hidden=true;try{await api('act',{id:c.id,do:'undo'});done[k]--;hidden.delete(c.id);const g=clips.gone,l=clips.left;clips=[c,...clips.filter(x=>x.id!=c.id)];clips.left=l;clips.gone=(g||1)-1;tab=='deck'?render():go('deck')}catch(e){toast(e.message)}}}
+function back(x){x.style.transition='transform .2s';x.style.transform='';x.querySelectorAll('.mark').forEach(m=>m.style.opacity=0)}
+function swipe(x){
+  let x0=0,y0=0,dx=0,id=null;const y=x.querySelector('.y'),n=x.querySelector('.n');
+  x.onpointerdown=e=>{if(id!==null)return;id=e.pointerId;x0=e.clientX;y0=e.clientY;dx=0;x.setPointerCapture(id);x.style.transition='none'};
+  x.onpointermove=e=>{if(e.pointerId!==id)return;dx=e.clientX-x0;x.style.transform=`translateX(${dx}px) rotate(${dx/28}deg)`;y.style.opacity=Math.min(1,Math.max(0,dx/90));n.style.opacity=Math.min(1,Math.max(0,-dx/90))};
+  x.onpointerup=e=>{if(e.pointerId!==id)return;id=null;const lim=Math.min(130,x.clientWidth*.32);
+    if(dx>lim)pick('yes');else if(dx<-lim)pick('no');else{back(x);if(Math.abs(dx)<8&&Math.abs(e.clientY-y0)<8){if(x.v.paused)play(x);else{x.v.pause();x.querySelector('.wait').textContent='Пауза'}}}};
+  x.onpointercancel=()=>{id=null;back(x)}}
+
+// ---------- план ----------
+let P=null;
+async function loadPlan(){P=await api('plan');if(tab!='plan')return;$('msg').hidden=true;$('plan').hidden=false;drawPlan()}
+function drawPlan(){
+  const p=$('plan'),y=p.scrollTop,ok=x=>!filter||x.chan==filter,ch=el('div','chips');
+  for(const[k,t]of[['','Все'],['game','Игры'],['kino','Кино']]){const b=el('button','',t);b.setAttribute('aria-pressed',filter==k);b.onclick=()=>{filter=k;drawPlan()};ch.append(b)}
+  p.replaceChildren(ch);
+  for(const h of P.hold.filter(ok))p.append(el('div','hold',(h.chan=='kino'?'Кино':'Игры')+': '+h.why));
+  const all=[...P.items.filter(ok),...P.free.filter(ok).map(f=>({...f,free:1}))].sort((a,b)=>(!a.ts-!b.ts)||a.ts-b.ts);
+  if(!all.length){const e=el('div','empty');e.style.height='70%';e.append(el('b','','В плане пусто'),el('p','','Выбери клипы на вкладке «Решения», и они встанут сюда.'));p.append(e)}
+  let day=null;for(const x of all){
+    const d=x.ts?x.day:'Без времени';if(d!==day){day=d;p.append(el('h2','',d))}
+    if(x.free){const w=x.n%10==1&&x.n%100!=11?'место':x.n%10>1&&x.n%10<5&&(x.n%100<10||x.n%100>20)?'места':'мест';p.append(el('div','free',`${x.time} · ${x.chan=='kino'?'Кино':'Игры'}: свободно ${x.n} ${w}`));continue}
+    const it=el('div','item'+(open==x.id?' open':'')),r=el('button','row'),t=el('div'),s=el('small');
+    r.append(el('time','',x.time||'—'));if(x.cover){const i=el('img');i.src=x.cover;i.alt='';i.loading='lazy';r.append(i)}else r.append(el('i'));
+    s.append(el('span','dot'+(x.chan=='kino'?' kino':'')),[x.chan=='kino'?'Кино':'Игры',x.where,x.why].filter(Boolean).join(' · '));
+    t.append(el('b','',x.title),s);r.append(t);r.disabled=!x.off;if(!x.off)r.style.opacity=1;r.setAttribute('aria-expanded',open==x.id);
+    r.onclick=()=>{open=open==x.id?'':x.id;drawPlan()};it.append(r);
+    if(open==x.id&&x.off){const e=el('div','ed');for(const[l,k,on]of[['Раньше','up',x.up],['Позже','down',x.down],['Снять','off',1]]){const b=el('button','',l);b.disabled=!on;b.onclick=()=>change(x.id,k);e.append(b)}it.append(e)}
+    p.append(it)}
+  p.scrollTop=y}
+async function change(id,k){if(busy)return;busy=true;buzz();try{await api('act',{id,do:k});if(k=='off'){open='';hidden.delete(id)}await loadPlan()}catch(e){toast(e.message);loadPlan().catch(fail)}busy=false}
+
+function go(t){
+  tab=t;document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-selected',b.dataset.t==t));
+  if(t=='deck'){$('plan').hidden=true;loadClips().then(render).catch(fail)}else{stopAll();$('deck').hidden=true;loadPlan().catch(fail)}}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>go(b.dataset.t));
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(cur)cur.v.pause()}else if(Date.now()-got>6e5)go(tab);else if(tab=='plan')loadPlan().catch(fail)});
+setInterval(()=>{if(tab=='plan'&&!document.hidden&&!busy)loadPlan().catch(()=>{})},30000);
+go('deck');
+}</script></body></html>

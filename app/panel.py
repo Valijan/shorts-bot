@@ -22,6 +22,19 @@ INFLIGHT: set[tuple] = set()          # Главные, которые прав�
 MAX_TEXT = 3800
 
 
+def sig(text: str, markup=None) -> str:
+    """Что сейчас в сообщении: текст и кнопки (адрес приложения на кнопке меняется и без текста)."""
+    return text + "\0" + (markup.model_dump_json(exclude_none=True) if hasattr(markup, "model_dump_json") else "")
+
+
+def for_chat(chat: int, markup):
+    """Кнопки, открывающие приложение, Telegram принимает только в личке — в группе убираем их."""
+    if chat > 0 or not hasattr(markup, "inline_keyboard"):
+        return markup
+    rows = [[b for b in r if not b.web_app] for r in markup.inline_keyboard]
+    return markup.model_copy(update={"inline_keyboard": [r for r in rows if r]})
+
+
 def _load(path) -> dict:
     return store.read_json(path, {}) or {}
 
@@ -81,9 +94,11 @@ async def _set_top(bot, chat: int, mid: int):
 async def open_home(m, view):
     """Главная по кнопке: новая внизу чата, прошлая открытая убирается, закреплённая остаётся."""
     text, markup = await asyncio.to_thread(view)
+    if getattr(getattr(m, "chat", None), "id", 1) < 0:
+        markup = for_chat(m.chat.id, markup)
     msg = await m.answer(text, reply_markup=markup, disable_web_page_preview=True)
     if _mine(msg.chat.id):
-        LAST[(msg.chat.id, msg.message_id)] = text
+        LAST[(msg.chat.id, msg.message_id)] = sig(text, markup)
         await _set_top(m.bot, msg.chat.id, msg.message_id)
 
 
@@ -91,6 +106,7 @@ async def refresh(bot, view, owner: int = 0):
     """Один проход: закрепить Главную владельцу, если её нет, и обновить все живые Главные."""
     d = _load(PANEL)
     text, markup = await asyncio.to_thread(view)   # один раз на проход: читает файлы всей очереди
+    now = sig(text, markup)
     if _mine(owner, owner) and not (d.get(str(owner)) or {}).get("pin") and RETRY_PIN.get(owner, 0) <= time.time():
         RETRY_PIN[owner] = time.time() + 3600   # не вышло отправить или записать — следующая попытка через час
         try:
@@ -103,7 +119,7 @@ async def refresh(bot, view, owner: int = 0):
             d.setdefault(str(owner), {})["pin"] = msg.message_id
             store.write_json(PANEL, d)
             RETRY_PIN.pop(owner, None)
-            LAST[(owner, msg.message_id)] = text
+            LAST[(owner, msg.message_id)] = now
             try:
                 await bot.pin_chat_message(owner, msg.message_id, disable_notification=True)
             except Exception as e:
@@ -117,14 +133,14 @@ async def refresh(bot, view, owner: int = 0):
             if time.time() - AWAY.get(key, 0) < AWAY_BACK:
                 continue
             AWAY.pop(key, None)
-            if LAST.get(key) == text:
+            if LAST.get(key) == now:
                 continue
             INFLIGHT.add(key)
             try:
                 await bot.edit_message_text(text, chat_id=key[0], message_id=mid, reply_markup=markup,
                                             disable_web_page_preview=True)
                 if key not in AWAY:   # пока правка шла, могли открыть раздел
-                    LAST[key] = text
+                    LAST[key] = now
             except (TelegramForbiddenError, TelegramMigrateToChat) as e:
                 log.warning("Главная в чате %s больше не нужна: %s", chat, e)
                 RETRY_PIN[key[0]] = time.time() + 3600
@@ -132,7 +148,7 @@ async def refresh(bot, view, owner: int = 0):
                 break
             except TelegramBadRequest as e:
                 if "not modified" in str(e):
-                    LAST[key] = text
+                    LAST[key] = now
                 elif _gone(e):   # сообщение удалили: закреплённое появится заново, открытое — забываем
                     d = _load(PANEL)
                     if (d.get(chat) or {}).get(kind) == mid:
