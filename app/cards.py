@@ -1,0 +1,340 @@
+"""Решения по клипам и план выхода: одна логика для мини-приложения и для чата."""
+import asyncio
+import html
+import logging
+import time
+from datetime import timedelta
+
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import FSInputFile, InlineKeyboardButton as Btn, WebAppInfo
+
+from . import config as cfg
+from . import panel, pubsched, store, tunnel, ui, ytupload
+
+log = logging.getLogger(__name__)
+FEED = cfg.DATA_DIR / "cards.json"   # одно сообщение «Ждут решения»: {"chat", "mid", "sig"}
+HOLD_S = 10                          # столько секунд решение можно отменить; файл до этого цел
+HOLD: dict = {}                      # клип → {"act", "task"}: решение принято, но ещё не выполнено
+DIRTY: dict = {}                     # чат → когда туда пришёл новый клип, о котором ещё не сказали
+
+
+class Refuse(Exception):
+    """Действие невозможно; текст — причина для владельца."""
+
+
+def on() -> bool:
+    return ui.B.get_global().get("cards", "on") == "on"
+
+
+def for_chat(chat: int) -> bool:
+    """Клипы на решение идут карточками только владельцу в личку: в группе и у гостя всё как раньше."""
+    return on() and panel._mine(chat)
+
+
+def _save(cid: str, meta: dict):
+    (ui.B.OUTBOX / f"{cid}.json").write_text(ui.json.dumps(meta, ensure_ascii=False))
+
+
+# ---------- решения ----------
+
+def pending() -> list[tuple[str, dict]]:
+    """Клипы, ждущие решения, свежие первыми. Те, что могли уже выйти, решаются в чате: там ссылка на канал."""
+    out = [(cid, m) for cid, m, state in ui.ready_clips()
+           if state in ("wait", "ask", "adult") and not m.get("approved") and not m.get("yt_sent") and cid not in HOLD]
+    return out[::-1]
+
+
+def why_not(meta: dict) -> str:
+    """Почему клип нельзя выложить; пусто — можно."""
+    if meta.get("rights") == "block":
+        return "YouTube заблокирует этот ролик: авторские права"
+    if meta.get("content") == "movie" and (ban := ui.B.film_banned(ui.clip_film(meta.get("title", "")))):
+        return f"«{ban}» в списке /banfilm"
+    return ""
+
+
+def info(cid: str, meta: dict) -> dict:
+    ch = ui.B.meta_chan(meta)
+    stop = why_not(meta)
+    notes = [] if stop else [str(x) for x in meta.get("qa") or []]
+    if meta.get("adult"):
+        notes.append("похоже на 18+" + (f": {', '.join(meta['reasons'])}" if meta.get("reasons") else ""))
+    q = ui._q() + [[cid, 0]]
+    pos = next((k for k, x in enumerate(ui.chan_queue(ch, q), 1) if x[0] == cid), 0)
+    when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
+    return {"id": cid, "title": ui._no_tags(meta.get("title") or "Клип"), "chan": ch, "name": ui.B.chan_name(ch),
+            "when": when, "notes": notes, "stop": stop, "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
+
+
+def decide(bot, cid: str, act: str, chat: int):
+    """Решение принято. Выполнится через HOLD_S секунд, до этого его можно отменить."""
+    meta = dict(pending()).get(cid)
+    if meta is None:
+        raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
+    if act == "yes" and (stop := why_not(meta)):
+        raise Refuse(stop)
+    HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat))}
+
+
+def undo(cid: str):
+    x = HOLD.pop(cid, None)
+    if not x:
+        raise Refuse("Поздно: решение уже выполнено")
+    x["task"].cancel()
+
+
+async def _later(bot, cid: str, act: str, chat: int):
+    await asyncio.sleep(HOLD_S)
+    HOLD.pop(cid, None)
+    try:
+        if cid not in dict(pending()):   # за эти секунды клип решили в чате
+            return
+        if act == "yes":
+            ui.allow(cid)
+            await ui.pub_enqueue(bot, cid, chat, silent=True)
+        else:
+            await _delete(cid)
+    except Exception:
+        log.exception("решение по клипу %s", cid)
+
+
+async def _delete(cid: str):
+    ui._q_save([x for x in ui._q() if x[0] != cid])
+    (ui.B.OUTBOX / f"{cid}.json").unlink(missing_ok=True)   # без меты клип сразу исчезает отовсюду
+    for ext in ("mp4", "jpg"):
+        f = ui.B.OUTBOX / f"{cid}.{ext}"
+        for _ in range(30):   # Windows не удаляет файл, пока телефон докачивает из него видео
+            try:
+                f.unlink(missing_ok=True)
+                break
+            except OSError:
+                await asyncio.sleep(2)
+        else:
+            log.warning("не удалил %s: файл занят", f.name)
+
+
+# ---------- план ----------
+
+def _hold(ch: str) -> str:
+    """Почему канал сейчас ничего не выкладывает; пусто — работает."""
+    if ui.B.get_global().get(f"pause_{ch}") == "on":
+        return "канал на паузе"
+    return ui.yt_held(ch)
+
+
+def _slots(ch: str, q: list) -> list:
+    """Очереди канала так, как их выпускает расписание: (слот, клипы по порядку, сколько за волну)."""
+    side = [x for x in q if ui.B.yt_chan(x[0]) == ch and ui.side_only(ui._meta(x[0]))]
+    n = ui.wave_cfg()[1]
+    return [(ch, ui.chan_queue(ch, q), n),
+            (f"{ch}_side", pubsched.order(side, ui._meta, ui.made_ts), min(n, ui.SIDE_PER_WAVE))]
+
+
+def _day(t, now) -> str:
+    d = (t.date() - now.date()).days
+    return "Сегодня" if d <= 0 else "Завтра" if d == 1 else t.strftime("%d.%m")
+
+
+def _series(cid: str) -> str:
+    return ui._meta(cid).get("series") or ""
+
+
+def _row(cid: str, ch: str, **k) -> dict:
+    m = ui._meta(cid)
+    return {"id": cid, "title": ui._no_tags(m.get("title") or cid), "chan": ch,
+            "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists(), "ts": 0, "day": "", "time": "", "why": "",
+            "where": "", "up": False, "down": False, "off": False, **k}
+
+
+def plan() -> dict:
+    """Что и когда выйдет. Время считает та же функция, по которой бот показывает и выпускает волны."""
+    q, now, nxt = ui._q(), ui.now_local(), ui._next_load()
+    times, _, gap = ui.wave_cfg()
+    waves = ui.sched_mode() == "waves"
+    busy = ui._busy_cids() - {None}
+    items, free = [_row(c, ui.B.yt_chan(c), why="выкладывается сейчас") for c in busy if ui._meta(c)], []
+    for x in ui._retry_load():
+        if x[0] not in busy and (m := ui._meta(x[0])):
+            items.append(_row(x[0], ui.B.meta_chan(m), why=f"лимит YouTube, повторю {ui._fmt_ts(x[2])}"))
+    last = (now + timedelta(days=1)).date()
+    for ch in ui.B.CHAN_ICON:
+        hold = _hold(ch)
+        for slot, mine, per in _slots(ch, q):
+            mine = [x for x in mine if x[0] not in busy]
+            side = slot != ch
+            spare = 0 if side or not waves else pubsched.per_day(times, per) * 2
+            ts = pubsched.upcoming(now, ui._state(nxt, slot), times, per, gap, len(mine) + spare,
+                                   0 if side else ytupload.limit_until(ch)) if waves and (mine or spare) else []
+            for i, (cid, _) in enumerate(mine):
+                m = ui._meta(cid)
+                why = (ui.side_off(m, ch) or ("канал на паузе" if hold == "канал на паузе" else "")) if side else hold
+                t = ts[i] if i < len(ts) and not why else None
+                items.append(_row(
+                    cid, ch, off=True, why=why or ("" if t else "время пока неизвестно"),
+                    where="только " + ", ".join(ui.PLAT_NAMES.get(p, p) for p in ui._side_left(m)) if side else "",
+                    ts=t.timestamp() if t else 0, day=_day(t, now) if t else "", time=t.strftime("%H:%M") if t else "",
+                    up=i > 0 and not _same(cid, mine[i - 1][0]),
+                    down=i + 1 < len(mine) and not _same(cid, mine[i + 1][0])))
+            if side or hold:
+                continue
+            prev = None
+            for t in ts[len(mine):]:
+                if t.date() > last:
+                    break
+                if prev is not None and t - prev <= timedelta(minutes=gap * 1.5):
+                    free[-1]["n"] += 1
+                else:
+                    free.append({"chan": ch, "n": 1, "ts": t.timestamp(), "day": _day(t, now), "time": t.strftime("%H:%M")})
+                prev = t
+    items.sort(key=lambda x: (x["ts"] == 0, x["ts"]))
+    return {"items": items, "free": free, "waves": waves,
+            "hold": [{"chan": ch, "why": h} for ch in ui.B.CHAN_ICON if (h := _hold(ch))]}
+
+
+def _same(a: str, b: str) -> bool:
+    return bool(_series(a)) and _series(a) == _series(b)
+
+
+def move(cid: str, step: int):
+    """Клип меняется местом с соседом: каждый получает ключ порядка другого, остальных это не касается."""
+    if cid in ui._busy_cids():
+        raise Refuse("Клип уже выкладывается")
+    q = ui._q()
+    for ch in ui.B.CHAN_ICON:
+        for _, mine, _ in _slots(ch, q):
+            ids = [x[0] for x in mine]
+            if cid not in ids:
+                continue
+            i = ids.index(cid)
+            j = i + (1 if step > 0 else -1)
+            if not 0 <= j < len(ids):
+                raise Refuse("Дальше двигать некуда")
+            other = ids[j]
+            if _same(cid, other):
+                raise Refuse("Это части одной сцены, они выходят по порядку")
+            keys = pubsched.sort_keys(mine, ui._meta, ui.made_ts)
+            for a, b in ((cid, other), (other, cid)):
+                _save(a, {**ui._meta(a), "ord": list(keys[b])})
+            return
+    raise Refuse("Клипа уже нет в плане")
+
+
+def take_off(cid: str):
+    """Снять с плана: клип возвращается в решения, файл цел."""
+    if cid in ui._busy_cids():
+        raise Refuse("Клип уже выкладывается")
+    q = ui._q()
+    if cid not in {x[0] for x in q}:
+        raise Refuse("Клипа уже нет в плане")
+    ui._q_save([x for x in q if x[0] != cid])
+    meta = ui._meta(cid)
+    meta.pop("ord", None)
+    _save(cid, {**meta, "approved": False})
+
+
+# ---------- чат ----------
+
+def app_btn(text: str = "🎬 Клипы и план") -> Btn | None:
+    url = tunnel.STATE["url"]
+    return Btn(text=text, web_app=WebAppInfo(url=url + "/")) if url and on() else None
+
+
+def new_clip(chat: int):
+    DIRTY.setdefault(chat, time.time())
+
+
+def feed_view(n: int):
+    app = app_btn("🎬 Открыть")
+    text = f"🎬 <b>Ждут решения: {n}</b>"
+    if not app and tunnel.STATE["why"]:
+        text += "\nПриложение сейчас не открывается, решай здесь."
+    return text, ui.kb(*([[app]] if app else []), [Btn(text="Показать в чате", callback_data="ui:card")])
+
+
+async def _drop(bot, chat, mid):
+    try:
+        await bot.delete_message(chat, mid)
+    except TelegramBadRequest:   # уже удалено или старше 48 часов
+        pass
+
+
+async def feed_once(bot, owner: int = 0):
+    """Одно сообщение «Ждут решения: N»: новое — когда нарезка закончена, прошлое удаляется."""
+    d = store.read_json(FEED, {}) or {}
+    n = len(pending()) if on() else 0
+    if not n:
+        DIRTY.clear()
+        if d.get("mid"):
+            store.write_json(FEED, {})
+            await _drop(bot, d["chat"], d["mid"])
+        return
+    text, markup = feed_view(n)
+    sig = panel.sig(text, markup)
+    ready = [c for c, t in DIRTY.items() if not ui.B.STATE.get("job") or time.time() - t > 600]
+    chat = ready[0] if ready else owner if not d else 0
+    if chat and panel._mine(chat, owner):
+        DIRTY.clear()
+        msg = await bot.send_message(chat, text, reply_markup=markup, disable_notification=not ready)
+        store.write_json(FEED, {"chat": chat, "mid": msg.message_id, "sig": sig})
+        if d.get("mid"):
+            await _drop(bot, d["chat"], d["mid"])
+    elif d.get("mid") and d.get("sig") != sig:
+        try:
+            await bot.edit_message_text(text, chat_id=d["chat"], message_id=d["mid"], reply_markup=markup)
+        except TelegramBadRequest as e:
+            if panel._gone(e):   # владелец удалил сам — до новых клипов не повторяем
+                d["mid"] = 0
+        store.write_json(FEED, {**d, "sig": sig})
+
+
+async def feed(bot, owner):
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await feed_once(bot, owner())
+        except Exception:
+            log.exception("ждут решения")
+
+
+async def chat_card(bot, chat: int, old: int = 0, skip: str = ""):
+    """То же самое без приложения: один клип в чате, после решения на его месте следующий."""
+    todo = pending()
+    ids = [c for c, _ in todo]
+    at = ids.index(skip) + 1 if skip in ids else 0
+    if old:
+        await _drop(bot, chat, old)
+    if at >= len(todo):
+        await bot.send_message(chat, "Решать больше нечего." if not todo else "Это все клипы, остальные ты отложил.",
+                               disable_notification=True)
+        return
+    cid, meta = todo[at]
+    x = info(cid, meta)
+    cap = "\n".join([f"<b>{html.escape(x['title'][:200])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
+                     *(f"⚠️ {html.escape(s[:200])}" for s in ([x["stop"]] if x["stop"] else x["notes"])[:3]),
+                     f"Осталось: {len(todo) - at}"])
+    row = [Btn(text="🗑 Удалить", callback_data=f"ui:card:no:{cid}")]
+    if not x["stop"]:
+        row.insert(0, Btn(text="📤 Выложить", callback_data=f"ui:card:yes:{cid}"))
+    markup = ui.kb(row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
+    try:
+        await bot.send_video(chat, FSInputFile(ui.B.OUTBOX / f"{cid}.mp4"), caption=cap, supports_streaming=True,
+                             request_timeout=600, reply_markup=markup, disable_notification=True)
+    except (TelegramBadRequest, OSError) as e:   # великоват для Telegram — решить можно и по названию
+        log.warning("карточка %s без видео: %s", cid, e)
+        await bot.send_message(chat, cap, reply_markup=markup, disable_notification=True)
+
+
+async def on_card(c, bot, parts: list):
+    """Кнопки ui:card…"""
+    act, cid = (parts[2], parts[3]) if len(parts) > 3 else ("", "")
+    chat = c.message.chat.id
+    if act in ("yes", "no"):
+        try:
+            decide(bot, cid, act, chat)
+        except Refuse as e:
+            await c.answer(str(e)[:190], show_alert=True)
+        else:
+            await c.answer("Поставлю в очередь" if act == "yes" else "Удалю")
+    else:
+        await c.answer()
+    await chat_card(bot, chat, c.message.message_id if act else 0, cid if act == "next" else "")
