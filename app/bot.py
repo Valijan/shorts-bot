@@ -2478,7 +2478,7 @@ async def _livetest(bot: Bot, chat: int, tags: str):
         await bot.send_message(chat, f"❌ Живая проверка упала: {html.escape(str(e)[:300])}")
     finally:
         LIVETEST["on"] = False
-    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt") and ui.allowed(k, "game")]
     if keys:
         names = ", ".join({"ig": "Instagram", "tt": "TikTok"}[k] for k in keys)
         await bot.send_message(
@@ -2502,7 +2502,7 @@ async def on_livetest(c: CallbackQuery, bot: Bot):
         pass
     if not start:
         return
-    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt")]
+    keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt") and ui.allowed(k, "game")]
     try:
         status = await c.message.answer("🧪 Загружаю тест в соцсети…")
         steps, shots, d = await asyncio.to_thread(livetest.run_social, keys,

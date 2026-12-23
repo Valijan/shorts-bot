@@ -36,6 +36,18 @@ router = Router()
 B = None   # модуль бота (app.bot запускается как __main__) — подставляет сам bot.py при старте
 
 PLAT_NAMES = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram"}
+NO_GAME_IG = "В Instagram идут только фильмы, игры туда не отправляю"
+
+
+def allowed(p: str, chan: str) -> bool:
+    """Правило владельца: в Instagram — только фильмы."""
+    return p != "ig" or chan == "kino"
+
+
+def nowhere(meta: dict) -> bool:
+    """Игровой клип помечен «только Instagram»: идти ему некуда, на YouTube его слать тоже нельзя."""
+    only = meta.get("only")
+    return bool(only) and not any(allowed(p, B.meta_chan(meta)) for p in only)
 SCHED_LABELS = {"waves": "волнами", "now": "сразу"}
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
 RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
@@ -202,7 +214,7 @@ def side_only(meta: dict) -> bool:
     """Клипу осталась только соцсеть (Instagram/TikTok): на YouTube он уже вышел или туда и не шёл.
     Такие клипы не занимают слоты YouTube — у них свой счёт в волне."""
     left = _side_left(meta)
-    return bool(left) and "yt" not in left
+    return bool(left) and "yt" not in left or nowhere(meta)
 
 
 def chan_queue(chan: str, q: list | None = None) -> list:
@@ -297,6 +309,10 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
         await bot.send_message(chat, "Этот клип уже в очереди на публикацию.")
         return
     mf = B.OUTBOX / f"{cid}.json"
+    if nowhere(_meta(cid)):
+        if not silent:
+            await bot.send_message(chat, f"{NO_GAME_IG}. Этот клип был только для Instagram, поэтому не выйдет.")
+        return
     try:   # пометка «одобрен» — после перезапуска бот сам доопубликует его
         meta = json.loads(mf.read_text())
         if not meta.get("approved"):
@@ -480,6 +496,10 @@ async def _dispatch():
         log.info("очередь: убрал %d клипов без видеофайла", len(lost))
         _drop_queued(lost)
         q = _q()
+    if stray := {c for c, _ in q if nowhere(_meta(c))}:   # игры «только Instagram»: из очереди убираем, файл не трогаем
+        log.info("очередь: %d игровых клипов только для Instagram — не выкладываю", len(stray))
+        q = [x for x in q if x[0] not in stray]
+        _q_save(q)
     if sched_mode() == "now":   # расписание выключили — выкладываем всё, что ждало
         ready, probing = [], {B.yt_chan(c) for c in _busy_cids() if c}
         left = {ch: day_left(ch) for ch in B.CHAN_ICON}   # предел в сутки; то, что уже выкладывается, тоже считаем
@@ -729,8 +749,9 @@ def _want(meta: dict, chan: str) -> list:
     only = meta.get("only")
     if only == ["yt"] and not meta.get("camp"):   # пометка старых версий после сбоя YouTube: стирала соцсети
         only = None
-    want = only or B.get_global().get("platforms_kino" if chan == "kino" else "platforms") or ["yt"]
-    return [p for p in want if p not in (meta.get("skip") or [])]
+    want = only or [p for p in B.get_global().get("platforms_kino" if chan == "kino" else "platforms") or []
+                    if allowed(p, chan)] or ["yt"]
+    return [p for p in want if allowed(p, chan) and p not in (meta.get("skip") or [])]
 
 
 def _plats(meta: dict, chan: str) -> list:
@@ -747,8 +768,8 @@ def social_left(meta: dict, chan: str) -> list:
 
 
 def can_ig(meta: dict, chan: str) -> bool:
-    """Показывать ли под клипом «В Instagram»: не 18+, ещё не там, кампания стримера не против."""
-    if meta.get("rights") or meta.get("adult") or "ig" in (meta.get("done") or []) + (meta.get("skip") or []):
+    """Показывать ли под клипом «В Instagram»: фильм, не 18+, ещё не там, кампания стримера не против."""
+    if not allowed("ig", chan) or meta.get("rights") or meta.get("adult") or "ig" in (meta.get("done") or []) + (meta.get("skip") or []):
         return False
     return not meta.get("camp") or not meta.get("only") or "ig" in meta["only"]
 
@@ -762,7 +783,7 @@ def send_to_ig(cid: str) -> tuple[str, str]:
         return "", "Клип уже вышел или удалён. Вышедшие можно отправить так: 📤 Публикация → 📲 Старые клипы"
     chan = B.meta_chan(meta)
     if not can_ig(meta, chan):
-        return "", ("YouTube нашёл в клипе чужой контент — в Instagram не отправляю" if meta.get("rights")
+        return "", (NO_GAME_IG if not allowed("ig", chan) else "YouTube нашёл в клипе чужой контент — в Instagram не отправляю" if meta.get("rights")
                     else "18+ в Instagram не выкладываю" if meta.get("adult") else "Этот клип в Instagram уже отправлен"
                     if "ig" in (meta.get("done") or []) + (meta.get("skip") or [])
                     else "Кампания этого стримера не разрешает Instagram")
@@ -816,7 +837,8 @@ def plat_ready(p: str, chan: str = "") -> bool:
 
 
 def _side_left(meta: dict) -> list:
-    return [p for p in meta.get("only") or [] if p not in (meta.get("done") or []) + (meta.get("skip") or [])]
+    return [p for p in meta.get("only") or [] if p not in (meta.get("done") or []) + (meta.get("skip") or [])
+            and allowed(p, B.meta_chan(meta))]
 
 
 def side_ready(meta: dict, chan: str = "") -> bool:
@@ -1003,6 +1025,11 @@ async def _publish(bot: Bot, cid: str, chat: int):
     meta = json.loads(mf.read_text())
     g = B.get_global()
     chan = B.meta_chan(meta)
+    if nowhere(meta):   # игра «только Instagram» — не выкладываем никуда
+        _give_back(cid)
+        _q_save([x for x in _q() if x[0] != cid])
+        log.info("%s не выложил: игры в Instagram не идут", cid)
+        return
     if meta.get("content") == "movie" and (ban := B.film_banned(clip_film(meta.get("title", "")))):
         # фильм запретили уже после нарезки: клип не выкладываем и слот канала не тратим
         _hold_ban(mf, meta, ban)
@@ -1685,7 +1712,7 @@ def digest_view():
 
 def pub_view():
     g = B.get_global()
-    plats = g.get("platforms") or ["yt"]
+    plats = [p for p in g.get("platforms") or [] if allowed(p, "game")] or ["yt"]
     kplats = g.get("platforms_kino") or ["yt"]
     mode = g["yt_mode"]
     sched = sched_mode()
@@ -1702,7 +1729,8 @@ def pub_view():
                                     for p, ch, t in off)
     modes = [Btn(text=("✅ " if mode == k else "") + v, callback_data=f"ui:g:yt_mode:{k}")
              for k, v in (("off", "выкл"), ("button", "на проверку"), ("auto", "сразу"))]
-    pl = [Btn(text="🎮 " + ("✅" if p in plats else "◻️") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()]
+    pl = [Btn(text="🎮 " + ("✅" if p in plats else "◻️") + n, callback_data=f"ui:plat:{p}") for p, n in PLAT_NAMES.items()
+          if allowed(p, "game")]
     kpl = [Btn(text="🎥 " + ("✅" if p in kplats else "◻️") + n, callback_data=f"ui:platk:{p}")
            for p, n in PLAT_NAMES.items()]
     sc = [Btn(text=("✅ " if sched == k else "") + v, callback_data=f"ui:g:sched:{k}") for k, v in SCHED_LABELS.items()]
@@ -1805,22 +1833,24 @@ def _find_sent(chan: str, meta: dict) -> tuple[str, bool]:
 def repost_view():
     items = [i for i in digest.pending(14) if not i.get("adult")]
     n = {ch: {p: sum(1 for i in items if (i["content"] == "movie") == (ch == "kino") and p not in i.get("posted", []))
-              for p in ("ig", "tt")} for ch in ("game", "kino")}
+              for p in ("ig", "tt") if allowed(p, ch)} for ch in ("game", "kino")}
     text = ("📲 <b>Старые клипы → Instagram / TikTok</b>\n\n"
             "Бот хранит копии нарезанных клипов 14 дней. Их можно выложить в соцсети, даже если на YouTube "
             "они уже вышли. Одно нажатие — 5 лучших клипов (Instagram и TikTok режут охват аккаунтам, "
             "которые заливают пачками). Каждый клип уходит один раз, 18+ не трогаем. Выходят по расписанию "
             "из 📤 Публикации.\n\n"
-            f"🎮 игры: Instagram {n['game']['ig']}, TikTok {n['game']['tt']}\n"
+            f"🎮 игры: TikTok {n['game']['tt']}\n"
             f"🎥 фильмы: Instagram {n['kino']['ig']}, TikTok {n['kino']['tt']}\n\n"
             "Сначала войди в нужный аккаунт кнопкой «🔑» в Публикации.")
     rows = [[Btn(text=f"{'🎮' if ch == 'game' else '🎥'} → {PLAT_NAMES[p]} ({n[ch][p]})",
-                 callback_data=f"ui:repost_go:{ch}:{p}") for p in ("ig", "tt")] for ch in ("game", "kino")]
+                 callback_data=f"ui:repost_go:{ch}:{p}") for p in ("ig", "tt") if allowed(p, ch)] for ch in ("game", "kino")]
     return text, kb(*rows, [Btn(text="⬅️ Назад", callback_data="ui:pub")])
 
 
 async def repost_old(bot: Bot, chat: int, chan: str, plat: str) -> int:
     """Клипы из архива (14 дней) — в очередь публикации только на одну соцсеть."""
+    if not allowed(plat, chan):
+        return 0
     items = digest._load()
     here = [(f.stat().st_size, mf, m) for mf in B.OUTBOX.glob("*.json") if (f := mf.with_suffix(".mp4")).exists()
             and (m := store.read_json(mf, {}))]
@@ -1952,7 +1982,7 @@ PUB_HELP = ("📤 <b>Как работает публикация</b>\n\n"
             "«▶️ следующий сейчас» — выложить один ролик вне волны.\n"
             "Клипы 18+ идут только на YouTube (с ограничением), в TikTok и Instagram — нет.\n"
             "Галочки — куда выкладывать, «🔑» — вход в аккаунт (один раз, окно на ПК).\n"
-            "«📲 Старые клипы» — выложить в Instagram/TikTok уже нарезанное за 2 недели.")
+            "«📲 Старые клипы» — выложить в TikTok, а фильмы и в Instagram, уже нарезанное за 2 недели.")
 
 
 SET_HELP = ("🎨 <b>Что значат настройки</b>\n\n"
@@ -2078,8 +2108,12 @@ def ready_clips() -> list[tuple[str, dict, str]]:
             continue
         if not (meta := store.read_cached(mf)):
             continue
+        if (stray := nowhere(meta)) and not meta.get("camp"):   # игровая копия для Instagram: решать по ней нечего
+            continue
         meta["_ts"] = ts
-        if cid in busy:   # уже отдан в публикацию — решать по нему нечего
+        if stray:   # кампания только для Instagram: покажем почему, а «Выложить все» его не возьмёт
+            state = "ask"
+        elif cid in busy:   # уже отдан в публикацию — решать по нему нечего
             state = "busy"
         elif cid in sched:
             state = "sched"
@@ -2495,6 +2529,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         d = store.read_json(LEGACY, {}) or {}
         metas = {x: store.read_json(B.OUTBOX / f"{x}.json", {}) or {} for x in d.get("cids", [])
                  if (B.OUTBOX / f"{x}.mp4").exists()}
+        metas = {x: m for x, m in metas.items() if not nowhere(m)}
         if not metas:
             await c.answer("Таких клипов уже нет", show_alert=True)
             return await c.message.edit_reply_markup(reply_markup=None)
@@ -2630,7 +2665,10 @@ async def on_ui(c: CallbackQuery, bot: Bot):
     elif act == "pub":
         await show(c, pub_view())
     elif act == "plat":
-        plats = list(B.get_global().get("platforms") or ["yt"])
+        if not allowed(parts[2], "game"):   # кнопка из старого сообщения
+            await c.answer(NO_GAME_IG, show_alert=True)
+            return await show(c, pub_view())
+        plats = [p for p in B.get_global().get("platforms") or ["yt"] if allowed(p, "game")]
         plats.remove(parts[2]) if parts[2] in plats else plats.append(parts[2])
         B.set_setting(uid, "platforms", [p for p in PLAT_NAMES if p in plats] or ["yt"])
         await show(c, pub_view())
@@ -2641,6 +2679,9 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         await show(c, pub_view())
     elif act == "repost":
         await show(c, repost_view())
+    elif act == "repost_go" and not allowed(parts[3], parts[2]):   # кнопка из старого сообщения
+        await c.answer(NO_GAME_IG, show_alert=True)
+        return await show(c, repost_view())
     elif act == "repost_go":
         n = await repost_old(bot, c.message.chat.id, parts[2], parts[3])
         await c.answer(f"В очередь публикации: {n}" if n else "Нечего выкладывать", show_alert=not n)

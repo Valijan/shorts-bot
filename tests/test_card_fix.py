@@ -190,10 +190,10 @@ def test_archive_keeps_streamer(desk, monkeypatch, tmp_path):
     for n, camp in enumerate(("one", "")):
         f.write_bytes(b"x" * (3 + n))
         digest.archive({"path": f, "title": f"К{n}", "content": "mlbb", "start": 0, "end": 20}, False, camp, OWNER)
-    assert asyncio.run(ui.repost_old(desk.bot, OWNER, "game", "ig")) == 2
+    assert asyncio.run(ui.repost_old(desk.bot, OWNER, "game", "tt")) == 2
     got = {m["title"]: m for m in (json.loads(p.read_text()) for p in desk.out.glob("*.json"))}
     assert got["К0"]["camp"] == "one" and got["К0"]["uid"] == OWNER and "camp" not in got["К1"]
-    assert got["К0"]["only"] == ["ig"] and "#aaa" in ui.qa_need(got["К0"])["title"]
+    assert got["К0"]["only"] == ["tt"] and "#aaa" in ui.qa_need(got["К0"])["title"]
     assert time.time() - digest._load()[0]["ts"] < 60
 
 

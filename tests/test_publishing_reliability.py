@@ -100,6 +100,7 @@ def test_login_trouble_is_not_the_clips_fault(box, monkeypatch, err):
 
 
 def test_stopped_channel_keeps_its_clips(box, monkeypatch):
+    box.kino()
     monkeypatch.setattr(ui.ytupload, "paused", lambda ch: "страйк")
     box.add("a"), box.add("ig", {"only": ["ig"], "done": ["yt"]})
     asyncio.run(ui._dispatch())
@@ -182,7 +183,8 @@ def test_find_sent(monkeypatch):
 
 
 def test_restart_during_instagram_does_not_repeat(box, monkeypatch):
-    box.glob["platforms"] = ["yt", "ig"]
+    box.kino()
+    box.glob["platforms_kino"] = ["yt", "ig"]
     box.add("a", {"done": ["yt"], "trying": ["ig"]})
     monkeypatch.setattr(ui.social, "upload", lambda *a: pytest.fail("второй раз нельзя"))
     _run(box, "a")
@@ -256,8 +258,9 @@ def test_old_video_is_removed_before_the_clip_is_forgotten(box, monkeypatch):
 
 
 def test_clip_not_for_youtube_ignores_its_hold(box, monkeypatch):
+    box.kino()
     monkeypatch.setattr(ui.ytupload, "paused", lambda ch: "страйк")
-    box.glob["platforms"] = ["ig"]
+    box.glob["platforms_kino"] = ["ig"]
     box.add("a")
     asyncio.run(ui._dispatch())
     assert box.put == ["a"]
