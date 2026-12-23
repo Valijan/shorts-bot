@@ -26,7 +26,8 @@ def _norm(film: str) -> str:
 
 def _film(meta: dict) -> str:
     title = meta.get("title") or ""
-    return _norm(ui.clip_film(title)) if meta.get("content") == "movie" and "|" in title else ""
+    film = _norm(ui.clip_film(title)) if meta.get("content") == "movie" and "|" in title else ""
+    return "" if film in ("фильм", "сериал") else film   # ИИ не узнал фильм: общей памяти у таких нет
 
 
 def note_rights(cid: str, meta: dict, answer: str):
@@ -106,8 +107,9 @@ def _next() -> tuple[str, dict, dict] | None:
 
 
 async def scan_once() -> bool:
-    """Проверить один клип, ждущий решения. Во время нарезки не мешаем ей."""
-    if ui.B.STATE.get("job") or not (x := await asyncio.to_thread(_next)):
+    """Проверить один клип, ждущий решения. Во время нарезки не мешаем ей; карточки выключены — оценку не видно."""
+    from . import cards
+    if not cards.on() or ui.B.STATE.get("job") or not (x := await asyncio.to_thread(_next)):
         return False
     cid, exp, pre = x
     try:
@@ -172,6 +174,8 @@ def of(cid: str, meta: dict) -> dict:
     why.sort(key=lambda x: x[0] != "red")
     level = "red" if any(x[0] == "red" for x in why) else "wait" if wait else "yellow" if why else "green"
     texts = list(dict.fromkeys(t for _, t in why))
+    if level == "red" and wait:
+        texts.append("проверка видео ещё идёт: если найдёт что-то ещё, клип вернётся к тебе")
     key = hashlib.sha1(json.dumps([level, wait, texts], ensure_ascii=False).encode()).hexdigest()[:8]
     return {"level": level, "why": texts, "key": key, "qa": held and not wait}
 

@@ -1049,7 +1049,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             applied["hero"] = 0.0
             if out is not before_hero:
                 applied["hero"] = 1.0
-                applied["track"] = (outro.recent() or [""])[-1].rsplit(".", 1)[0]
+                applied["track"] = c.pop("_hero_track", "")
                 if test:   # где кончается сама сцена и начинается эдит — для замера громкости
                     try:
                         body_end = media.probe(before_hero)["duration"]
@@ -1515,6 +1515,7 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
                            delogo.to_src(A.get("logos"), A.get("letterbox")))
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
+        c["_hero_track"] = track.stem if track else ""
         edit.unlink(missing_ok=True)
         return dst
     except Exception as e:

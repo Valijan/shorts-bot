@@ -73,8 +73,8 @@ const fail=e=>say('Не получилось',e.message,'Повторить',()=
 async function loadClips(){const d=await api('cards');got=Date.now();clips=d.clips.filter(c=>!hidden.has(c.id));clips.left=d.left}
 const LV={green:'Можно',yellow:'Сомнительно',red:'Нельзя',wait:'Проверяю'};
 function ver(c){const e=el('div','ver '+c.level);e.append(el('b','',LV[c.level]));const w=c.why.length?c.why:[c.level=='green'?'Замечаний нет':'Ещё смотрю клип, решать уже можно'];for(const t of w)e.append(el('span','',t));return e}
-function ask(c,yes){const a=el('div'),d=el('div'),g=el('button','go','Выложить всё равно'),n=el('button','','Отмена');a.id='ask';d.setAttribute('role','dialog');d.append(el('b','','Этот клип лучше не выкладывать'));
-  for(const t of c.why)d.append(el('p','',t));g.onclick=()=>{a.remove();yes()};n.onclick=()=>a.remove();a.onclick=e=>{if(e.target==a)a.remove()};d.append(g,n);a.append(d);document.querySelector('main').append(a);n.focus()}
+function ask(c,yes){const key=c.key,a=el('div'),d=el('div'),g=el('button','go','Выложить всё равно'),n=el('button','','Отмена');a.id='ask';d.setAttribute('role','dialog');d.append(el('b','','Этот клип лучше не выкладывать'));
+  for(const t of c.why)d.append(el('p','',t));g.onclick=()=>{a.remove();yes(key)};n.onclick=()=>a.remove();a.onclick=e=>{if(e.target==a)a.remove()};d.append(g,n);a.append(d);document.querySelector('main').append(a);n.focus()}
 async function fresh(){   // оценка «Проверяю» меняется на готовую прямо на экране
   if(tab!='deck'||document.hidden||busy||!clips.slice(0,2).some(c=>c.level=='wait'))return;
   const d=await api('cards');for(const n of d.clips){const c=clips.find(x=>x.id==n.id);if(!c||c.key==n.key)continue;Object.assign(c,{level:n.level,why:n.why,key:n.key,stop:n.stop,when:n.when});
@@ -123,10 +123,10 @@ async function pick(k,sure){
   $('toast').hidden=true;
   const c=clips[0];if(!c||!cur)return;if(busy)return back(cur);
   if(k=='yes'&&c.stop){buzz('heavy');toast(c.stop);back(cur);return}
-  if(k=='yes'&&c.level=='red'&&!sure){back(cur);return ask(c,()=>{if(clips[0]==c)pick('yes',1)})}
+  if(k=='yes'&&c.level=='red'&&!sure){back(cur);return ask(c,key=>{if(clips[0]==c)pick('yes',key)})}
   if(k=='later'){if(clips.length<2)return toast('Это последний клип');clips.push(clips.shift());return step(0)}
   busy=true;clips.shift();hidden.add(c.id);done[k]++;buzz('medium');step(k=='yes'?1:-1);
-  try{const r=await api('act',{id:c.id,do:k,key:c.key});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
+  try{const r=await api('act',{id:c.id,do:k,key:sure||c.key});clips.gone=(clips.gone||0)+1;setTimeout(()=>hidden.delete(c.id),r.hold*1000);undo(c,k,r.hold);
     if(clips.length){if(cur)count()}else loadClips().then(()=>setTimeout(render,250)).catch(fail)}
   catch(e){done[k]--;hidden.delete(c.id);toast(e.message);loadClips().then(render).catch(fail)}
   busy=false}

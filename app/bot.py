@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -3263,7 +3263,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     beep = eff.get("censor", "off")
     if chk.get("heavy") and (beep == "off" or beep == "games" and content == "movie"):
         meta["swear"] = chk["heavy"]
-    if (r.get("applied") or {}).get("music"):
+    ap = r.get("applied") or {}
+    if ap.get("music") or ap.get("track"):   # под клипом или в эдите про героя
         meta["music"] = True
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
@@ -3368,8 +3369,7 @@ def forget_old(rep: dict):
     if olds:
         ui._q_save([x for x in ui._q() if x[0] not in olds])
         for o in olds:
-            for ext in ("mp4", "json", "jpg"):
-                (OUTBOX / f"{o}.{ext}").unlink(missing_ok=True)
+            ui.drop_files(o)
 
 
 async def delete_old_video(bot: Bot, chat: int, rep: dict):
@@ -3532,8 +3532,7 @@ async def on_ytup(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ytno:"))
 async def on_ytno(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    for ext in ("mp4", "json", "jpg"):
-        (OUTBOX / f"{cid}.{ext}").unlink(missing_ok=True)
+    ui.drop_files(cid)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
@@ -4823,7 +4822,7 @@ async def worker(bot: Bot):
                     title = A.get("src_title") or pipeline.film_name(A) or job.get("file_name") or job.get("label", "")
                     v = await asyncio.to_thread(rights.check, title)
                     if v["level"] in ("high", "medium"):
-                        A["film_risk"] = v["level"]
+                        job["film_risk"] = v["level"]   # переживёт перезапуск посреди фильма
                     if v["level"] == "high" and mode == "smart" and not (job.get("over") or {}).get("rights_ok"):
                         key = rights_hold(job)
                         await bot.send_message(chat, rights.text(v) + "\n\n⏸ Не режу, чтобы канал не ловил блокировки. "
@@ -4834,6 +4833,7 @@ async def worker(bot: Bot):
                         continue
                     if v["level"] != "notfilm":
                         await note(rights.text(v))
+                A["film_risk"] = job.get("film_risk", "")
                 if test:
                     clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
                     if not clips:

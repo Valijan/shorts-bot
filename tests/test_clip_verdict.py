@@ -166,24 +166,95 @@ def test_ready_result_is_not_checked_twice(box, monkeypatch, tmp_path):  # noqa:
 
 def test_red_in_chat_asks_first(desk):
     desk.put("a", bad("label"))
-    kbs = []
+    kbs, caps, says = [], [], []
 
     async def ans(*a, **k):
-        pass
+        says.append(a)
 
-    async def edit(reply_markup):
+    async def edit(caption, reply_markup):
+        caps.append(caption)
         kbs.append([b.callback_data for r in reply_markup.inline_keyboard for b in r])
 
     async def go():
         x = cards.info("a", dict(cards.pending())["a"])
         assert cards.card_kb("a", x).inline_keyboard[0][0].callback_data.startswith("ui:card:sure:a")
-        c = SimpleNamespace(answer=ans, message=SimpleNamespace(chat=SimpleNamespace(id=OWNER), message_id=1, edit_reply_markup=edit))
+        c = SimpleNamespace(answer=ans, message=SimpleNamespace(chat=SimpleNamespace(id=OWNER), message_id=1, caption="", edit_caption=edit))
         await cards.on_card(c, desk.bot, ["ui", "card", "sure", "a", x["key"]])
         assert not cards.HOLD and kbs[0][0] == f"ui:card:yes:a:{x['key']}" and len(kbs[0][0].encode()) <= 64
         await cards.on_card(c, desk.bot, kbs[0][0].split(":"))
         assert cards.HOLD
         cards.undo("a")
+        # оценка сменилась, пока карточка висела: сначала показываем новые причины
+        desk.put("a", bad("forbid", "чужая надпись"))
+        for act in ("sure", "yes"):
+            await cards.on_card(c, desk.bot, ["ui", "card", act, "a", x["key"]])
+            assert not cards.HOLD and "чужая надпись" in caps[-1] and kbs[-1][0].startswith("ui:card:sure:a") and says[-1]
     asyncio.run(go())
+
+
+def test_long_list_of_reasons_fits_caption():
+    x = {"title": "Т" * 300, "name": "К", "when": "", "level": "red", "why": ["п" * 300] * 9}
+    t = cards.card_text(x, 5)
+    assert len(t) < 1024 and "и ещё 3" in t
+
+
+def test_unknown_films_share_no_memory(desk):
+    for kind in ("Фильм", "Сериал"):
+        desk.put("a", content="movie", chan="kino", title=f"Сцена | {kind} #movies")
+        verdict.note_rights("x", desk.meta("a"), "block")
+        assert desk.of("a")["level"] == "green"
+
+
+def test_background_check_keeps_order(desk, monkeypatch):
+    monkeypatch.setattr(verdict.qa, "check", lambda f, e: GOOD)
+    for i, c in enumerate("abc"):
+        desk.put(c, None, made=1000 + i)
+    want = [c for c, _ in cards.pending()]
+    assert want == ["c", "b", "a"]
+    while asyncio.run(verdict.scan_once()):
+        assert [c for c, _ in cards.pending()] == want
+
+
+def test_cards_off_no_background_check(desk, monkeypatch):
+    desk.put("a", None)
+    monkeypatch.setattr(cards, "on", lambda: False)
+    monkeypatch.setattr(verdict.qa, "check", lambda f, e: pytest.fail("лишний запрос к ИИ"))
+    assert not asyncio.run(verdict.scan_once())
+
+
+def test_claim_is_accepted_before_check_ends(desk):
+    desk.put("a", None, rights="claim")
+
+    async def go():
+        cards.decide(desk.bot, "a", "yes", OWNER, desk.of("a")["key"])
+        await asyncio.sleep(0.15)
+    asyncio.run(go())
+    m = desk.meta("a")
+    assert m["rights_ok"] and "rights" not in m and "qa_ok" not in m
+
+
+def test_red_says_check_is_not_over(desk):
+    desk.put("a", bad("tag", ai=False))
+    assert desk.of("a")["level"] == "red" and "ещё идёт" in desk.of("a")["why"][-1]
+
+
+def test_busy_file_is_deleted_later(desk, monkeypatch):
+    desk.put("a")
+    real, fails, wait = ui.Path.unlink, [], ui.time.sleep
+
+    def unlink(self, missing_ok=False):
+        if self.suffix == ".mp4" and not fails:
+            fails.append(1)
+            raise PermissionError
+        real(self, missing_ok=missing_ok)
+    monkeypatch.setattr(ui.Path, "unlink", unlink)
+    ui.drop_files("a")
+    assert not (desk.out / "a.json").exists()
+    for _ in range(50):
+        if not (desk.out / "a.mp4").exists():
+            break
+        wait(0.05)
+    assert fails and not (desk.out / "a.mp4").exists()
 
 
 def test_what_cutting_tells_about_clip(monkeypatch, tmp_path):
@@ -203,4 +274,7 @@ def test_what_cutting_tells_about_clip(monkeypatch, tmp_path):
     assert (m.get("risk"), m.get("swear"), m.get("music")) == ("medium", 1, True)
     m = cut("mlbb", "games")
     assert "risk" not in m and "swear" not in m
+    r = {"path": str(f), "start": 0, "end": 20, "content": "movie", "text": "Т", "applied": {"track": "песня"}}
+    cid = B.yt_prepare(r, {"segments": []}, {**B.DEFAULTS, "content": "movie"})["id"]
+    assert json.loads((tmp_path / "o" / f"{cid}.json").read_text())["music"]   # музыка в эдите про героя
     assert time.time() - m["made"] < 60

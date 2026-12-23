@@ -75,7 +75,8 @@ def decide(bot, cid: str, act: str, chat: int, seen: str = ""):
     v = verdict.of(cid, meta)
     if act == "yes" and v["level"] == "red" and seen != v["key"]:
         raise Refuse("Оценка изменилась — «Нельзя»: " + "; ".join(v["why"][:2]))
-    HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat, v["qa"] and seen == v["key"]))}
+    known = seen == v["key"] and ("all" if v["qa"] else "rights" if meta.get("rights") == "claim" else "")
+    HOLD[cid] = {"act": act, "task": asyncio.create_task(_later(bot, cid, act, chat, known or ""))}
 
 
 def undo(cid: str):
@@ -85,7 +86,7 @@ def undo(cid: str):
     x["task"].cancel()
 
 
-async def _later(bot, cid: str, act: str, chat: int, known: bool = False):
+async def _later(bot, cid: str, act: str, chat: int, known: str = ""):
     await asyncio.sleep(HOLD_S)
     HOLD.pop(cid, None)
     try:
@@ -93,7 +94,7 @@ async def _later(bot, cid: str, act: str, chat: int, known: bool = False):
             return
         if act == "yes":
             if known:   # замечания были на экране; остальное проверка перед выкладкой ещё остановит
-                ui.allow(cid)
+                ui.allow(cid, qa=known == "all")
             await ui.pub_enqueue(bot, cid, chat, silent=True)
         else:
             await _delete(cid)
@@ -103,17 +104,7 @@ async def _later(bot, cid: str, act: str, chat: int, known: bool = False):
 
 async def _delete(cid: str):
     ui._q_save([x for x in ui._q() if x[0] != cid])
-    (ui.B.OUTBOX / f"{cid}.json").unlink(missing_ok=True)   # без меты клип сразу исчезает отовсюду
-    for ext in ("mp4", "jpg"):
-        f = ui.B.OUTBOX / f"{cid}.{ext}"
-        for _ in range(30):   # Windows не удаляет файл, пока телефон докачивает из него видео
-            try:
-                f.unlink(missing_ok=True)
-                break
-            except OSError:
-                await asyncio.sleep(2)
-        else:
-            log.warning("не удалил %s: файл занят", f.name)
+    ui.drop_files(cid)
 
 
 # ---------- план ----------
@@ -321,6 +312,29 @@ def card_kb(cid: str, x: dict, sure: bool = False):
     return ui.kb(row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
 
 
+def card_text(x: dict, left: int) -> str:
+    why = [f"• {html.escape(s[:110])}" for s in x["why"][:6]]
+    if len(x["why"]) > 6:
+        why.append(f"…и ещё {len(x['why']) - 6}")
+    return "\n".join([f"<b>{html.escape(x['title'][:120])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
+                      f"<b>{verdict.NAMES[x['level']]}</b>" + (": замечаний нет" if x["level"] == "green" else ""),
+                      *why, f"Осталось: {left}"])
+
+
+async def _redraw(msg, cid: str, sure: bool = False):
+    """Карточка на том же месте, но с нынешней оценкой и кнопками под неё."""
+    todo = pending()
+    at = next((i for i, (c, _) in enumerate(todo) if c == cid), None)
+    if at is None:
+        return
+    x = info(cid, todo[at][1])
+    edit = {"caption": card_text(x, len(todo) - at)} if msg.caption is not None else {"text": card_text(x, len(todo) - at)}
+    try:
+        await (msg.edit_caption if "caption" in edit else msg.edit_text)(**edit, reply_markup=card_kb(cid, x, sure))
+    except TelegramBadRequest:   # ничего не изменилось
+        pass
+
+
 async def chat_card(bot, chat: int, old: int = 0, start: str | None = None):
     """То же самое без приложения: один клип в чате, после решения на его месте следующий."""
     todo = pending()
@@ -334,10 +348,7 @@ async def chat_card(bot, chat: int, old: int = 0, start: str | None = None):
         return
     cid, meta = todo[at]
     x = info(cid, meta)
-    cap = "\n".join([f"<b>{html.escape(x['title'][:200])}</b>", html.escape(" · ".join(filter(None, [x["name"], x["when"]]))),
-                     f"<b>{verdict.NAMES[x['level']]}</b>" + (": замечаний нет" if x["level"] == "green" else ""),
-                     *(f"• {html.escape(s[:200])}" for s in x["why"][:4]),
-                     f"Осталось: {len(todo) - at}"])
+    cap = card_text(x, len(todo) - at)
     markup = card_kb(cid, x)
     try:
         await bot.send_video(chat, FSInputFile(ui.B.OUTBOX / f"{cid}.mp4"), caption=cap, supports_streaming=True,
@@ -352,12 +363,12 @@ async def on_card(c, bot, parts: list):
     act, cid = (parts[2], parts[3]) if len(parts) > 3 else ("", "")
     chat = c.message.chat.id
     if act in ("sure", "back") and (meta := dict(pending()).get(cid)):
-        await c.answer()
-        try:
-            await c.message.edit_reply_markup(reply_markup=card_kb(cid, info(cid, meta), act == "sure"))
-        except TelegramBadRequest:
-            pass
-        return
+        same = act == "back" or parts[4:5] == [verdict.of(cid, meta)["key"]]
+        if same:
+            await c.answer()
+        else:   # подтверждают только то, что было на экране
+            await c.answer("Оценка изменилась, посмотри причины ещё раз", show_alert=True)
+        return await _redraw(c.message, cid, act == "sure" and same)
     ids = [x for x, _ in pending()]
     start = ([*ids, ""][ids.index(cid) + 1]) if cid in ids else None   # после решения — следующий, а не первый
     if act in ("yes", "no"):
@@ -366,7 +377,7 @@ async def on_card(c, bot, parts: list):
         except Refuse as e:
             await c.answer(str(e)[:190], show_alert=True)
             if cid in ids:   # выложить нельзя, но удалить можно — клип остаётся на месте
-                return
+                return await _redraw(c.message, cid)
         else:
             await c.answer("Поставлю в очередь" if act == "yes" else "Удалю")
     else:

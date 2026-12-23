@@ -15,6 +15,7 @@ import os
 import shutil
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -555,8 +556,7 @@ async def _legacy_hold(bot: Bot, chat: int, cid: str, meta: dict):
 def _legacy_drop(cids: list[str]):
     _q_save([x for x in _q() if x[0] not in cids])
     for c in cids:
-        for ext in ("mp4", "json", "jpg"):
-            (B.OUTBOX / f"{c}.{ext}").unlink(missing_ok=True)
+        drop_files(c)
 
 
 def legacy_groups(metas: dict) -> tuple[dict, list]:
@@ -812,11 +812,34 @@ def _hold_ban(mf: Path, meta: dict, ban: str):
     mf.write_text(json.dumps(meta, ensure_ascii=False))
 
 
-def allow(cid: str):
-    """Владелец посмотрел и решил выложить: замечания проверки больше не держат клип."""
+def drop_files(cid: str):
+    """Удалить клип. Windows не отдаёт файл, пока его читает проверка или докачивает телефон, — тогда
+    дожидаемся в фоне: без данных (json) клипа для бота уже нет."""
+    (B.OUTBOX / f"{cid}.json").unlink(missing_ok=True)
+
+    def rest(tries: int) -> bool:
+        for n in range(tries):
+            try:
+                for ext in ("mp4", "jpg"):
+                    (B.OUTBOX / f"{cid}.{ext}").unlink(missing_ok=True)
+                return True
+            except OSError:
+                if n + 1 < tries:
+                    time.sleep(2)
+        if tries > 1:
+            log.warning("не удалил клип %s: файл занят", cid)
+        return False
+    if not rest(1):
+        threading.Thread(target=rest, args=(60,), daemon=True).start()
+
+
+def allow(cid: str, qa: bool = True):
+    """Владелец посмотрел и решил выложить: замечания больше не держат клип. qa=False — он видел только
+    претензию правообладателя, а проверка качества ещё не закончена."""
     mf = B.OUTBOX / f"{cid}.json"
     meta = store.read_json(mf, {}) or {}
-    meta["qa_ok"] = True
+    if qa:
+        meta["qa_ok"] = True
     if meta.get("rights") == "claim":   # блокировку пропустить нельзя
         meta.pop("rights")
         meta["rights_ok"] = True
@@ -1916,13 +1939,9 @@ def ready_clips() -> list[tuple[str, dict, str]]:
     всё, что ещё не вышло."""
     sched, busy = {c for c, _ in _q()}, _busy_cids()
     retry = {x[0]: x[2] for x in _retry_load()}
-    out, files = [], []
-    for mf in B.OUTBOX.glob("*.json") if B.OUTBOX.exists() else []:
-        try:
-            files.append((mf.stat().st_mtime, mf))
-        except OSError:   # клип вышел и удалён, пока читали папку
-            continue
-    for ts, mf in sorted(files):
+    out = []
+    # по времени нарезки, а не записи json: его переписывает и фоновая проверка
+    for ts, mf in sorted((made_ts(mf.stem), mf) for mf in B.OUTBOX.glob("*.json")) if B.OUTBOX.exists() else []:
         cid = mf.stem
         if not (B.OUTBOX / f"{cid}.mp4").exists():
             continue
