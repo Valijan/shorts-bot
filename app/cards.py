@@ -53,8 +53,10 @@ def why_not(meta: dict) -> str:
     """Почему клип нельзя выложить; пусто — можно."""
     if meta.get("rights") == "block":
         return "YouTube заблокирует этот ролик: авторские права"
-    if ui.nowhere(meta):
+    if ui.ig_campaign(meta):
         return "Кампания разрешает только Instagram, а игры туда не идут"
+    if ui.nowhere(meta):
+        return ui.NO_GAME_IG
     if meta.get("content") == "movie" and (ban := ui.B.film_banned(ui.clip_film(meta.get("title", "")))):
         return f"«{ban}» в списке /banfilm"
     return ""

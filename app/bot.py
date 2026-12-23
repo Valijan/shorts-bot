@@ -2503,6 +2503,10 @@ async def on_livetest(c: CallbackQuery, bot: Bot):
     if not start:
         return
     keys = [k for k in (get_global().get("platforms") or []) if k in ("ig", "tt") and ui.allowed(k, "game")]
+    if not keys:   # кнопка из старого сообщения: для игр остался только Instagram
+        LIVETEST["on"] = False
+        await c.message.answer(ui.NO_GAME_IG + ".")
+        return
     try:
         status = await c.message.answer("🧪 Загружаю тест в соцсети…")
         steps, shots, d = await asyncio.to_thread(livetest.run_social, keys,
@@ -3600,12 +3604,14 @@ async def yt_status_lines() -> list[str]:
 @router.callback_query(F.data.startswith("ytup:"))
 async def on_ytup(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
+    stop = ui.nowhere(store.read_json(OUTBOX / f"{cid}.json", {}) or {})
+    if not stop:
+        await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass
-    await c.answer("В очереди на YouTube")
+    await c.answer(ui.NO_GAME_IG if stop else "В очереди на YouTube", show_alert=stop)
 
 
 @router.callback_query(F.data.startswith("ytno:"))

@@ -149,7 +149,7 @@ def own_tags(meta: dict, sure: bool = True) -> bool:
 
 def fixable(meta: dict) -> str:
     """Что сделает кнопка «Исправить»: "tags" — допишет теги, "recut" — перережет кусок заново, "" — нечего или нечем."""
-    if meta.get("rights") == "block" or ui.B.recutting(meta):
+    if meta.get("rights") == "block" or ui.nowhere(meta) or ui.B.recutting(meta):
         return ""
     if tags_camp(meta, sure=False):
         return "tags"

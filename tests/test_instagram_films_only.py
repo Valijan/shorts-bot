@@ -20,6 +20,7 @@ FILM = {"content": "movie", "chan": "kino"}
 
 @pytest.fixture(autouse=True)
 def _no_upload(monkeypatch):
+    monkeypatch.setattr(ui, "B", B)   # другие тесты подменяют его и не возвращают
     monkeypatch.setattr(ui.social, "upload", lambda *a, **k: pytest.fail("игра ушла в соцсеть"))
     monkeypatch.setattr(ui.ytupload, "upload", lambda *a, **k: pytest.fail("игра ушла на YouTube"))
 
@@ -52,16 +53,31 @@ def test_copy_for_instagram_goes_nowhere(desk):  # noqa: F811
     assert ui._q() == []
 
 
+@pytest.mark.parametrize("where", ["done", "skip"])
+@pytest.mark.parametrize("tt", ["on", ""])
+def test_tiktok_is_done_and_youtube_is_not_allowed(desk, monkeypatch, where, tt):
+    """Кампания «Instagram и TikTok»: в TikTok клип вышел, Instagram не для игр — на YouTube он не уходит."""
+    _glob(monkeypatch, tt_on=tt)
+    desk.put("a", [], only=["ig", "tt"], camp="one", approved=True, qa_ok=True, **{where: ["tt"]})
+    assert ui.nowhere(desk.meta("a")) and not ui.to_yt(desk.meta("a"), "game")
+    ui._q_save([["a", OWNER]])
+    asyncio.run(ui._publish(desk.bot, "a", OWNER))
+    assert ui._q() == [] and (desk.out / "a.mp4").exists()
+
+
 def test_copy_does_not_ask_for_a_decision(desk):  # noqa: F811
     desk.put("a", TAGS, only=["ig"])
+    desk.put("c", TAGS, only=["ig"], camp="one")                              # копия с кампанией
+    desk.put("d", [], only=["ig"], camp="one", done=["yt"], key="k", approved=True)   # ждал Instagram после YouTube
     desk.put("b", TAGS)
     assert [c for c, _, _ in ui.ready_clips()] == ["b"] and [c for c, _ in cards.pending()] == ["b"]
 
 
 def test_instagram_only_campaign_is_explained(desk):  # noqa: F811
-    desk.put("a", [], only=["ig"], camp="one")
+    desk.put("a", [["label", "x"]], only=["ig"], camp="one", **SRC)
     assert [(c, s) for c, _, s in ui.ready_clips()] == [("a", "ask")]
-    assert "только Instagram" in cards.info("a", desk.meta("a"))["stop"]
+    info = cards.info("a", desk.meta("a"))
+    assert "только Instagram" in info["stop"] and not info["fix"]
     with pytest.raises(cards.Refuse):
         cards.decide(desk.bot, "a", "yes", OWNER, desk.of("a")["key"])
 

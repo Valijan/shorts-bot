@@ -45,9 +45,15 @@ def allowed(p: str, chan: str) -> bool:
 
 
 def nowhere(meta: dict) -> bool:
-    """Игровой клип помечен «только Instagram»: идти ему некуда, на YouTube его слать тоже нельзя."""
+    """Игровому клипу «только соцсеть» идти больше некуда: остался один Instagram. На YouTube его слать тоже нельзя."""
     only = meta.get("only")
-    return bool(only) and not any(allowed(p, B.meta_chan(meta)) for p in only)
+    return bool(only) and "yt" not in only and not allowed("ig", B.meta_chan(meta)) and not _side_left(meta)
+
+
+def ig_campaign(meta: dict) -> bool:
+    """Свежий клип кампании, которая разрешает только Instagram, а не копия для него: о таком владельцу надо сказать."""
+    return meta.get("only") == ["ig"] and bool(meta.get("camp") and meta.get("key")) \
+        and not (meta.get("done") or meta.get("skip")) and nowhere(meta)
 SCHED_LABELS = {"waves": "волнами", "now": "сразу"}
 PUBQ = cfg.DATA_DIR / "pubqueue.json"
 RETRYQ = cfg.DATA_DIR / "pubretry.json"   # клипы, отложенные из-за суточного лимита YouTube: [cid, chat, когда]
@@ -311,7 +317,7 @@ async def pub_enqueue(bot: Bot, cid: str, chat: int, silent: bool = False):
     mf = B.OUTBOX / f"{cid}.json"
     if nowhere(_meta(cid)):
         if not silent:
-            await bot.send_message(chat, f"{NO_GAME_IG}. Этот клип был только для Instagram, поэтому не выйдет.")
+            await bot.send_message(chat, f"{NO_GAME_IG}. Больше этому клипу выходить некуда.")
         return
     try:   # пометка «одобрен» — после перезапуска бот сам доопубликует его
         meta = json.loads(mf.read_text())
@@ -2108,7 +2114,7 @@ def ready_clips() -> list[tuple[str, dict, str]]:
             continue
         if not (meta := store.read_cached(mf)):
             continue
-        if (stray := nowhere(meta)) and not meta.get("camp"):   # игровая копия для Instagram: решать по ней нечего
+        if (stray := nowhere(meta)) and not ig_campaign(meta):   # игровая копия для Instagram: решать по ней нечего
             continue
         meta["_ts"] = ts
         if stray:   # кампания только для Instagram: покажем почему, а «Выложить все» его не возьмёт
@@ -2484,7 +2490,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             meta.pop("yt_sent")
             mf.write_text(json.dumps(meta, ensure_ascii=False))
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
-            await c.answer("Поставил в очередь на выкладку")
+            await c.answer(NO_GAME_IG if nowhere(meta) else "Поставил в очередь на выкладку")
         try:
             await c.message.edit_reply_markup(reply_markup=None)
         except Exception:
@@ -2492,7 +2498,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         return
     elif act in ("q_pub", "q_ask"):
         todo = [cid for cid, _, state in ready_clips() if state == ("wait" if act == "q_pub" else "ask")
-                and cid not in cards.HOLD]   # только что решён в приложении
+                and cid not in cards.HOLD and not nowhere(_meta(cid))]   # HOLD — только что решён в приложении
         for cid in todo:
             await pub_enqueue(bot, cid, c.message.chat.id, silent=True)
         await c.answer(f"Отправил в публикацию: {len(todo)}" + (" — выйдут по расписанию, см. ниже"
@@ -2580,6 +2586,8 @@ async def on_ui(c: CallbackQuery, bot: Bot):
         meta = store.read_json(mf, {}) or {}
         if not meta:
             return await c.answer("Клип уже удалён", show_alert=True)
+        if nowhere(meta):
+            return await c.answer(NO_GAME_IG, show_alert=True)
         if B.recutting(meta):
             return await c.answer("Клип перерезается: новый придёт на место этого", show_alert=True)
         allow(cid)
