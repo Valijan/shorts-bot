@@ -156,9 +156,11 @@ def plan() -> dict:
         for slot, mine, per in _slots(ch, q):
             mine = [x for x in mine if x[0] not in busy]
             side = slot != ch
-            spare = 0 if side or not waves else pubsched.per_day(times, per) * 2
+            cap = 0 if side else ui.day_cap(ch)
+            spare = 0 if side or not waves else pubsched.per_day(times, per, cap) * 2
             ts = pubsched.upcoming(now, ui._state(nxt, slot), times, per, gap, len(mine) + spare,
-                                   0 if side else ytupload.limit_until(ch)) if waves and (mine or spare) else []
+                                   0 if side else ytupload.limit_until(ch), cap, ui.day_sent(ch) if cap else 0
+                                   ) if waves and (mine or spare) else []
             for i, (cid, _) in enumerate(mine):
                 m = ui._meta(cid)
                 why = (ui.side_off(m, ch) or ("канал на паузе" if hold == "канал на паузе" else "")) if side else hold

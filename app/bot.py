@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk", "film_probe")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -92,19 +92,19 @@ DEFAULTS = {"content": "auto", "pick": "best", "clips": 5, "length": "auto", "co
             "sub_pos": "bottom", "title": "hook", "sub_words": "auto", "fx": "auto", "music": "off", "review": "off",
             "pubtext": "on", "mark": "", "mark_kino": "", "director": "on", "jumpcut": "auto", "teaser": "auto", "pbar": "auto",
             "loop": "auto", "censor": "games", "sub_anim": "pop", "vision": "on",
-            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_rights": "smart", "kino_review": "off", "kino_outro": "on", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
+            "camp_label": "", "camp_tags": "", "camp_id": "", "camp_min": 0, "camp_req": {}, "asr": "fast", "kino_cap": 5, "kino_rights": "smart", "kino_review": "off", "kino_outro": "auto", "edit_style": "whip", "kino_frame": "square", "cover": "on", "subfix": "on",
             "quality": "auto"}
 GLOBAL_DEFAULTS = {"autostop": 30, "yt_mode": "off", "yt_vis": "PUBLIC", "digest_auto": "off",
                    "digest_chat": 0, "digest_last": "", "auto_on": "off", "auto_list": ["oneshotmlbb"],
                    "auto_chat": 0, "platforms": ["yt"], "platforms_kino": ["yt"], "sched": "waves", "yt_channel": "",
                    "waves": "1200-1900", "wave_n": 5, "wave_gap": 20, "pause_game": "off", "pause_kino": "off",
-                   "vod_auto": "on", "vod_chat": 0, "cards": "on"}
+                   "vod_auto": "on", "vod_chat": 0, "cards": "on", "kino_day": 1}
 OPTIONS = {
     "content": [("🎬 Обычное", "auto"), ("🎥 Фильм", "movie"), ("⚔️ MLBB", "mlbb"), ("🔫 PUBG M", "pubg")],
     "pick": [("🔥 Лучшие", "best"), ("📼 По порядку", "seq"), ("🏆 Топ-5", "top")],
     "clips": [("3", 3), ("5", 5), ("10", 10), ("20", 20), ("Все", 0)],
     "length": [("Авто", "auto"), ("15–30с", "short"), ("30–45с", "mid"), ("45–60с", "long"),
-               ("🎬 Сцена до 1 мин", "scene")],
+               ("🎬 Сцена 1–2 мин", "scene")],
     "confirm": [("Сразу монтаж", "off"), ("👀 Сначала выбор", "on")],
     "subs": [("Оригинал", "orig"), ("RU", "ru"), ("UZ", "uz"), ("EN", "en"), ("Нет", "none")],
     "subfix": [("✍️ ИИ правит", "on"), ("Как распознал", "off")],
@@ -150,16 +150,15 @@ MENUS = {
     "fx": ("✨ Эффекты и звук", ["fx", "jumpcut", "teaser", "loop", "pbar", "music", "review", "pubtext"]),
     "srv": ("🖥 Сервер", ["autostop"]),
 }
-GLOBAL_KEYS = {"ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
+GLOBAL_KEYS = {"kino_day", "ig_autoclean", "ig_nick_kino", "ig_nick_game", "platforms_kino", "autostop", "yt_mode", "yt_vis", "digest_auto", "digest_chat", "digest_last", "auto_on",
                "auto_list", "auto_chat", "platforms", "sched", "yt_channel", "campfix_auto",
                "waves", "wave_n", "wave_gap", "pause_game", "pause_kino", "vod_auto", "vod_chat",
                "q_ttl_days", "q_keep", "q_since", "cards"}
 PRESETS = {   # оформление игр/фильмов — общее с автоопределением типа (pipeline.TYPE_STYLE)
     "mlbb": ("⚔️ MLBB-стрим", pipeline.TYPE_STYLE["mlbb"]),
     "pubg": ("🔫 PUBG-стрим", pipeline.TYPE_STYLE["pubg"]),
-    # как у референс-канала MoviqHub: ролик 2–3 минуты с эдитом про героя в конце;
-    # под сценой тихий бит на 12–15 дБ тише речи, громко — в эдите (OpenSpec edit-quality)
-    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "on", "movie_music": "off"}),
+    # одна законченная сцена; эдит про героя — только после сильного момента (OpenSpec reference-editing)
+    "movie": ("🎥 Фильм / сериал", {**pipeline.TYPE_STYLE["movie"], "kino_outro": "auto", "movie_music": "off"}),
     "talk": ("🎙 Разговорное", {"content": "auto", "pick": "best", "length": "mid", "mode": "auto",
                                "title": "hook", "sub_words": "3", "fx": "off", "jumpcut": "on",
                                "teaser": "off"}),
@@ -1005,6 +1004,42 @@ async def on_rights_ok(c: CallbackQuery):
     job.pop("sent_len", None)
     await queue.put(job)
     jobs_sync()
+
+
+def film_probe_on(job: dict, st: dict) -> bool:
+    """Спрашивать ли YouTube о правах до нарезки: только фильм владельца, который пойдёт на его киноканал."""
+    g = get_global()
+    return (not is_guest(job["uid"]) and not (job.get("over") or {}).get("test")
+            and st.get("kino_rights", "smart") != "off" and g.get("yt_mode", "off") != "off"
+            and "yt" in (g.get("platforms_kino") or ["yt"]) and ytupload.available())
+
+
+async def _probe_film(bot: Bot, chat: int, job: dict, src: Path, clips: list, dur: float, workdir: Path,
+                      progress, cancelled, note) -> str:
+    """Проба прав по кускам выбранных сцен. Возвращает итог; сбой пробы нарезку не роняет."""
+    try:
+        r = await asyncio.to_thread(probe.film, src, clips, dur, workdir, progress, cancelled)
+    except pipeline.Cancelled:
+        raise
+    except Exception as e:
+        log.exception("проба фильма")
+        r = {"state": "", "why": str(e)[:200]}
+    finally:
+        await probe.tell(bot, chat)
+    job["film_probe"] = r["state"]   # после перезапуска посреди нарезки второй раз не спрашиваем
+    jobs_sync()
+    if r["state"] != "block":
+        await note(probe.text(r))
+    return r["state"]
+
+
+async def _hold_film(bot: Bot, chat: int, job: dict, set_status):
+    """YouTube заблокировал кусок фильма: не режем, пока владелец сам не скажет."""
+    key = rights_hold({**job, "over": {**(job.get("over") or {}), "probe_ok": 1}})
+    await bot.send_message(chat, probe.text({"state": "block"}) + "\n\n⏸ Не режу: такие ролики YouTube закроет.",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                               text="Всё равно резать", callback_data=f"rightsok:{key}")]]))
+    await set_status("⏸ Остановил: YouTube блокирует этот фильм.", force=True)
 
 
 async def _ask_hero(bot: Bot, chat: int, job: dict, src: Path, workdir: Path, progress) -> bool:
@@ -2543,6 +2578,18 @@ def _migrate_movie_music_off():
     store.write_json(SETTINGS_FILE, data)
 
 
+def _migrate_kino_outro():
+    """Один раз: эдит ставился всегда — теперь только после сильного момента. Выключенный остаётся выключенным."""
+    data = load_all()
+    if data.get("_migrations", {}).get("kino_outro_auto"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict) and v.get("kino_outro") == "on":
+            v["kino_outro"] = "auto"
+    data.setdefault("_migrations", {})["kino_outro_auto"] = True
+    store.write_json(SETTINGS_FILE, data)
+
+
 KINO_PREFIX = re.compile(r"^\s*(kino|кино)\b[\s:—-]*", re.I)
 
 
@@ -3260,12 +3307,16 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             meta["only"] = allow
     if A.get("film_risk") and content == "movie":   # для оценки клипа до решения (verdict.py)
         meta["risk"] = A["film_risk"]
+    if "film_probe" in A and content == "movie":   # что YouTube ответил о кусках фильма до нарезки
+        meta["probe"] = A["film_probe"]
     beep = eff.get("censor", "off")
     if chk.get("heavy") and (beep == "off" or beep == "games" and content == "movie"):
         meta["swear"] = chk["heavy"]
     ap = r.get("applied") or {}
-    if ap.get("music") or ap.get("track"):   # под клипом или в эдите про героя
+    if ap.get("music") or ap.get("track") and not ap.get("track_free"):   # под клипом или в эдите про героя
         meta["music"] = True
+    if ap.get("track_id") and not ap.get("track_free"):   # будет претензия — снимем именно этот трек
+        meta["track"] = [ap["track_id"], ap.get("track", "")]
     if r.get("pattern"):   # какой шаблон названия — в 📊 Статистике видно, какой набирает больше
         meta["pattern"] = r["pattern"]
     if st is not None:   # что должно и чего не должно быть на видео — для проверки перед выкладкой (qa)
@@ -3573,16 +3624,15 @@ async def editmusic_cmd(m: Message, command: CommandObject):
     """Музыка для эдита про героя: /editmusic ссылка — скачать звук и нарезать на треки (старые удаляются)."""
     url = (command.args or "").strip()
     if not url.startswith("http"):
-        n = len(fx.mood_files("edit")) if outro.EDIT_DIR.is_dir() else 0
-        await m.answer(f"🎵 Треков для эдита: {n} (папка data/music/edit).\n"
-                       "Сменить музыку: <code>/editmusic ссылка</code> — бот скачает первые 12 минут и нарежет.")
+        await m.answer(await asyncio.to_thread(outro.music_text)
+                       + "\n\nДобавить свою: <code>/editmusic ссылка</code> — скачаю первые 12 минут, нарежу и проверю.")
         return
     await m.answer("🎵 Скачиваю музыку для эдита…")
     for f in outro.EDIT_DIR.glob("*.mp3") if outro.EDIT_DIR.is_dir() else []:
         f.unlink(missing_ok=True)
     try:
         n = await asyncio.to_thread(outro.import_music, url)
-        await m.answer(f"✅ Готово: {n} треков для эдита.")
+        await m.answer(f"✅ Скачал треков: {n}. В эдит попадут, когда YouTube ответит «чисто»: проверяю по одному в день.")
     except Exception as e:
         await m.answer(f"❌ Не скачалось: {html.escape(str(e)[:200])}")
 
@@ -4834,6 +4884,19 @@ async def worker(bot: Bot):
                     if v["level"] != "notfilm":
                         await note(rights.text(v))
                 A["film_risk"] = job.get("film_risk", "")
+                ask_yt = False   # спросить YouTube о фильме, когда выбраны сцены
+                if pipeline._with_detected(st, A).get("content") == "movie":
+                    known = job.get("film_probe")
+                    if known is None and not is_guest(job["uid"]):
+                        known = await asyncio.to_thread(probe.saved, src) or None
+                    if known == "block" and not test and not (job.get("over") or {}).get("probe_ok"):
+                        await _hold_film(bot, chat, job, set_status)
+                        continue
+                    ask_yt = known is None and film_probe_on(job, st)
+                    st["_rights"] = A["film_probe"] = known or ""
+                    if known is None and not ask_yt and not test and not is_guest(job["uid"]):
+                        await note("🧪 Права на фильм не проверены: проверка или публикация на YouTube выключена. "
+                                   "Режу ролики до 59 секунд.")
                 if test:
                     clips = await asyncio.to_thread(pipeline.choose, A, st, int(st.get("clips") or 1), [])
                     if not clips:
@@ -4870,9 +4933,24 @@ async def worker(bot: Bot):
                     await set_status("✅ Все клипы этого видео уже были готовы до перезапуска.", force=True)
                     continue
                 prev = [] if st.get("ranges") else srccache.used_spans(src)   # уже нарезанное из этого видео раньше
+
+                async def select():
+                    if per_hour:
+                        return await asyncio.to_thread(season.choose, A, st, per_hour, sent, prev, progress,
+                                                       job.get("sent_len", []))
+                    return await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
+                if ask_yt:   # до ответа выбираем как для чистого фильма; ответ другой — выберем короче
+                    st["_rights"] = "clean"
+                clips = await select()
+                if clips and ask_yt:
+                    state = await _probe_film(bot, chat, job, src, clips, A["dur"], workdir, progress, cancelled, note)
+                    if state == "block":
+                        await _hold_film(bot, chat, job, set_status)
+                        continue
+                    A["film_probe"] = st["_rights"] = state
+                    if state != "clean" and not st.get("ranges"):   # куски, которые задал владелец, не трогаем
+                        clips = await select()
                 if per_hour:
-                    clips = await asyncio.to_thread(season.choose, A, st, per_hour, sent, prev, progress,
-                                                    job.get("sent_len", []))
                     if sent and not clips:
                         await set_status("✅ Все клипы этого сезона уже были готовы до перезапуска.", force=True)
                         continue
@@ -4881,8 +4959,6 @@ async def worker(bot: Bot):
                                + (f"\nЗащита от страйков: не больше {cap} мин с каждого часа. Поэтому сцен может быть "
                                   f"меньше {per_hour} на час. Меняется в настройках кино: «Фильм: ≤{cap} мин»."
                                   if cap else ""))
-                else:
-                    clips = await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
                 if prev and not sent:
                     await note(f"♻️ Из этого видео уже резал — беру новые моменты, "
                                f"повторов не будет ({len(prev)} кусков уже занято).")
@@ -5099,6 +5175,8 @@ async def on_retry(c: CallbackQuery):
     await c.answer("Ставлю заново")
     await c.message.edit_reply_markup(reply_markup=None)
     job = {k: v for k, v in job.items() if k not in ("status_id", "running")}
+    if not job.get("film_probe"):   # YouTube в прошлый раз не ответил — спросим ещё раз
+        job.pop("film_probe", None)
     job["qid"] = uuid.uuid4().hex[:8]
     await enqueue(c.message, job, uid=job.get("uid") or c.from_user.id)
 
@@ -5275,7 +5353,7 @@ def clean_leftovers():
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
 ui.B = sys.modules[__name__]
-from . import cards, tunnel, verdict, webapp  # noqa: E402
+from . import cards, pace, probe, tunnel, verdict, webapp  # noqa: E402
 
 
 async def main():
@@ -5329,11 +5407,14 @@ async def main():
     _migrate_movie_music()
     _migrate_movie_music_on()
     _migrate_movie_music_off()
+    _migrate_kino_outro()
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
     asyncio.create_task(vod_auto(bot))
     asyncio.create_task(asyncio.to_thread(outro.ensure_music))   # музыка для эдита про героя
+    asyncio.create_task(pace.loop(bot))
+    asyncio.create_task(probe.loop(bot))
     asyncio.create_task(ui.scheduler(bot))
     asyncio.create_task(ui.autopilot(bot))
     asyncio.create_task(ui.live_home(bot))

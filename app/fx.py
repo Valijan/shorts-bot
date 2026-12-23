@@ -288,10 +288,11 @@ def add_mood_music(src: Path, out: Path, mood: str, has_audio=True, track: Path 
 
 
 def any_music() -> list[Path]:
-    """Фоновая музыка: свои треки из data/music; если их нет — из папок эдита и настроений."""
+    """Фоновая музыка: свои треки из data/music; если их нет — допущенные из папок эдита и настроений."""
     files = music_files()
     if not files:
-        files = [p for sub in ("edit", *MOODS) for p in mood_files(sub)]
+        from . import outro
+        files = [p for sub in ("edit", *MOODS) for p in mood_files(sub) if outro.allowed(p)]
     return files
 
 

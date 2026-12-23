@@ -339,12 +339,13 @@ def jumpcut(src: Path, keep: list[tuple[float, float]], dst: Path):
     ])
 
 
-def teaser(src: Path, at: float, dst: Path, length: float = 1.5):
+def teaser(src: Path, at: float, dst: Path, length: float = 1.5, plate: str = ""):
     """Ставит в начало самый яркий момент (at, с) + белую вспышку-переход.
     Тизер читаем вторым входом: из одного входа ffmpeg держал в памяти все кадры от начала клипа до яркого
-    момента (гигабайты), и на слабом ПК тизер молча пропадал."""
+    момента (гигабайты), и на слабом ПК тизер молча пропадал.
+    plate — файл надписей рядом с dst: суть клипа видна с первого кадра, а не после тизера."""
     a = max(0.0, at - length * 0.55)
-    g = (f"[1:v]setpts=PTS-STARTPTS,"
+    g = (f"[1:v]setpts=PTS-STARTPTS,{ass_filter(plate) + ',' if plate else ''}"
          f"fade=t=out:st={length - 0.12:.3f}:d=0.12:color=white[tv];"
          f"[1:a]asetpts=PTS-STARTPTS[ta];"
          f"[0:v]fade=t=in:st=0:d=0.15:color=white[mv];"
@@ -354,7 +355,7 @@ def teaser(src: Path, at: float, dst: Path, length: float = 1.5):
         "-ss", f"{a:.3f}", "-t", f"{length:.3f}", "-i", str(src), "-filter_complex", g,
         "-map", "[v]", "-map", "[a]", *enc.MID,
          *enc.MID_A, "-movflags", "+faststart", str(dst),
-    ])
+    ], cwd=dst.parent)
 
 
 def progress_bar(src: Path, dst: Path, duration: float, color: str = "0xFFD400"):

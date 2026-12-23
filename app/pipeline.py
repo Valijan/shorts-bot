@@ -19,11 +19,12 @@ from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (120, 168)}
-# игры 15–30 с — норма для Shorts; фильмы — как у референс-канала MoviqHub: сцена 120–168 с + эдит до ~11 с,
-# весь ролик 120–179 с (решение владельца, OpenSpec edit-quality).
-# Риск: YouTube блокирует Shorts длиннее минуты с заявкой Content ID — у фильмов она почти всегда.
-MOVIE_MAX = 168
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (60, 120)}
+# игры 15–30 с — норма для Shorts; фильмы — одна законченная сцена 60–120 с и, если есть повод, эдит до 6 с.
+# YouTube блокирует Shorts длиннее минуты с заявкой Content ID, поэтому без чистой пробы прав весь ролик —
+# до 59 с вместе с эдитом (OpenSpec reference-editing).
+MOVIE_MAX = 120
+SAFE_MAX = 58            # запас на округление кадров
 AUTO_LEN = {"mlbb": "short", "pubg": "short", "game": "short", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
@@ -52,9 +53,8 @@ MOVIE_ENC = enc.MID
 MOVIE_POST = ("eq=contrast=1.08:saturation=1.08,"
               "colorbalance=rs=-0.03:bs=0.05:bm=0.03:rh=0.02,unsharp=5:5:0.6:5:5:0")
 
-# Сцену фильма выдаём сериалом из 3–4 частей примерно по 30 с (режем по смене плана или паузе в речи).
-PART_TARGET, PART_LO, PART_HI, PART_MAX = 30.0, 24.0, 36.0, 60.0
-PART_MIN = 15.0   # короче — не отдельная часть, а хвост предыдущей
+# Длинную сцену делим, только если ИИ назвал место, где повисает вопрос; части — от PART_MIN до MOVIE_MAX.
+PART_MIN = 30.0
 
 
 def _words_in(segments, a, b):
@@ -62,65 +62,25 @@ def _words_in(segments, a, b):
                   if w["e"] > a and w["s"] < b)
 
 
-def _split_points(words, cuts, a, b):
-    """Кандидаты на границу части: (время, вес). Смена плана — лучше всего, пауза после точки — тоже."""
-    def in_word(t):
-        return any(ws + 0.05 < t < we - 0.05 for ws, we, _ in words)
-    pts = []
-    for x in cuts:
-        if a + PART_MIN < x < b - PART_MIN and not in_word(x):
-            pts.append((x, 3.0))
-    for (_, e1, w1), (s2, _, _) in zip(words, words[1:]):
-        gap = s2 - e1
-        if gap >= 0.35 and a + PART_MIN < e1 < b - PART_MIN:
-            sentence = w1.strip()[-1:] in ".!?…"
-            pts.append((e1 + min(gap / 2, 0.4), 1.0 + min(gap, 1.5) + (1.5 if sentence else 0.0)))
-    return pts
-
-
-def split_scene(c, segments, cuts):
-    """Одна сцена → список частей. Короткая сцена (до ~45 с) остаётся целой."""
+def split_scene(c, segments) -> list[dict]:
+    """Длинная сцена с открытыми вопросами (cliff) → части, каждая кроме последней обрывается на вопросе.
+    Любая другая сцена остаётся целой."""
     a, b = c["start"], c["end"]
-    L = b - a
-    n = max(1, min(4, round(L / PART_TARGET)))
-    n = max(n, int(np.ceil(L / PART_MAX)))
-    if n == 1 or L < 2 * PART_LO:
-        return [c]
-    words = _words_in(segments, a, b)
-    pts = _split_points(words, cuts, a, b)
-    bounds, cur = [a], a
-    hi_ok = max(PART_HI, L / n + 5)   # длинная сцена на 4 части — части чуть длиннее, но ровные
-    for k in range(n - 1):
-        left = n - k
-        ideal = cur + (b - cur) / left
-        lo, hi = cur + 20.0, min(cur + PART_MAX, b - 20.0 * (left - 1))
-        best, best_sc = None, -1e9
-        for t, w in pts:
-            if not lo <= t <= hi:
-                continue
-            ln = t - cur
-            sc = w - abs(t - ideal) / 3.0 - (3.0 if not PART_LO <= ln <= hi_ok else 0.0)
-            if sc > best_sc:
-                best, best_sc = t, sc
-        if best is None:   # ни смены плана, ни паузы — не режем посреди слова
-            best = min(max(ideal, lo), hi)
-            for ws, we, _ in words:
-                if ws < best < we:
-                    best = we + 0.02
-                    break
-        if b - best < PART_MIN:
-            break
-        bounds.append(best)
-        cur = best
-    bounds.append(b)
-    if len(bounds) == 2:
+    ends = [s["e"] for s in segments if a < s["e"] < b]
+    pts = [a]
+    for t in c.get("cliff") or []:
+        near = [e + 0.1 for e in ends if abs(e - t) <= 3]   # не посреди фразы
+        pts.append(min(near, key=lambda x: abs(x - t)) if near else t)
+    pts.append(b)
+    if len(pts) == 2 or not all(PART_MIN - 5 <= y - x <= MOVIE_MAX for x, y in zip(pts, pts[1:])):
+        c = {k: v for k, v in c.items() if k != "cliff"}
+        if b - a > MOVIE_MAX:   # границы уехали, делить нельзя: оставляем развязку
+            c["start"] = next((s["s"] for s in segments if b - MOVIE_MAX <= s["s"] < b), b - MOVIE_MAX)
         return [c]
     series = f"{int(a)}-{int(b)}-{abs(hash((a, b, c.get('title', '')))) % 10000:04d}"
-    parts = []
-    for k, (s, e) in enumerate(zip(bounds, bounds[1:]), 1):
-        parts.append({**c, "start": s, "end": e, "part": k, "parts": len(bounds) - 1, "series": series,
-                      "scene_title": c.get("title", ""), "scene_a": a, "scene_b": b})
-    return parts
+    return [{**c, "start": s, "end": e, "part": k, "parts": len(pts) - 1, "series": series,
+             "scene_title": c.get("title", ""), "scene_a": a, "scene_b": b}
+            for k, (s, e) in enumerate(zip(pts, pts[1:]), 1)]
 
 
 # Настроение музыки без ИИ (ИИ перегружен или ответил не то): по словам сцены и её «энергии».
@@ -163,15 +123,15 @@ def guess_mood(A, a, b) -> str:
     return best if sc[best] >= 1.0 else "drama"
 
 
-def movie_parts(clips, A, st, split: bool = True):
-    """Режет сцены на части (split=False — сцена целиком, как у референса с эдитом про героя)
+def movie_parts(clips, A, st):
+    """Режет длинные сцены с интригой на части
     и подбирает к каждой части крючок (белая шапка), а к сцене — настроение музыки."""
     out, scenes = [], []
     for c in clips:
         if c.get("labels") or c.get("part"):
             out.append(c)
             continue
-        ps = split_scene(c, A["segments"], A["cuts"]) if split and not c.get("beats") else [dict(c)]
+        ps = split_scene(c, A["segments"])
         scenes.append(ps)
         out += ps
     if not scenes:
@@ -248,8 +208,10 @@ def lengths_for(st):
     cap = int(st.get("camp_max") or 0)   # условие кампании «не длиннее N секунд»
     if cap and lmax > cap:
         lmax, lmin = cap, min(lmin, max(5, cap - 10))
-    if st.get("content") == "movie":   # фильм всегда 2–3 минуты с эдитом, как у MoviqHub
+    if st.get("content") == "movie":
         lmin, lmax = LENGTHS["scene"]
+        if st.get("_rights") != "clean":   # проба прав не дала «чисто»: весь ролик с эдитом — короче минуты
+            lmin, lmax = 30, SAFE_MAX - (int(outro.EDIT_MAX) if st.get("kino_outro", "auto") != "off" else 0)
     return lmin, lmax
 GAMES = ("mlbb", "pubg", "game")   # game — другая известная игра (GTA, Free Fire…), имя в A["game"]
 DETECTABLE = GAMES + ("movie",)   # что «auto» умеет узнать само
@@ -724,6 +686,26 @@ def _spans(c):
     return [(b[0], b[1]) for b in c["beats"] if b[2] != "hook"] if c.get("beats") else [(c["start"], c["end"])]
 
 
+def _can_part(st: dict) -> bool:
+    return st.get("_rights") == "clean" and st.get("movie_parts", "on") == "on"
+
+
+def _whole_scene(c: dict, segments, lmax: float, parts: bool, low: float = ai.SCENE_LOW) -> dict:
+    """Сцена длиннее предела: с верными местами обрыва пойдёт частями, иначе убираем лишнее в начале — развязка
+    должна остаться. Начало двигаем к началу реплики."""
+    c = dict(c)
+    a, b = c["start"], c["end"]
+    cliff = c.pop("cliff", None)
+    if c.get("beats") or b - a <= lmax:
+        return c
+    if parts and cliff and b - a <= ai.SCENE_LONG:
+        pts = [a, *cliff, b]
+        if all(PART_MIN <= y - x <= MOVIE_MAX - 5 for x, y in zip(pts, pts[1:])):
+            return {**c, "cliff": cliff}
+    c["start"] = next((s["s"] for s in segments if b - lmax <= s["s"] <= b - low), b - lmax)
+    return c
+
+
 def fresh(clips, prev, limit: float = 0.5):
     """Без моментов, уже нарезанных из этого исходника раньше: перекрытие больше limit — мимо."""
     if not prev:
@@ -766,7 +748,11 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
         try:
             signals = ai.signals_text(A["score"], A["events"]) if content != "auto" else ""
             extra = season.hero_text(A["hero_t"]) if hero else ""
-            clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals, extra)
+            parts = content == "movie" and _can_part(st)
+            clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals, extra,
+                                **({"parts": True} if parts else {}))
+            if content == "movie":
+                clips = [_whole_scene(c, segments, lmax, parts, min(lmin, ai.SCENE_LOW)) for c in clips]
             if game:
                 clips = ai.snap_game(clips, segments, dur, lmin, lmax, used)
             answered = True
@@ -783,7 +769,7 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
             clips = ai.pick_heuristic(dur, A["loud"], cuts, segments, want, lmin, lmax)
     if not game and not lengths:
         if content == "movie":   # сюжетные ролики из нескольких кусков фильма
-            clips = ai.snap_story(clips, segments, cuts, dur, lmin, lmax, used + list(prev or ()))
+            clips = ai.snap_story(clips, segments, cuts, dur, min(lmin, ai.SCENE_LOW), lmax, used + list(prev or ()))
         else:
             clips = ai.snap(clips, segments, cuts, dur, lmin, lmax)
     if hero:
@@ -865,11 +851,8 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         # озвучка ИИ только если включена в обоих местах (раньше включалась, даже когда «Обзор» выключен)
         voice = st.get("kino_review") == "on" and st.get("review", "off") == "on"
         st = {**st, **MOVIE_FORCE, "review": "on" if voice else "off"}
-        # с эдитом про героя сцена идёт целиком: зритель видит, кто есть кто, а в конце — эдит про героя
-        # шапка и настроение музыки нужны и целой сцене — раньше с эдитом их не было вовсе
-        split = st.get("movie_parts", "on") == "on" and st.get("kino_outro", "on") != "on"
         if not st.get("_presplit"):
-            clips = movie_parts(clips, A, st, split=split)
+            clips = movie_parts(clips, A, st)
             if not st.get("_season"):   # в сезоне лимит уже применён к каждому часу
                 clips = cap_film(clips, st)
     if plan is not None:
@@ -988,7 +971,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
                          part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
                          mark=st.get("mark_kino") or ("" if st.get("_guest") else own_label("kino")), camp="")
-        subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"], c.get("title", ""), word_level,
+        c["_style"] = style
+        subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"],
+                       plate_text(c) if content in GAMES else c.get("title", ""), word_level,
                        overlay=review.overlay_words(inserts), mute=review.windows(inserts),
                        style=style, labels=c.get("labels"))
         local_cuts = c.get("cuts") or ([] if "orig_start" in c else
@@ -1043,13 +1028,13 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 out = pb
             except Exception as e:
                 log.warning("progress bar failed: %s", e)
-        if movie and st.get("kino_outro", "on") == "on" and c.get("part", 1) == c.get("parts", 1):
+        if movie and wants_edit(st, c) and c.get("part", 1) == c.get("parts", 1):
             before_hero = out
             out = _hero_outro(src, out, d, c, A, info, progress, i, len(clips), st)
             applied["hero"] = 0.0
             if out is not before_hero:
                 applied["hero"] = 1.0
-                applied["track"] = c.pop("_hero_track", "")
+                applied.update(c.pop("_hero_track", {}))
                 if test:   # где кончается сама сцена и начинается эдит — для замера громкости
                     try:
                         body_end = media.probe(before_hero)["duration"]
@@ -1238,6 +1223,11 @@ def _music(out, pre, d, c, st, info):
     return out
 
 
+def plate_text(c: dict) -> str:
+    """Что написано на плашке в начале: честный вопрос, на который клип отвечает, иначе суть момента."""
+    return c.get("question") or c.get("title", "")
+
+
 def _teaser(out, d, c, st, info):
     mode = st.get("teaser", "auto")
     if mode == "off" or not info["audio"] or c.get("labels"):
@@ -1251,7 +1241,12 @@ def _teaser(out, d, c, st, info):
         return out
     try:
         dst = d / "teaser.mp4"
-        media.teaser(out, t + 0.3, dst)
+        plate = ""
+        if t - 0.53 >= 4.5 and (what := plate_text(c)) and c.get("_style", {}).get("title") == "hook":
+            subs.build_ass(d / "plate.ass", [], 0.0, 1.5, what, style={**c["_style"], "mark": "", "camp": "", "own_chan": "",
+                                                                        "_guest": True, "bar_y": 0})
+            plate = "plate.ass"
+        media.teaser(out, t + 0.3, dst, plate=plate)
         return dst
     except Exception as e:
         log.warning("teaser failed: %s", e)
@@ -1488,6 +1483,12 @@ def _cover(src, d, c, A, info, movie, i):
         return None
 
 
+def wants_edit(st: dict, c: dict) -> bool:
+    """Нужен ли эдит про героя. «Авто» — только после сильного момента, который назвал ИИ."""
+    mode = st.get("kino_outro", "auto")
+    return mode == "on" or mode == "auto" and c.get("strong") in ai.STRONG
+
+
 def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
     """Последняя часть сцены: в конце — короткий эдит про героя (крупные планы, slow-mo, бас)."""
     a, b = c.get("scene_a", c.get("orig_start", c["start"])), c.get("scene_b", c.get("orig_end", c["end"]))
@@ -1515,7 +1516,8 @@ def _hero_outro(src, out, d, c, A, info, progress, i, total, st=None):
                            delogo.to_src(A.get("logos"), A.get("letterbox")))
         dst = d / "hero.mp4"
         outro.attach(out, edit, dst, MOVIE_ENC, track, first)
-        c["_hero_track"] = track.stem if track else ""
+        if track:   # какой трек звучит — чтобы снять его, если YouTube потом предъявит права
+            c["_hero_track"] = {"track": track.stem, "track_id": outro.track_id(track), "track_free": outro.is_free(track)}
         edit.unlink(missing_ok=True)
         return dst
     except Exception as e:
@@ -1541,11 +1543,12 @@ def _finish(out, d, c, st, info, progress, i, total):
         # кино: тихая музыка по настроению сцены (data/music/drama, tension…), под речью приглушается
         try:
             dst = d / "music.mp4"
-            c["_track"] = outro.ref_track(c.get("music", ""))   # один трек на ролик, как у референса
-            if fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"],
+            c["_track"] = outro.edit_track(c.get("music", ""))   # один трек на ролик, как у референса
+            if c["_track"] and fx.add_mood_music(out, dst, c.get("music", ""), has_audio=info["audio"], track=c["_track"],
                                  swell=c.get("_swell") or (), speech=c.get("_speech") or ()):
                 out = dst
-                tr = c.get("_track")
+                tr = c["_track"]
+                c.setdefault("_applied", {}).update(track_id=outro.track_id(tr), track_free=outro.is_free(tr))
                 c.setdefault("_applied", {})["music"] = "к фильму" + (
                     f", настроение «{c['music']}»" if c.get("music") else "") + (
                     f", трек {Path(str(tr)).name}" if tr else "")
@@ -1558,6 +1561,8 @@ def _finish(out, d, c, st, info, progress, i, total):
 
 def compile_top(src: Path, workdir: Path, st: dict, A: dict, progress, k=5, piece=(6, 22)):
     """Один шортс из k лучших моментов: #5 … #1 (лучший в конце)."""
+    if _with_detected(st, A).get("content") == "movie" and st.get("_rights") != "clean":
+        piece = (piece[0], SAFE_MAX // k)   # права не подтверждены: вся подборка короче минуты
     parts = choose(A, {**st, "ranges": None, "pick": "best"}, k, lengths=piece)
     if not parts:
         raise RuntimeError("Не нашёл ярких моментов для подборки")

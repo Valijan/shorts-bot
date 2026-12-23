@@ -4,12 +4,15 @@
 
 Герой = персонаж с самыми крупными планами лица в сцене (чаще всего это и есть главный в этом
 фрагменте). Ищем лица по уменьшенной копии сцены тем же детектором, что и для кадрирования.
-Музыка: data/music/edit/ (сюда класть фонк/басовые треки); пусто — берём из tension/action/drama.
+Музыка: треки без авторских прав из CREDITS.txt и известные, на которые YouTube ответил «чисто» (allowed).
 """
+import hashlib
+import html
 import logging
 import random
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from . import enc as encmod
@@ -22,7 +25,7 @@ N_SHOTS = 3
 BEATS_PER_SHOT = 3   # при ~92 BPM это ~2 с на план, как в референсе
 EDIT_DIR = fx.MUSIC_DIR / "edit"
 DEFAULT_MUSIC_URL = "https://youtu.be/AvXRRSVjtQ4"   # музыка из референса владельца
-PIECE_MAX = 2.6
+EDIT_MAX = 6.0       # весь эдит, секунд: он точка в конце сцены, а не второй ролик
 
 # Музыка референса (канал MoviqHub, названия треков из описаний его роликов) по настроению сцены.
 # У него на каждый ролик один трек: тихо под сценой и в полный голос на эдите про героя.
@@ -81,6 +84,121 @@ def fetch_ref(key: str) -> Path | None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------- допуск музыки ----------
+# Свободные — только треки, записанные в data/music/CREDITS.txt. Любой другой (референсы, /editmusic) — известный:
+# звучит в эдите, только пока YouTube недавно ответил «чисто».
+CREDITS = fx.MUSIC_DIR / "CREDITS.txt"
+RIGHTS = cfg.DATA_DIR / "music-rights.json"   # {"tracks": {отпечаток: {state, why, t, try, name}}, "day": "…"}
+CLEAN_DAYS = 30
+_IDS: dict = {}
+
+
+def track_id(track: Path) -> str:
+    """Отпечаток файла: переименование и копия допуск не сбрасывают и не дают."""
+    s = track.stat()
+    k = (str(track), s.st_mtime_ns, s.st_size)
+    if k not in _IDS:
+        _IDS[k] = hashlib.sha1(track.read_bytes()).hexdigest()[:16]
+    return _IDS[k]
+
+
+def free_tracks() -> set[Path]:
+    try:
+        lines = CREDITS.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    out = set()
+    for ln in lines:
+        m = re.match(r"\s*([\w./ -]+?\.(?:mp3|m4a|ogg|wav|aac|opus|flac))\s*\(Pixabay ID \d+\)", ln, re.I)
+        if m:
+            f = (fx.MUSIC_DIR / m[1]).resolve()
+            if f.is_relative_to(fx.MUSIC_DIR.resolve()):
+                out.add(f)
+    return out
+
+
+def is_free(track: Path) -> bool:
+    return track.resolve() in free_tracks()
+
+
+def _rights() -> dict:
+    return store.read_json(RIGHTS, {}) or {}
+
+
+def allowed(track: Path) -> bool:
+    """Единственная проверка, можно ли треку звучать в эдите."""
+    if not track.is_file():
+        return False
+    if is_free(track):
+        return True
+    r = (_rights().get("tracks") or {}).get(track_id(track)) or {}
+    return r.get("state") == "clean" and time.time() - float(r.get("t") or 0) < CLEAN_DAYS * 86400
+
+
+def _note(tid: str, **kw):
+    def put(d):
+        d = d or {}
+        d["tracks"] = {**(d.get("tracks") or {}), tid: {**((d.get("tracks") or {}).get(tid) or {}), **kw}}
+        return d
+    store.update_json(RIGHTS, put, {}, ensure_ascii=False)
+
+
+def set_rights(track: Path | str, state: str, why: str = ""):
+    """Ответ о треке: clean — можно 30 дней, claim/block — больше не берём. track — файл или его отпечаток."""
+    kw = {"name": track.stem} if isinstance(track, Path) else {}
+    _note(track_id(track) if isinstance(track, Path) else track, state=state, why=why, t=time.time(), **kw)
+
+
+def note_try(track: Path, day: str):
+    _note(track_id(track), **{"try": time.time(), "name": track.stem})
+    store.update_json(RIGHTS, lambda d: {**(d or {}), "day": day}, {}, ensure_ascii=False)
+
+
+def last_try_day() -> str:
+    return _rights().get("day", "")
+
+
+def known_tracks() -> list[Path]:
+    """Известные треки: сначала шесть референсов, потом нарезка /editmusic."""
+    refs = [f for k in REF_TRACKS if (f := _ref_file(k)).is_file()]
+    return refs + [f for f in fx.mood_files("edit") if not is_free(f)]
+
+
+def next_to_check() -> Path | None:
+    """Кого проверять: без ответа или с устаревшим «чисто»; кого давно не пробовали — раньше."""
+    got = _rights().get("tracks") or {}
+
+    def rec(f):
+        return got.get(track_id(f)) or {}
+    todo = [f for f in known_tracks() if rec(f).get("state") not in ("claim", "block") and not allowed(f)]
+    return min(todo, key=lambda f: float(rec(f).get("try") or 0), default=None)
+
+
+def music_text() -> str:
+    """Состояние музыки эдита для владельца."""
+    got = _rights().get("tracks") or {}
+    known = [(f, got.get(track_id(f)) or {}) for f in known_tracks()]
+    ok = [f.stem for f, _ in known if allowed(f)]
+    bad = [f"{f.stem} — {r.get('why') or 'чужой контент'}" for f, r in known if r.get("state") in ("claim", "block")]
+    wait = len(known) - len(ok) - len(bad)
+    lines = [f"🎵 <b>Музыка эдита</b>\nБез авторских прав: {sum(f.is_file() for f in free_tracks())}"]
+    if ok:
+        lines.append("Известные, YouTube ответил «чисто»: " + html.escape(", ".join(ok)))
+    if bad:
+        lines.append("Не беру:\n" + "\n".join(f"• {html.escape(x)}" for x in bad))
+    if wait:
+        lines.append(f"Ждут проверки: {wait}. Проверяю по одному в день, до ответа в эдит не беру.")
+    return "\n".join(lines)
+
+
+def track_video(track: Path, dst: Path):
+    """Ролик для проверки трека: одноцветный фон и та часть песни, что звучит в эдите (с запасом до 30 с)."""
+    _, start, _ = _timing(track)
+    media.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x202830:s=720x1280:r=25",
+               "-ss", f"{start:.2f}", "-t", "30", "-i", str(track), "-map", "0:v", "-map", "1:a", "-shortest",
+               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dst)])
+
+
 USED = cfg.DATA_DIR / "music_used.json"   # имена последних треков эдита, новые в конце
 NO_REPEAT = 10                            # трек не повторяется чаще раза в столько роликов
 
@@ -100,17 +218,15 @@ def by_freshness(names: list) -> list:
     return sorted(names, key=lambda n: (rec.index(n) + 1) if n in rec else 0)
 
 
-def ref_track(mood: str) -> Path | None:
-    """Трек референса под настроение сцены. Не скачался — None (дальше обычные папки музыки)."""
-    keys = list(REF_BY_MOOD.get(mood) or REF_BY_MOOD["drama"])
-    keys = [k[:-4] for k in by_freshness([f"{k}.mp3" for k in keys])]
-    for k in keys:
-        try:
-            f = fetch_ref(k)
-            if f:
-                return f.resolve()
-        except Exception as e:
-            log.warning("ref track %s failed: %s", k, e)
+def edit_track(mood: str = "") -> Path | None:
+    """Допущенный трек под настроение сцены: свободные и проверенные известные вместе, давно не звучавшие — раньше.
+    Допущенных нет — None: эдит идёт без добавленной музыки."""
+    near = [_ref_file(k) for k in REF_BY_MOOD.get(mood) or REF_BY_MOOD["drama"]] + fx.mood_files(mood or "drama")
+    rest = fx.mood_files("edit") + [f for m in ("tension", "action", "drama") for f in fx.mood_files(m)]
+    for files in (near, rest):
+        ok = {f.name: f for f in files if allowed(f)}
+        if ok:
+            return ok[by_freshness(list(ok))[0]].resolve()
     return None
 
 
@@ -134,17 +250,21 @@ def hot_start(track: Path, win: float = 20.0) -> float:
 
 
 def plan_music(mood: str = "", track: Path | None = None) -> tuple[Path | None, float, float]:
-    """Трек для эдита (тот же, что под сценой, или трек референса по настроению), откуда его играть
+    """Трек для эдита (тот же, что под сценой, или допущенный по настроению), откуда его играть
     (самая сильная часть песни, первая доля в ней) и длина плана (BEATS_PER_SHOT долей)."""
-    track = track or ref_track(mood) or _edit_track()
+    track = track if track and allowed(track) else edit_track(mood)
     if not track:
         return None, 0.0, 2.0
     try:
         remember(track)
     except Exception as e:
         log.warning("история треков: %s", e)
-    try:
-        hot = hot_start(track) if track.parent.resolve() == REF_DIR.resolve() else 0.0
+    return _timing(track)
+
+
+def _timing(track: Path) -> tuple[Path, float, float]:
+    try:   # у нарезки /editmusic куски по 40 с и так из середины песни
+        hot = 0.0 if track.parent.resolve() == EDIT_DIR.resolve() else hot_start(track)
     except Exception:
         hot = 0.0
     try:
@@ -156,17 +276,9 @@ def plan_music(mood: str = "", track: Path | None = None) -> tuple[Path | None, 
     piece = beat * BEATS_PER_SHOT
     while piece < 1.4:
         piece += beat
-    return track, first, min(piece, PIECE_MAX)
-
-
-def _edit_track() -> Path | None:
-    files = fx.mood_files("edit") if EDIT_DIR.is_dir() else []
-    if not files:
-        files = [f for m in ("tension", "action", "drama") for f in fx.mood_files(m)]
-    if not files:
-        return None
-    first = by_freshness([f.name for f in files])[0]
-    return next(f for f in files if f.name == first).resolve()
+    while piece * N_SHOTS > EDIT_MAX and piece - beat > 1.0:   # на долю короче, но всё ещё в ритм
+        piece -= beat
+    return track, first, min(piece, EDIT_MAX / N_SHOTS)
 
 
 def beat_info(track: Path, start: float = 0.0) -> tuple[float, float]:
@@ -639,6 +751,8 @@ def whip_sequence(src: Path, a: float, b: float, cuts: list[float], work: Path, 
     rest = sorted(p for p in hero if p is not final)
     seq = rest[:1] + partner[:1] + rest[1:]
     seq = seq[:4] + [final]
+    while len(seq) > 2 and sum(whip_lengths(beat, len(seq))) > EDIT_MAX:   # медленный трек — планов меньше
+        seq.pop(-2)
     lens = whip_lengths(beat, len(seq))
     out = []
     for p, ln in zip(seq, lens):
@@ -709,8 +823,7 @@ def build(src: Path, info: dict, picks, out_w: int, out_h: int, work: Path, enc:
 
 def attach(clip: Path, edit: Path, out: Path, enc: list[str], track: Path | None = None,
            start: float = 0.0) -> bool:
-    """Клип + эдит. Звук клипа обрывается на склейке, на эдите — бит с первой сильной доли."""
-    track = track or _edit_track()
+    """Клип + эдит. Звук клипа обрывается на склейке, на эдите — бит с первой сильной доли. Без трека — тишина."""
     cd = media.probe(clip)["duration"]
     ed = media.probe(edit)["duration"]
     has_a = media.probe(clip).get("audio")
