@@ -101,7 +101,8 @@ def _analyze(clip: Path):
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                 faces = _faces(small, cv2.equalizeHist(gray))
                 mx, conc = _motion_center(prev, gray) if prev is not None else (None, 0.0)
-                samples.append({"t": idx / fps, "faces": faces, "mx": mx, "mc": conc})
+                samples.append({"t": idx / fps, "faces": faces, "mx": mx, "mc": conc,
+                                "lum": float(gray.mean()) / 255})
                 prev = gray
         idx += 1
     cap.release()
@@ -134,13 +135,20 @@ def _smooth(ts, xs, crop_w, max_x):
     return list(zip(ts, cam.tolist()))
 
 
+def _lift(lum: list[float]) -> float:
+    """Насколько осветлить план: тёмный — до 1.5, обычный и светлый не трогаем."""
+    return round(float(np.clip(1 + (0.33 - np.median(lum)) * 2, 1.0, 1.5)), 2)
+
+
 def plan(clip: Path, cuts: list[float], duration: float, src_w: int, src_h: int,
-         mode: str = "auto", aspect: float = 9 / 16) -> list[dict]:
+         mode: str = "auto", aspect: float = 9 / 16, film: bool = False) -> list[dict]:
     """Возвращает сцены: [{"s","e","kind": "track"|"fit"|"game", "keys": [(t, x), ...]}].
-    aspect — ширина/высота итогового кадра (9/16 для Shorts, 4/5 для нарезок фильмов)."""
+    aspect — ширина/высота итогового кадра (9/16 для Shorts, 4/5 для нарезок фильмов).
+    film — склейки точные: короткий план со своим лицом стоит на нём, тёмный план осветляется (gamma)."""
     if mode == "split" and src_w > src_h:
         return [{"s": 0.0, "e": duration, "kind": "game", "keys": []}]
-    bounds = [0.0] + sorted(c for c in cuts if 0.4 < c < duration - 0.4) + [duration]
+    edge = 0.1 if film else 0.4
+    bounds = [0.0] + sorted(c for c in cuts if edge < c < duration - edge) + [duration]
     if mode == "blur" or src_h * aspect >= src_w:
         return [{"s": 0.0, "e": duration, "kind": "fit", "keys": []}]
 
@@ -199,10 +207,13 @@ def plan(clip: Path, cuts: list[float], duration: float, src_w: int, src_h: int,
         else:
             keys = []
         shots.append({"s": a, "e": b, "kind": kind, "keys": keys})
+        if film:
+            shots[-1]["face"] = bool(with_faces)
+            shots[-1]["gamma"] = _lift([s["lum"] for s in ss]) if ss else (shots[-2]["gamma"] if len(shots) > 1 else 1.0)
 
     # очень короткие сцены (< 0.6 c) наследуют решение соседа — без «мигания»
     for i, sh in enumerate(shots):
-        if sh["e"] - sh["s"] < 0.6 and i > 0:
+        if sh["e"] - sh["s"] < 0.6 and i > 0 and not sh.get("face"):
             sh["kind"], sh["keys"] = shots[i - 1]["kind"], shots[i - 1]["keys"][-1:]
             if sh["keys"]:
                 sh["keys"] = [(0.0, sh["keys"][0][1])]
@@ -251,6 +262,9 @@ def render(clip: Path, out: Path, ass_name: str, shots: list[dict], src_w: int, 
     parts, labels = [], []
     for i, sh in enumerate(shots):
         trim = f"[0:v]trim=start={sh['s']:.3f}:end={sh['e']:.3f},setpts=PTS-STARTPTS"
+        if sh.get("gamma", 1.0) > 1.02:
+            # чёрное остаётся чёрным: поднимаем от уровня 16, а не от нуля
+            trim += f",lutyuv=y='16+219*pow(clip((val-16)/219,0,1),1/{sh['gamma']})'"
         if sh["kind"] == "track":
             parts.append(f"{trim},crop=w={crop_w}:h={ch}:x='{_x_expr(sh['keys'])}':y=0,"
                          f"scale={out_w}:{out_h}:flags=lanczos,setsar=1[v{i}]")

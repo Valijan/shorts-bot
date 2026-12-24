@@ -270,6 +270,51 @@ def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: i
     ], cwd=cwd)
 
 
+def cut_points(path: Path, start: float = 0.0, dur: float = 0.0) -> list[float]:
+    """Точные склейки в куске фильма (секунды от его начала), по каждому кадру. Порог зависит от движения вокруг,
+    а не от яркости: в тёмных сценах общий просмотр (scan_video) склеек почти не видит."""
+    w, h = 96, 54
+    fps = probe(path)["fps"] or 30.0
+    part = ["-ss", f"{start:.3f}"] if start else []
+    cmd = ["ffmpeg", "-v", "error", "-threads", "3", *part, "-i", str(path), *(["-t", f"{dur:.3f}"] if dur else []),
+           "-an", "-sn", "-vf", f"fps={fps},scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    guard = StallGuard(proc)
+    size, frames, d, hist, last = w * h * 3, [], [], [], None
+
+    def diff(a, b):
+        return float(np.abs(a.astype(np.int16) - b).mean())
+    while True:
+        buf = proc.stdout.read(size)
+        guard.alive()
+        if len(buf) < size:
+            break
+        f = np.frombuffer(buf, np.uint8).reshape(-1, 3)
+        # по 4 уровня: тёмный кадр занимает малую часть шкалы, при крупных делениях два разных плана почти совпадали
+        hs = np.concatenate([np.bincount(f[:, c] >> 2, minlength=64) for c in range(3)])
+        if frames:
+            d.append(diff(f, frames[-1]))
+            hist.append(float(np.abs(hs - last).sum()) / (2 * size))
+        frames.append(f)
+        last = hs
+    proc.wait()
+    guard.check("поиск склеек")
+    if proc.returncode or not frames:
+        raise RuntimeError(f"кадры не прочитались (код {proc.returncode})")
+
+    def flash(i):
+        """Вспышка: через несколько кадров та же картинка, что была (или до неё — та же, что стала)."""
+        lim = max(3.0, 0.35 * d[i])
+        return any(diff(frames[i], f) < lim for f in frames[i + 2:i + 13]) \
+            or any(diff(frames[i + 1], f) < lim for f in frames[max(0, i - 11):i])
+    out = []
+    for i, x in enumerate(d):
+        if x > max(6.0, 3.2 * float(np.median(d[max(0, i - 8):i + 9]))) and hist[i] > 0.09 \
+                and x == max(d[max(0, i - 4):i + 5]) and not flash(i):
+            out.append(round((i + 0.5) / fps, 4))   # между кадрами: новый план начинается со своего кадра
+    return out
+
+
 def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.ndarray, list[float]]:
     """Один быстрый проход ffmpeg по маленьким серым кадрам (10 к/с, 96×54): сразу и движение по секундам,
     и смены сцен. Раньше смены сцен искал PySceneDetect по каждому кадру в полном размере — на часовом

@@ -610,7 +610,15 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
                        for f in _faces_in(fr, yunet, _recognizer()))
         return False
 
-    picked, used, checks = [], set(), 0
+    def cut_inside(t):
+        """В тёмных сценах разбор фильма склейку пропускает — смотрим сам план по кадрам."""
+        try:
+            return bool(media.cut_points(src, t, piece + 0.05))
+        except Exception as e:
+            log.warning("склейка внутри плана: %s", e)
+            return False
+
+    picked, used, checks, hidden = [], set(), 0, 0
     # крупнее лицо — лучше; моменты из других мест фильма чуть в приоритете (разнообразие)
     for d in sorted(cand, key=lambda d: -(d["w"] * (1.15 if not (a <= d["t"] <= b) else 1.0))):
         sh = shot_of(d["t"])
@@ -620,6 +628,9 @@ def find_hero_shots(src: Path, a: float, b: float, cuts: list[float], work: Path
             continue
         s0 = place(d["t"])
         if s0 is None:
+            continue
+        if hidden < 12 and cut_inside(s0):
+            hidden += 1
             continue
         if checks < 12:
             checks += 1

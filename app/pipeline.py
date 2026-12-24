@@ -1368,8 +1368,14 @@ def _frame_movie(raw, d, local_cuts, dur, info, out_w=MOVIE_W, out_h=MOVIE_H):
     """Кадр кино (1:1 или весь экран 9:16): в каждом плане камера держит лицо (плавно, без дёрганий),
     без размытого фона."""
     out = d / "framed.mp4"
+    try:   # склейки — по кадрам самого куска: в тёмных сценах разбор фильма их почти не видит
+        exact = media.cut_points(raw)
+        half = 0.5 / media.FPS   # стык — между кадрами, иначе первый кадр куска получит чужое кадрирование
+        local_cuts = sorted(exact + [x - half for x in local_cuts if all(abs(x - y) > 0.2 for y in exact)])   # стыки кусков — тоже
+    except Exception as e:
+        log.warning("точные склейки: %s", e)
     try:
-        shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=out_w / out_h)
+        shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], "crop", aspect=out_w / out_h, film=True)
     except Exception as e:
         log.warning("movie reframe plan failed: %s", e)
         cw = int(info["h"] * out_w / out_h) // 2 * 2
