@@ -14,18 +14,18 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ai, cover, delogo, enc, fx, gamecam, media, reframe, review, season, srccache, subs, outro
+from . import ai, cover, delogo, editor, enc, fx, gamecam, media, reframe, review, season, srccache, subs, outro
 from . import config as cfg
 
 log = logging.getLogger(__name__)
 
-LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (60, 120)}
-# игры 15–30 с — норма для Shorts; фильмы — одна законченная сцена 60–120 с и, если есть повод, эдит до 6 с.
+LENGTHS = {"short": (15, 30), "mid": (30, 45), "long": (45, 59), "scene": (60, 120), "story": (15, 45)}
+# игры — история с завязкой и развязкой, 15–45 с; фильмы — одна законченная сцена 60–120 с и, если есть повод, эдит до 6 с.
 # YouTube блокирует Shorts длиннее минуты с заявкой Content ID, поэтому без чистой пробы прав весь ролик —
 # до 59 с вместе с эдитом (OpenSpec reference-editing).
 MOVIE_MAX = 120
 SAFE_MAX = 58            # запас на округление кадров
-AUTO_LEN = {"mlbb": "short", "pubg": "short", "game": "short", "movie": "scene"}
+AUTO_LEN = {"mlbb": "story", "pubg": "story", "game": "story", "movie": "scene"}
 
 # Нарезки фильмов: квадратный кадр 1:1 без размытого фона (как у кино-каналов-референсов), паузы не режем.
 MOVIE_W, MOVIE_H = 1080, 1080
@@ -247,7 +247,8 @@ def expected_label(st: dict) -> str:
 
 def style_of(st: dict, lay: dict | None = None) -> dict:
     words = st.get("sub_words", "auto")
-    one = words == "1" or (words == "auto" and st.get("content") in GAMES)
+    game = st.get("content") in GAMES
+    one = words == "1"
     t = st.get("title", "hook")
     style = {"color": st.get("sub_color", "yellow"), "size": st.get("sub_size", "m"),
              "pos": st.get("sub_pos", "bottom"), "title": t if t in ("on", "off", "hook") else "hook",
@@ -255,8 +256,11 @@ def style_of(st: dict, lay: dict | None = None) -> dict:
              "own_chan": own_label("game"),
              "words": 1 if one else 3,
              "censor": st.get("censor", "off") == "on", "anim": st.get("sub_anim", "pop"),
-             "camp": st.get("camp_label", "")}
-    if lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
+             "phrases": game, "camp": st.get("camp_label", "")}
+    if lay and lay.get("layout") == "editor":
+        first = max([y for a, _, y in lay["bars"] if a < subs.HOOK_BOX_S], default=lay["cam_h"])
+        style.update(bar_spans=lay["bars"], hook_y=first + lay["bar_h"] + 100, sub_y=1520)
+    elif lay and lay.get("game_y") is not None:   # раскладка как у стрим-нарезок: игра полосой, низ размыт
         top = lay.get("cam_h", 0) + lay.get("bar_h", 0)
         free_bottom = H_OUT - (top + lay["game_y"] + lay["out_h"])
         style["sub_y"] = H_OUT - free_bottom // 2 + 36          # субтитры по центру размытого низа
@@ -413,6 +417,7 @@ def analyze(src: Path, st: dict, progress) -> dict:
     не распознают речь и не смотрят сцены заново."""
     extra = {k: st.get(k) for k in ANALYSIS_KEYS}
     extra["ranges"] = bool(st.get("ranges"))
+    extra["asr_v"] = 2   # до 2 в речь подмешивался список героев — такой разбор не годится
     if st.get("ranges") and st.get("asr", "fast") == "fast" and st.get("pick") != "seq":
         # речь распознана только в этих кусках (speech_windows) — для других таймкодов анализ не годится
         extra["ranges"] = [[float(a), float(b)] for a, b in st["ranges"]]
@@ -521,7 +526,8 @@ def _analyze(src: Path, st: dict, progress) -> dict:
         # Иначе стрим Smetanduck выходил без его ника и тегов, а на плашке стоял чужой знак
         who, name = f"{src_owner} {st.get('_src_name', '')}", f"{src_title} {st.get('_src_file', '')}"
         nicks = [_camp_nick(c) for c in camps.values() if _camp_nick(c)]
-        if not any(_nick_in(n, who) or _nick_in(n, name, content not in ("mlbb", "pubg")) for n in nicks):
+        if not any(_nick_in(n, who) or _nick_in(n, name, content not in ("mlbb", "pubg")) for n in nicks) \
+                and not any(_by_tag(c, src_owner, st.get("_src_name", "")) for c in camps.values()):
             progress("👀 Смотрю, чей это стрим…")
             screen_nick = ai.streamer_on_screen(src, dur, nicks)
             log.info("стример по картинке: %s", screen_nick or "не видно")
@@ -567,13 +573,13 @@ def ad_spans(segments, dur) -> list[tuple[float, float]]:
 GAME_MIN = 15.0   # ролик игры не короче 15 с даже после вырезания пауз
 TYPE_STYLE = {
     "mlbb": {"content": "mlbb", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
-             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "sub_words": "auto", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
              "director": "on", "music": "off"},
     "pubg": {"content": "pubg", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
-             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "sub_words": "auto", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
              "director": "on", "music": "off"},
     "game": {"content": "game", "pick": "best", "length": "auto", "mode": "game", "title": "hook",
-             "sub_words": "1", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
+             "sub_words": "auto", "sub_pos": "bottom", "fx": "auto", "jumpcut": "auto", "teaser": "on",
              "director": "on", "music": "off"},
     "movie": {"content": "movie", "pick": "best", "length": "auto", "mode": "auto", "title": "off",
               "sub_words": "3", "fx": "off", "jumpcut": "off", "teaser": "off", "music": "off", "subs": "orig",
@@ -594,6 +600,33 @@ def _nick_in(nick: str, hay: str, full: bool = False) -> bool:
         return False
     core = re.sub(r"(mlbb|pubgm|pubg|tv|live|stream|official|yt|ttv|\d+)", "", n) or n
     return n in h or (not full and len(core) >= 4 and core in h)
+
+
+TAG_COMMON = {"mobile", "legends", "mobilelegends", "gaming", "shorts", "games", "stream", "twitch", "youtube",
+              "стрим", "нарезка", "нарезки", "игры", "мобайл", "легенд"}
+
+
+_LAT = str.maketrans({**dict(zip("абвгдезиклмнопрстуфхцы", "abvgdeziklmnoprstufhcy")), "й": "y", "ё": "e", "ж": "zh",
+                      "ч": "ch", "ш": "sh", "щ": "sh", "ь": "", "ъ": "", "э": "e", "ю": "yu", "я": "ya"})
+
+
+def _by_tag(c: dict, *names) -> bool:
+    """Канал назван как тег кампании: «SMETANA» ↔ #SmetanaMlbb, хотя ник — Smetanduck. Тег должен начинаться
+    как ник (иначе это общее слово вроде #highlights). Только целым словом и только с названием канала или
+    эфира: в названии видео такое слово может значить что угодно."""
+    nick = re.sub(r"[\W_]+", "", _camp_nick(c)).translate(_LAT)
+    words = {w for n in names for w in re.findall(r"[^\W_]+", (n or "").lower())}
+    for t in re.findall(r"#(\w+)", c.get("tags") or ""):
+        core = re.sub(r"(mlbb|pubgm|pubg|млбб|пабг|_|\d+)", "", t.lower())
+        if len(core) >= 5 and core not in TAG_COMMON and core in words and core.translate(_LAT)[:5] == nick[:5]:
+            return True
+    return False
+
+
+def needs_camp(st: dict, A: dict) -> bool:
+    """Игра, кампании есть, а чей это стрим — бот не понял: спросить владельца до нарезки."""
+    e = _with_detected(st, A)
+    return bool(st.get("_camps") and e.get("content") in GAMES and not st.get("camp_force") and not e.get("camp_id"))
 
 
 FILM_CONF = 0.8   # название фильма по кадрам берём в описание только при такой уверенности
@@ -645,6 +678,8 @@ def _with_detected(st: dict, A: dict) -> dict:
                                 (st["content"] not in ("mlbb", "pubg"), A.get("src_title", ""), st.get("_src_file", ""))):
                 h = " ".join(part).lower()
                 found = [cid for cid, c in camps.items() if h.strip() and _nick_in(_camp_nick(c), h, full)]
+                if part[0] is A.get("src_owner", ""):
+                    found += [cid for cid, c in camps.items() if cid not in found and _by_tag(c, *part)]
                 if found:
                     hit = found[0] if len(found) == 1 else ""
                     break
@@ -671,7 +706,8 @@ def _with_detected(st: dict, A: dict) -> dict:
         nick = (req.get("nick") or (st.get("camp_label") or "").split(":")[-1]).strip().lower()
         hay = " ".join((A.get("src_title", ""), A.get("src_owner", ""), st.get("_src_name", ""),
                         st.get("_src_file", ""), A.get("screen_nick", ""))).lower()   # имя файла и ник с экрана
-        if nick and hay.strip() and not _nick_in(nick, hay) and not forced:
+        by_tag = _by_tag(camps.get(st.get("camp_id")) or {}, A.get("src_owner", ""), st.get("_src_name", ""))
+        if nick and hay.strip() and not _nick_in(nick, hay) and not forced and not by_tag:
             # чужой стрим/ролик: ник и теги этого стримера на нём — нарушение условий, а не заработок
             log.info("кампания «%s» не к этому видео (%s) — без неё", nick, hay[:60])
             return {**st, **off}
@@ -728,6 +764,8 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
     if st.get("ranges"):  # ручные таймкоды
         clips = [{"start": max(0.0, a), "end": min(dur, b), "title": "", "score": 0, "type": ""}
                  for a, b in st["ranges"] if b - a >= 3 and a < dur]
+        if len(clips) == 1 and st.get("beats"):   # перерезка клипа из повторных попыток
+            clips[0]["beats"] = [(float(a), float(b), "setup") for a, b in st["beats"]]
         clips = [c for c in clips if not _overlaps(c, used)]   # после перезапуска — без уже отправленных
         return _attach(clips, A)
     if st.get("pick") == "seq":
@@ -760,7 +798,8 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
             log.warning("LLM pick failed: %s", e)
     if not clips and not (hero and answered):   # ИИ не нашёл сцен с героем — случайными не добиваем
         if game or lengths:
-            clips = ai.pick_game(dur, A["score"], A["events"], want, lmin, lmax)
+            # без ИИ историю не увидеть — длинный клип был бы просто длинным
+            clips = ai.pick_game(dur, A["score"], A["events"], want, lmin, lmax if lengths else max(lmin, min(lmax, 30)))
             if game:
                 clips = ai.snap_game(clips, segments, dur, lmin, lmax, used)
         elif content == "movie":
@@ -783,6 +822,14 @@ def _attach(clips, A):
     """Добавляет к клипу моменты для эффектов (килы, а если их нет — пик экшена)."""
     sc = A["score"]
     for c in clips:
+        if c.get("beats") and A.get("content") != "movie":
+            at, ev = 0.0, []   # повторные попытки: время килов — на шкале готового клипа
+            for a, b, _ in c["beats"]:
+                ev += [(at + e["t"] - a, e["w"]) for e in A["events"]
+                       if e["kind"] == "kill" and e["w"] >= 3 and a <= e["t"] <= b - 0.3]
+                at += b - a
+            c["fx_t"], c["fx_big"] = sorted(t for t, _ in ev), max((w for _, w in ev), default=0)
+            continue
         ev = [e["t"] - c["start"] for e in A["events"]
               if e["kind"] == "kill" and e["w"] >= 3 and c["start"] <= e["t"] <= c["end"] - 0.3]
         if not ev and len(sc) > 1:
@@ -878,9 +925,9 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
         seg_src, c = segments, dict(c)
         applied = c["_applied"] = {}   # что реально легло в клип — для отчёта 🧪 тест-нарезки
         test = bool(st.get("_test"))
-        story = bool(movie and c.get("beats"))
+        story = bool((movie or content in GAMES) and c.get("beats"))
         if story:   # сюжетный ролик: куски из разных мест фильма склеиваем в один
-            progress(f"🧩 Собираю историю из {len(c['beats'])} кусков фильма {i}/{len(clips)}…")
+            progress(f"🧩 Собираю историю из {len(c['beats'])} кусков {i}/{len(clips)}…")
             if A.get("asr_draft") and sub_lang != "none":
                 progress(f"📝 Точные субтитры {i}/{len(clips)}…")
                 try:
@@ -890,7 +937,12 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 except Exception as e:
                     log.warning("точные субтитры истории не вышли (%s) — беру черновые", e)
             _story_raw(src, d, c["beats"], raw, lb, info["audio"], logos)
+            tries = None if movie else [b - a for a, b, _ in c["beats"]]
             seg_src, c = _remap_story(c, seg_src, cuts)
+            if tries:
+                word = {"en": "Try", "uz": "Urinish"}.get(sub_lang if sub_lang in ai.LANG_NAMES else lang, "Попытка")
+                c["tags"] = [(sum(tries[:k]), sum(tries[:k]) + (6.2 if k == 0 else 3.4), f"{word} №{k + 1}")
+                             for k in range(len(tries))]
         else:
             media.extract(src, c["start"], c["end"], raw, crop=lb, logos=logos)
         refined = False
@@ -904,7 +956,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
                 a0, b0 = c.pop("climax")
                 if c["start"] <= a0 < c["end"]:
                     c["_swell"] = [(a0 - c["start"], min(b0, c["end"]) - c["start"])]
-        keep = _movie_keep(c, seg_src, info) if movie else _keep_intervals(c, segments, st, info)
+        keep = _movie_keep(c, seg_src, info) if movie else _keep_intervals(c, seg_src, st, info)
         keep = media.snap_keep(keep) if keep else keep
         if keep:
             progress(f"✂️ Убираю паузы {i}/{len(clips)}…")
@@ -961,27 +1013,38 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             progress(f"🎙 Пишу и озвучиваю комментарий {i}/{len(clips)}…")
             vlang = sub_lang if sub_lang in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
             try:
-                inserts = review.prepare(segments, c["start"], c["end"], vlang, d)
+                inserts = review.prepare(seg_src, c["start"], c["end"], vlang, d)
             except Exception as e:
                 log.warning("review failed: %s", e)
         lay = None if movie else _game_layout(raw, c, info, st)
-        style = style_of(st, lay)
-        if movie:
-            # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
-            style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
-                         part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
-                         mark=st.get("mark_kino") or ("" if st.get("_guest") else own_label("kino")), camp="")
-        c["_style"] = style
-        subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"],
-                       plate_text(c) if content in GAMES else c.get("title", ""), word_level,
-                       overlay=review.overlay_words(inserts), mute=review.windows(inserts),
-                       style=style, labels=c.get("labels"))
+
+        def write_subs(lay, c=c, d=d, seg_in=seg_in, word_level=word_level, inserts=inserts):
+            style = style_of(st, lay)
+            if movie:
+                # ник стримера/кампании (/watermark для игр) на фильм не ставим: только свой знак кино-канала
+                style.update(movie=True, res_h=movie_size(st)[1], movie_hook=c.get("hook", ""),
+                             part_label=f"Часть {c['part']}" if c.get("parts", 1) > 1 else "",
+                             mark=st.get("mark_kino") or ("" if st.get("_guest") else own_label("kino")), camp="")
+            if c.get("tags"):
+                style["tags"] = c["tags"]
+            c["_style"] = style
+            subs.build_ass(d / "subs.ass", seg_in, c["start"], c["end"],
+                           plate_text(c) if content in GAMES else c.get("title", ""), word_level,
+                           overlay=review.overlay_words(inserts), mute=review.windows(inserts),
+                           style=style, labels=c.get("labels"))
+
+        def plain_layout(c=c, raw=raw, write_subs=write_subs):
+            old = _game_layout(raw, c, info, st, edit=False)
+            write_subs(old)
+            return old
+
+        write_subs(lay)
         local_cuts = c.get("cuts") or ([] if "orig_start" in c else
                                        [x - c["start"] for x in cuts if c["start"] < x < c["end"]])
         if movie:
             out = _frame_movie(raw, d, local_cuts, c["end"] - c["start"], info, *movie_size(st))
         else:
-            out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay)
+            out = _frame(raw, d, local_cuts, c["end"] - c["start"], info, st, lay, plain_layout)
         if inserts:
             mixed = d / "mixed.mp4"
             review.mix(out, inserts, mixed)
@@ -1094,6 +1157,8 @@ def _keep_intervals(c, segments, st, info):
     mode = st.get("jumpcut", "auto")
     if mode == "off" or not info["audio"] or c.get("labels") or st.get("review") == "on":
         return None
+    if mode == "auto" and st.get("content") in GAMES:
+        return None   # в игре тишина — это часто сам бой: вместе с «паузой» уходило событие, о котором клип
     L = c["end"] - c["start"]
     words = sorted((max(0.0, w["s"] - c["start"]), min(L, w["e"] - c["start"]))
                    for s in segments for w in (s.get("words") or [])
@@ -1143,6 +1208,8 @@ def _remap(c, segments, keep):
         segs.append({**s, "s": m(s["s"] - st0), "e": m(s["e"] - st0), "words": ws})
     c2 = {**c, "orig_start": c.get("orig_start", c["start"]), "orig_end": c.get("orig_end", c["end"]),
           "start": 0.0, "end": L, "fx_t": [m(t) for t in c.get("fx_t", [])]}
+    if c.get("tags"):
+        c2["tags"] = [(m(a), m(a) + b - a, t) for a, b, t in c["tags"]]
     if c.get("_swell"):   # кульминация и склейки фильма — уже во времени клипа, переносим на новую шкалу
         c2["_swell"] = [(m(a), m(b)) for a, b in c["_swell"] if m(b) > m(a)]
     if c.get("cuts"):
@@ -1243,7 +1310,7 @@ def _teaser(out, d, c, st, info):
         dst = d / "teaser.mp4"
         plate = ""
         if t - 0.53 >= 4.5 and (what := plate_text(c)) and c.get("_style", {}).get("title") == "hook":
-            subs.build_ass(d / "plate.ass", [], 0.0, 1.5, what, style={**c["_style"], "mark": "", "camp": "", "own_chan": "",
+            subs.build_ass(d / "plate.ass", [], 0.0, 1.5, what, style={**c["_style"], "tags": None, "mark": "", "camp": "", "own_chan": "",
                                                                         "_guest": True, "bar_y": 0})
             plate = "plate.ass"
         media.teaser(out, t + 0.3, dst, plate=plate)
@@ -1253,9 +1320,17 @@ def _teaser(out, d, c, st, info):
         return out
 
 
-def _game_layout(raw, c, info, st):
+def _game_layout(raw, c, info, st, edit=True):
     if st.get("mode") != "game" or info["w"] <= info["h"]:
         return None
+    if edit and st.get("content") in GAMES and not c.get("labels"):
+        try:
+            lay = editor.plan(raw, info["w"], info["h"], st["content"])
+            if lay:
+                log.info("editor: %s", [s["kind"] for s in lay["shots"]])
+                return lay
+        except Exception as e:   # не разобрались — обычная раскладка, нарезка идёт дальше
+            log.warning("editor plan failed: %s", e)
     try:
         lay = gamecam.plan(raw, c["end"] - c["start"], info["w"], info["h"], st.get("content", "mlbb"),
                            use_ai=st.get("director", "on") == "on", events=c.get("fx_t", []),
@@ -1267,14 +1342,19 @@ def _game_layout(raw, c, info, st):
         return None
 
 
-def _frame(raw, d, local_cuts, dur, info, st, lay=None):
+def _frame(raw, d, local_cuts, dur, info, st, lay=None, redo=None):
     out = d / "framed.mp4"
     if lay:
         try:
-            gamecam.render(raw, out, "subs.ass", lay, info["w"], info["h"])
+            if lay["layout"] == "editor":
+                editor.render(raw, out, "subs.ass", lay, info["w"], info["h"])
+            else:
+                gamecam.render(raw, out, "subs.ass", lay, info["w"], info["h"])
             return out
         except Exception as e:
-            log.warning("gamecam failed: %s", e)
+            log.warning("%s failed: %s", lay["layout"], e)
+            if redo and lay["layout"] == "editor":   # субтитры стояли под эту раскладку — собираем их заново
+                return _frame(raw, d, local_cuts, dur, info, st, redo())
     try:
         shots = reframe.plan(raw, local_cuts, dur, info["w"], info["h"], st.get("mode", "auto"))
         reframe.render(raw, out, "subs.ass", shots, info["w"], info["h"])

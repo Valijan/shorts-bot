@@ -74,7 +74,7 @@ def info(cid: str, meta: dict) -> dict:
     when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
     return {"id": cid, "title": ui._no_tags(meta.get("title") or "Клип"), "chan": ch, "name": ui.B.chan_name(ch),
             "when": when, "level": v["level"], "why": v["why"], "key": v["key"], "stop": stop,
-            "hints": v["hints"], "fix": verdict.fixable(meta, cid), "longer": not stop and bool(ui.B.clip_room(cid, meta)),
+            "hints": (["ИИ не отвечал — проверь название"] if meta.get("ai_lost") else []) + v["hints"], "fix": verdict.fixable(meta, cid), "longer": not stop and bool(ui.B.clip_room(cid, meta)),
             "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
 
 

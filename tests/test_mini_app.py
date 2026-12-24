@@ -426,3 +426,25 @@ def test_wrong_program_is_deleted_not_started(monkeypatch, tmp_path):
 def test_tunnel_address_is_recognised():
     assert tunnel.URL_RE.search("|  https://one-two-three.trycloudflare.com  |")
     assert not tunnel.URL_RE.search("https://api.trycloudflare.com/tunnel")
+
+
+def test_streamer_question_is_answered_in_the_app(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(B, "ASK_HOLD", tmp_path / "ask.json")
+    monkeypatch.setattr(B, "JOBS_FILE", tmp_path / "jobs.json")
+    monkeypatch.setattr(B, "queue", asyncio.Queue())
+    monkeypatch.setattr(B, "get_camps", lambda uid: {"sme": {"name": "Smetanduck"}})
+    job = {"type": "new", "src": "url", "url": "https://x/1", "chat_id": OWNER, "uid": OWNER, "status_id": 1}
+    key = B._ask_save(job, "camp", 600, "Канал")
+    alien = B._ask_save({**job, "uid": 8}, "camp", 600, "Чужое")
+
+    async def go(c):
+        h = {"X-Init": sign()}
+        (q,) = (await (await c.get("/api/cards", headers=h)).json())["asks"]
+        assert q["who"] == "Канал" and [o[0] for o in q["opts"]] == ["sme", "-"]
+        assert (await c.post("/api/answer", headers={"X-Init": sign(uid=8)}, json={"id": key, "arg": "sme"})).status == 403
+        for bad in ({"id": alien, "arg": "sme"}, {"id": key, "arg": "чужой"}):
+            assert (await c.post("/api/answer", headers=h, json=bad)).status == 409
+        assert (await c.post("/api/answer", headers=h, json={"id": key, "arg": "sme"})).status == 200
+        assert (await c.post("/api/answer", headers=h, json={"id": key, "arg": "sme"})).status == 409
+    web(app, go)
+    assert [j["over"]["camp_force"] for j in B.queue._queue] == ["sme"]

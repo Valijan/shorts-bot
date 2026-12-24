@@ -79,6 +79,8 @@ Style: Mark,{f},40,&H60FFFFFF,&H000000FF,&H80000000,&H00000000,0,0,0,0,100,100,0
 Style: Hook,{f},90,&H00000000,&H000000FF,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,1,0,0,8,50,50,{hook_v},1
 Style: Camp,{f},66,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,6,2,8,40,40,150,1
 Style: Box,{f},20,&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00FFFFFF,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: HookBox,{f},62,&H00141414,&H00141414,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,16,0,5,20,20,0,1
+Style: Tag,{f},60,&H00FFFFFF,&H00FFFFFF,&H00D8306B,&H00D8306B,-1,0,0,0,100,100,0,0,3,16,0,5,20,20,0,1
 Style: Bar,{f},{bar_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,1,0,1,0,0,8,40,40,{bar_v},1
 
 [Events]
@@ -189,10 +191,10 @@ GLUE = {"в", "во", "на", "и", "а", "но", "с", "со", "к", "ко", "�
         "of", "in", "on", "and", "va", "bu", "u"}
 
 
-def _chunks_from_words(words, max_words=3, max_chars=16):
+def _chunks_from_words(words, max_words=3, max_chars=16, pause=0.6):
     chunks, cur = [], []
     for w in words:
-        gap = cur and w["s"] - cur[-1]["e"] > 0.6
+        gap = cur and w["s"] - cur[-1]["e"] > pause
         long = cur and (len(cur) >= max_words or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars)
         if gap or long:
             carry = []
@@ -249,6 +251,26 @@ def one_line(words):
     return out
 
 
+HOOK_BOX_S = 3.0
+
+
+def _shrink(text: str, size: int, fits: int) -> str:
+    """Строка длиннее, чем влезает, — мельче, а не на две строки."""
+    return rf"\fs{max(30, int(size * fits / len(text)))}" if len(text) > fits else ""
+
+
+def _joined(spans, dur) -> list[tuple]:
+    out = []
+    for a, b, y in spans:
+        if out and out[-1][2] == y and a - out[-1][1] < 0.05:
+            out[-1][1] = b
+        elif a < dur:
+            out.append([a, b, y])
+    if out:
+        out[-1][1] = dur
+    return [tuple(x) for x in out]
+
+
 def build_ass(path, segments, start: float, end: float, title: str = "",
               word_level: bool = True, upper: bool = True, overlay=None, mute=None,
               style=None, labels=None):
@@ -282,7 +304,7 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     hook_end = 0.0
     elif_hook = show_title == "hook" and title and not labels
     if elif_hook and not show_title in (True, "on"):
-        hook_end = min(dur, 4.5)
+        hook_end = min(dur, HOOK_BOX_S if st.get("hook_y") else 4.5)
         y = st.get("banner_y", 300)
         txt = hook_text(title)
         h = 280 if "\\N" in txt else 170
@@ -293,9 +315,19 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
             txt = txt.replace("{\\c&H2020E8&}", "").replace("{\\c&H000000&}", "")
             txt = ("{\\c&HFFFFFF&\\3c&H000000&\\bord3}" +
                    txt.replace("\\N", "\\N{\\c&H00D7FF&\\3c&H6B2A00&\\bord6\\fscx112\\fscy112}", 1))
-        lines.append(f"Dialogue: 2,{_ts(0)},{_ts(hook_end)},Box,,0,0,0,,"
-                     f"{{\\pos(0,{y}){box}\\p1}}m 0 0 l 1080 0 l 1080 {h} l 0 {h}{{\\p0}}")
-        lines.append(f"Dialogue: 3,{_ts(0)},{_ts(hook_end)},Hook,,0,0,0,,{txt}")
+        if st.get("hook_y"):   # белые плашки поверх игры: полоса с ником остаётся видна
+            for i, row in enumerate(_wrap2(no_emoji(title.replace("*", "")).upper(), 20)):
+                lines.append(f"Dialogue: 3,{_ts(0)},{_ts(hook_end)},HookBox,,0,0,0,,"
+                             f"{{\\pos(540,{st['hook_y'] + i * 104})\\fad(0,200){_shrink(row, 62, 22)}}}{_esc(row)}")
+        else:
+            lines.append(f"Dialogue: 2,{_ts(0)},{_ts(hook_end)},Box,,0,0,0,,"
+                         f"{{\\pos(0,{y}){box}\\p1}}m 0 0 l 1080 0 l 1080 {h} l 0 {h}{{\\p0}}")
+            lines.append(f"Dialogue: 3,{_ts(0)},{_ts(hook_end)},Hook,,0,0,0,,{txt}")
+    for a, b, text in st.get("tags") or []:   # «Попытка №2» — где начинается следующий кусок
+        a = max(a, hook_end + 0.2) if hook_end else a
+        if b - a > 0.8:
+            lines.append(f"Dialogue: 3,{_ts(a)},{_ts(min(b, dur))},Tag,,0,0,0,,"
+                         f"{{\\pos(540,{st.get('hook_y') or 800})\\fad(120,200)}}{_esc(text.upper())}")
     for a, b, text in labels or []:
         lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Title,,0,0,0,,{_esc(text)}")
     camp = st.get("camp")
@@ -309,7 +341,12 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
                                                   game_mark(cfg.WATERMARK) or st.get("own_chan", ""))
     if st.get("movie"):   # фильм: только знак кино-канала (/watermark kino), без ника стримера и WATERMARK из .env
         camp, mark = "", st.get("mark") or ""
-    if mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой
+    if mark and st.get("bar_spans"):   # полоса переезжает вместе с окном лица
+        nick = _esc(mark.lstrip("@").upper())
+        for a, b, y in _joined(st["bar_spans"], dur):
+            lines.append(f"Dialogue: 1,{_ts(a)},{_ts(b)},Bar,,0,0,0,,{{\\an5\\pos(540,{y + 46}){_shrink(nick, 56, 24)}}}"
+                         f"{{\\c&HFF4D9F&}}▶ {{\\c&HFFFFFF&}}{nick}")
+    elif mark and st.get("bar_y"):  # полоса с ником/каналом под веб-камерой
         nick = _esc(mark.lstrip("@").upper())
         start = 0.0 if camp else hook_end  # надпись кампании видна всё видео
         lines.append(f"Dialogue: 1,{_ts(start)},{_ts(dur)},Bar,,0,0,0,,{{\\c&HFF4D9F&}}▶ {{\\c&HFFFFFF&}}{nick}")
@@ -351,7 +388,9 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
     one = st.get("words") == 1
     pop = r"{\fscx72\fscy72\t(0,90,\fscx100\fscy100)}" if st.get("anim", "pop") == "pop" else ""
     kw_col = r"{\c" + COLORS.get(st.get("color", "yellow"), COLORS["yellow"]) + "}"
-    chunks = [[w] for w in words] if one else _chunks_from_words(words)
+    phrase = bool(st.get("phrases"))
+    chunks = [[w] for w in words] if one else (_chunks_from_words(words, 3, 18, 0.35) if phrase
+                                               else _chunks_from_words(words))
     for ci, ch in enumerate(chunks):
         nxt = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else dur
         ch_end = min(nxt, ch[-1]["e"] + 0.35)
@@ -365,6 +404,10 @@ def build_ass(path, segments, start: float, end: float, title: str = "",
                 continue
             parts = texts if one else [f"{hl}{t}{RESET}" if i == wi else t for i, t in enumerate(texts)]
             anim = pop if (one or wi == 0) else ""
+            if phrase and not one:   # фраза — всегда одной строкой
+                size = SIZES.get(st.get("size", "m"), 76)
+                if fit := _shrink(" ".join(_clean_word(x["w"]) for x in ch), size, int(14 * 76 / size)):
+                    anim = "{" + fit + "}" + anim
             lines.append(f"Dialogue: 0,{_ts(w['s'])},{_ts(w_end)},Sub,,0,0,0,,{anim}{' '.join(parts)}")
     path.write_text(_header(st) + "\n".join(lines) + "\n", encoding="utf-8")
 

@@ -14,7 +14,7 @@ def test_movie_length_depends_on_rights():
         assert pipeline.lengths_for({**st, "_rights": r})[1] + 6 <= 59
         assert pipeline.lengths_for({**st, "_rights": r, "kino_outro": "off"})[1] <= 59
     assert pipeline.lengths_for(st)[1] <= 59   # про права ничего не известно
-    assert pipeline.lengths_for({"content": "mlbb", "length": "auto"}) == (15, 30)
+    assert pipeline.lengths_for({"content": "mlbb", "length": "auto"}) == (15, 45)
 
 
 def test_movie_keep_cuts_dead_air_keeps_action_and_climax():

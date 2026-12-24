@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk", "film_probe")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "sent_spans", "film_risk", "film_probe")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -947,6 +947,134 @@ def rights_take(key: str) -> dict | None:
     return got[0]
 
 
+ASK_HOLD = cfg.DATA_DIR / "ask-hold.json"   # видео, ждущие ответа владельца: ключ → {job, kind, until, msg}
+ASK_CAMP_S, ASK_AI_S = 10 * 60, 30 * 60      # сколько ждём «чей стрим» и как часто сами проверяем ИИ
+
+
+def _ask_save(job: dict, kind: str, wait: float, who: str = "") -> str:
+    key = uuid.uuid4().hex[:8]
+    keep = {k: job[k] for k in JOB_KEYS if k in job and k not in ("status_id", "resumed", "last_sent")}
+    rec = {"job": keep, "kind": kind, "who": (who or job.get("label") or "")[:80], "until": time.time() + wait, "msg": job.get("status_id")}
+    store.update_json(ASK_HOLD, lambda d: {**d, key: rec}, {}, ensure_ascii=False)
+    return key
+
+
+def _ask_take(key: str) -> dict | None:
+    """Забрать видео из ожидания. Второй раз тот же ключ не отдаётся: кнопка и таймер не поставят его дважды."""
+    got = []
+
+    def pop(d):
+        got.append(d.pop(key, None))
+        return d
+    store.update_json(ASK_HOLD, pop, {}, ensure_ascii=False)
+    return got[0]
+
+
+async def _ask_go(bot: Bot, rec: dict, over: dict, text: str):
+    """Видео возвращается в очередь: сначала запись, потом сообщение — ответ Telegram его не потеряет."""
+    job = {**rec["job"], "over": {**(rec["job"].get("over") or {}), **over}, "status_id": rec.get("msg"),
+           "qid": uuid.uuid4().hex[:8], "added": time.time()}
+    queue.put_nowait(job)
+    jobs_sync()
+    try:
+        await bot.edit_message_text(text, chat_id=job["chat_id"], message_id=rec.get("msg"))
+    except Exception as e:
+        log.info("вопрос по видео: сообщение не обновилось: %s", e)
+
+
+def _ask_owner(job: dict) -> bool:
+    """Спрашиваем только владельца и только о новой ссылке, из которой ещё ничего не вышло. Перерезку не держим:
+    пока она ждёт, старый клип успел бы выйти, а потом вышел бы и новый."""
+    over = job.get("over") or {}
+    return bool(job.get("type") == "new" and job.get("src") == "url" and not is_guest(job["uid"]) and not job.get("sent")
+                and not job.get("swap") and not any(over.get(k) for k in ("test", "_replace", "ranges")))
+
+
+def asks_drop(uid: int) -> list[dict]:
+    """Снять с ожидания все видео человека (/cancel)."""
+    keys = [k for k, r in (store.read_json(ASK_HOLD, {}) or {}).items() if r["job"].get("uid") == uid]
+    return [r for k in keys if (r := _ask_take(k))]
+
+
+def asks_open(uid: int) -> list[dict]:
+    """Вопросы по видео, которые ждут ответа, — для мини-приложения."""
+    out = []
+    for key, r in (store.read_json(ASK_HOLD, {}) or {}).items():
+        if r["job"].get("uid") != uid:
+            continue
+        opts = [["go", "Резать без ИИ"]] if r["kind"] == "ai" else \
+            [[k, c.get("name") or k] for k, c in get_camps(uid).items()] + [["-", "Без стримера"]]
+        out.append({"id": key, "kind": r["kind"], "who": r.get("who", ""), "opts": opts})
+    return out
+
+
+async def ask_answer(bot: Bot, key: str, arg: str) -> bool:
+    """Ответ владельца из чата или приложения. False — это видео уже в работе."""
+    rec = _ask_take(key)
+    if not rec:
+        return False
+    if rec["kind"] == "ai":
+        await _ask_go(bot, rec, {"no_ai_ok": 1}, "✂️ Режу без ИИ. Названия потом проверь.")
+        return True
+    camp = get_camps(rec["job"]["uid"]).get(arg)
+    await _ask_go(bot, rec, {"camp_force": arg if camp else "-"},
+                  f"📥 Принял: {html.escape(camp.get('name') or arg)}. Начинаю нарезку." if camp
+                  else "📥 Принял: без стримера. Начинаю нарезку.")
+    return True
+
+
+def ask_camp_kb(key: str, uid: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=f"💰 {c.get('name') or k}", callback_data=f"ask:{key}:c:{k}")]
+            for k, c in get_camps(uid).items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows + [[InlineKeyboardButton(
+        text="Без стримера", callback_data=f"ask:{key}:c:-")]])
+
+
+@router.callback_query(F.data.startswith("ask:"))
+async def on_ask(c: CallbackQuery):
+    _, key, kind, arg = c.data.split(":", 3)
+    if kind == "a" and arg == "wait":
+        try:
+            await c.answer("Жду. Проверяю ИИ каждые полчаса и начну сам.", show_alert=True)
+        except Exception as e:
+            log.info("ответ на кнопку: %s", e)
+        return
+    took = await ask_answer(c.bot, key, arg)
+    try:
+        await c.answer("" if took else "Уже в работе — второй раз не ставлю.")
+    except Exception as e:
+        log.info("ответ на кнопку: %s", e)
+
+
+async def ask_tick(bot: Bot):
+    """Ответа нет: чужой стрим режем без стримера, ИИ проверяем заново."""
+    now = time.time()
+    due = {k: r for k, r in (store.read_json(ASK_HOLD, {}) or {}).items() if r.get("until", 0) <= now}
+    alive = None
+    for key, rec in due.items():
+        if rec["kind"] == "camp":
+            if rec := _ask_take(key):
+                await _ask_go(bot, rec, {"camp_force": "-", "camp_late": 1}, "⌛ Ответа нет — режу без стримера.")
+            continue
+        if alive is None:
+            alive = await asyncio.to_thread(ai.alive)
+        if alive:
+            if rec := _ask_take(key):
+                await _ask_go(bot, rec, {}, "✅ ИИ снова отвечает — начинаю нарезку.")
+        else:
+            store.update_json(ASK_HOLD, lambda d, key=key: {k: ({**r, "until": now + ASK_AI_S} if k == key else r)
+                                                           for k, r in d.items()}, {}, ensure_ascii=False)
+
+
+async def ask_loop(bot: Bot):
+    while True:
+        try:
+            await ask_tick(bot)
+        except Exception:
+            log.exception("ожидание ответа по видео")
+        await asyncio.sleep(30)
+
+
 RIGHTS_MODES = {"smart": "🔴 студии с блокировками не режу, об остальных предупреждаю",
                 "warn": "только предупреждаю, режу всё", "off": "проверка выключена"}
 
@@ -1002,6 +1130,7 @@ async def on_rights_ok(c: CallbackQuery):
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     job.pop("sent", None)
     job.pop("sent_len", None)
+    job.pop("sent_spans", None)
     await queue.put(job)
     jobs_sync()
 
@@ -1252,6 +1381,10 @@ async def cancel(m: Message, uid: int = 0):
             kept.append(j)
     for j in kept:
         queue.put_nowait(j)
+    for rec in asks_drop(uid):   # ждали ответа «чей стрим» или ИИ
+        removed += 1
+        if rec.get("msg"):
+            DROPPED.append((rec["job"]["chat_id"], rec["msg"]))
     jobs_sync()
     running = STATE["job"] and STATE["job"].get("uid") == uid
     if running:
@@ -2594,6 +2727,23 @@ def _migrate_kino_outro():
     store.write_json(SETTINGS_FILE, data)
 
 
+def _migrate_game_subs():
+    """Один раз: субтитры — фразами на языке речи (образец владельца). Дальше выбор в настройках не трогаем."""
+    data = load_all()
+    if data.get("_migrations", {}).get("game_subs_v1"):
+        return
+    for k, v in data.items():
+        if k.lstrip("-").isdigit() and isinstance(v, dict):
+            if v.get("content") == "movie" or is_guest(int(k)):   # фильмы и выбор гостей не трогаем
+                continue
+            if v.get("sub_words") == "1":
+                v["sub_words"] = "auto"
+            if v.get("subs") not in (None, "none"):
+                v["subs"] = "orig"
+    data.setdefault("_migrations", {})["game_subs_v1"] = True
+    store.write_json(SETTINGS_FILE, data)
+
+
 KINO_PREFIX = re.compile(r"^\s*(kino|кино)\b[\s:—-]*", re.I)
 
 
@@ -3198,8 +3348,9 @@ VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PR
 
 
 def clip_safety(r: dict, A: dict) -> dict:
+    spans = r.get("spans") or [(r["start"], r["end"])]   # собран из кусков — речь между ними в клип не вошла
     speech = " ".join(sg.get("t", "") for sg in A.get("segments", [])
-                      if sg.get("e", 0) >= r["start"] and sg.get("s", 0) <= r["end"])
+                      if any(sg.get("e", 0) >= a and sg.get("s", 0) <= b for a, b in spans))
     chk = safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
     if chk["adult"]:
         log.info("18+ (%s–%s): %s", round(r["start"]), round(r["end"]), "; ".join(chk["reasons"]))
@@ -3282,11 +3433,13 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     title = f"{base} #shorts"[:100]
     tags = YT_TAGS.get(content) or YT_TAGS[chan]
     desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
+    lost = False
     if cfg.LLM_ON and st is not None:
         # тот же текст, что ИИ написал для подписи: шаблон названия («Крючок | Фильм #movies»),
         # описание сцены, хэштеги. Раньше на YouTube уходил только рабочий заголовок + #shorts.
         try:
             p = pub_text(r, st, A["segments"], A.get("lang"))
+            lost = bool(p.get("lost"))
             t = p["title"].strip()
             title = (t if "#shorts" in t.lower() else f"{t} #shorts")[:100]
             body = re.sub(r"(\s*#\S+)+\s*$", "", p["desc"]).strip()   # хэштеги — один раз, ниже
@@ -3296,6 +3449,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             desc = f"{body}\n\n{ptags}\nTG: @qwertyu_zxc".strip()
         except Exception as e:
             log.warning("yt text: %s", e)
+            lost = True
     eff = pipeline._with_detected(st, A) if st is not None else {}
     if eff.get("camp_id") and content in pipeline.GAMES:
         title, desc = camp_dress(title, desc, eff)
@@ -3309,6 +3463,8 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         allow = [plats[p] for p in (eff.get("camp_req") or {}).get("platforms", []) if p in plats]
         if allow:
             meta["only"] = allow
+    if lost:
+        meta["ai_lost"] = True   # название и описание — заглушки: в карточке просим проверить
     if A.get("film_risk") and content == "movie":   # для оценки клипа до решения (verdict.py)
         meta["risk"] = A["film_risk"]
     if "film_probe" in A and content == "movie":   # что YouTube ответил о кусках фильма до нарезки
@@ -3331,7 +3487,9 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         meta["src_tg"], meta["src_name"] = A["src_tg"], A.get("src_name", "")
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
         meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
-    if content in pipeline.GAMES and A.get("src_path"):   # из этого куска клип можно перерезать длиннее
+    if content in pipeline.GAMES and r.get("spans"):   # собран из повторных попыток: «от и до» — это минуты лишнего
+        meta["spans"] = [[round(a, 2), round(b, 2)] for a, b in r["spans"]]
+    elif content in pipeline.GAMES and A.get("src_path"):   # из этого куска клип можно перерезать длиннее
         if piece := pieces.save(cid, Path(A["src_path"]), float(r["start"]), float(r["end"])):
             who = [A.get("src_title"), A.get("src_owner"), (st or {}).get("_src_name"), (st or {}).get("_src_file"),
                    A.get("screen_nick")]
@@ -3472,6 +3630,8 @@ def recut_over(meta: dict, kind: str) -> dict:
     over, key = {"content": kind, "content_lock": 1}, meta.get("key") or ""
     if span := recut_range(meta):   # только этот кусок, а не всё видео заново
         over.update(ranges=[span], clips=1, pick="best")
+        if kind in pipeline.GAMES and meta.get("spans"):
+            over["beats"] = meta["spans"]
     # клип сам мог быть перерезкой ещё не удалённого ролика: тогда новый заменит и тот ролик
     vid = out_vid(meta) or (meta.get("replace") or {}).get("vid") or ""
     if vid or key:
@@ -4017,7 +4177,8 @@ def same_video(job: dict, j: dict | None) -> bool:
 
 def queued_same(job: dict) -> bool:
     """То же видео уже ждёт в очереди или режется прямо сейчас."""
-    return any(same_video(job, j) for j in list(queue._queue)) or same_video(job, STATE.get("job"))
+    held = [r["job"] for r in (store.read_json(ASK_HOLD, {}) or {}).values()]   # ждёт ответа владельца
+    return any(same_video(job, j) for j in [*queue._queue, *held]) or same_video(job, STATE.get("job"))
 
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
@@ -4651,8 +4812,11 @@ def pub_text(r: dict, st: dict, segments, lang) -> dict:
             PUBTEXT.clear()
         lang = st.get("subs") if st.get("subs") in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
         game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов
+        ai.down(reset=True)
         PUBTEXT[key] = ai.publish_text(r, segments, r.get("content", "auto"), lang,
                                        st.get("camp_tags", "") if game else "")
+        if cfg.LLM_ON and ai.down():   # название и описание — заглушки: просим проверить
+            PUBTEXT[key] = {**PUBTEXT[key], "lost": True}
     return PUBTEXT[key]
 
 
@@ -4676,6 +4840,8 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     if game and st.get("camp_id"):
         p["title"], p["desc"] = camp_dress(p["title"], p["desc"], st)
         p["tags"] = ai.fit_tags(p.get("tags", ""), st.get("camp_tags", ""))
+    if p.get("lost"):
+        head += "⚠️ ИИ не отвечал — проверь название\n"
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>\n"
@@ -4698,7 +4864,7 @@ def short_caption(cid: str, r: dict) -> str:
     ch = meta.get("chan") or yt_chan(cid)
     who = f" · {meta['camp']}" if meta.get("camp") else ""
     return (f"<b>{html.escape(title[:90])}</b>\n⏱ {dur} с · {CHAN_ICON[ch][:1]} {html.escape(chan_name(ch))}"
-            f"{html.escape(who)}")[:1024]
+            f"{html.escape(who)}" + ("\n⚠️ ИИ не отвечал — проверь название" if meta.get("ai_lost") else ""))[:1024]
 
 
 async def send_details(bot: Bot, chat: int, cid: str):
@@ -4923,6 +5089,8 @@ async def worker(bot: Bot):
                         pass
             if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
                 job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
+                job.setdefault("sent_spans", []).extend([round(a, 1), round(b, 1)] for a, b in
+                                                        r.get("spans") or [(r["start"], r["end"])])
                 job.setdefault("sent_len", []).append(round(float(r.get("dur") or r["end"] - r["start"]), 1))
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
@@ -4942,6 +5110,20 @@ async def worker(bot: Bot):
                 workdir = cfg.DATA_DIR / "jobs" / uuid.uuid4().hex[:10]
                 workdir.mkdir(parents=True, exist_ok=True)
                 ACTIVE_WORKDIRS.add(str(workdir.resolve()))
+                if cfg.LLM_ON and _ask_owner(job) and not (job.get("over") or {}).get("no_ai_ok"):
+                    await set_status("🤖 Проверяю, отвечает ли ИИ…", force=True)
+                    alive = await asyncio.to_thread(ai.alive)
+                    if cancelled():
+                        raise pipeline.Cancelled()
+                    if not alive:
+                        key = _ask_save(job, "ai", ASK_AI_S)
+                        await set_status(
+                            "⚠️ Ни один ИИ сейчас не отвечает: кончился лимит или нет связи. Без него бот хуже выбирает "
+                            "моменты и не пишет названия.\n\nЯ подожду: проверяю каждые полчаса и начну сам.",
+                            force=True, kb=InlineKeyboardMarkup(inline_keyboard=[
+                                [InlineKeyboardButton(text="⏳ Подождать", callback_data=f"ask:{key}:a:wait")],
+                                [InlineKeyboardButton(text="✂️ Резать без ИИ", callback_data=f"ask:{key}:a:go")]]))
+                        continue
                 await set_status("⬇️ Скачиваю видео…", force=True)
                 if job["src"] == "url":
                     src = await _fetch_url(job, workdir, progress, set_status, cache_keys)
@@ -5011,6 +5193,15 @@ async def worker(bot: Bot):
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 if job["src"] != "url":   # файл из Telegram тоже можно перерезать
                     A["src_tg"], A["src_name"] = job.get("file_id", ""), job.get("file_name", "")
+                if cancelled():
+                    raise pipeline.Cancelled()
+                if _ask_owner(job) and pipeline.needs_camp(st, A):
+                    who = A.get("src_owner") or A.get("src_title") or job.get("label", "")
+                    key = _ask_save(job, "camp", ASK_CAMP_S, who)
+                    await set_status(f"👀 Чей это стрим? <b>{html.escape(who[:80])}</b>\nОт этого зависят ник на видео и теги "
+                                     "кампании. Не ответишь за 10 минут — нарежу без стримера.",
+                                     force=True, kb=ask_camp_kb(key, job["uid"]))
+                    continue
                 # «качество» как у YouTube: широкий фильм 1280×536 — это 720p, а не 536p
                 vw, vh = A["info"]["w"], A["info"]["h"]
                 low = int(max(min(vw, vh), max(vw, vh) * 9 / 16))
@@ -5091,7 +5282,8 @@ async def worker(bot: Bot):
                     if per_hour:
                         return await asyncio.to_thread(season.choose, A, st, per_hour, sent, prev, progress,
                                                        job.get("sent_len", []))
-                    return await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
+                    busy = [tuple(x) for x in job.get("sent_spans") or sent]   # между кусками одного клипа место свободно
+                    return await asyncio.to_thread(pipeline.choose, A, st, want, busy, None, prev)
                 if ask_yt:   # до ответа выбираем как для чистого фильма; ответ другой — выберем короче
                     st["_rights"] = "clean"
                 clips = await select()
@@ -5378,7 +5570,12 @@ async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cance
     s["used"] += spans
     if res:
         srccache.add_used(s["src"], spans)   # следующая нарезка этого видео возьмёт другие моменты
-    await set_status(f"✅ Готово! {len(res)} шортс(ов). Что дальше?", force=True, kb=after_kb(sid))
+    await set_status(f"✅ Готово! {len(res)} шортс(ов).{late_note(st)} Что дальше?", force=True, kb=after_kb(sid))
+
+
+def late_note(st: dict) -> str:
+    return ("\n⚠️ Стример не выбран: на клипах нет его ника и тегов, кампания их не засчитает."
+            if st.get("camp_late") else "")
 
 
 async def _do_top(s, sid, progress, send_clip, set_status):
@@ -5387,7 +5584,7 @@ async def _do_top(s, sid, progress, send_clip, set_status):
     r.update(index=1, total=1)
     await send_clip(r, st, A)
     r["path"].unlink(missing_ok=True)
-    await set_status("✅ Топ-5 готов! Что дальше?", force=True, kb=after_kb(sid))
+    await set_status(f"✅ Топ-5 готов!{late_note(st)} Что дальше?", force=True, kb=after_kb(sid))
 
 
 async def _send_previews(bot, chat, src, clips, workdir=None):
@@ -5567,6 +5764,7 @@ async def main():
     await restore_jobs(bot)
     await ui.resume_publishing(bot)
     asyncio.create_task(auto_selftest(bot))
+    asyncio.create_task(ask_loop(bot))
     asyncio.create_task(views_snapshots())
     asyncio.create_task(campfix_auto(bot))
     asyncio.create_task(ig_auto(bot))
@@ -5576,6 +5774,7 @@ async def main():
     _migrate_movie_music_on()
     _migrate_movie_music_off()
     _migrate_kino_outro()
+    _migrate_game_subs()
     _migrate_kino_mark()
     _migrate_streamer_mark()
     asyncio.create_task(digest_scheduler(bot))
