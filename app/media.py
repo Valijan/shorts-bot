@@ -270,6 +270,38 @@ def render(clip: Path, out: Path, ass_name: str, mode: str, src_w: int, src_h: i
     ], cwd=cwd)
 
 
+def cut_points(path: Path, start: float = 0.0, dur: float = 0.0) -> list[float]:
+    """Точные склейки в куске фильма (секунды от его начала), по каждому кадру. Порог зависит от движения вокруг,
+    а не от яркости: в тёмных сценах общий просмотр (scan_video) склеек почти не видит."""
+    w, h = 96, 54
+    fps = probe(path)["fps"] or 30.0
+    part = ["-ss", f"{start:.3f}"] if start else []
+    cmd = ["ffmpeg", "-v", "error", "-threads", "3", *part, "-i", str(path), *(["-t", f"{dur:.3f}"] if dur else []),
+           "-an", "-sn", "-vf", f"fps={fps},scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    guard = StallGuard(proc)
+    size, prev, d, hist = w * h * 3, None, [], []
+    while True:
+        buf = proc.stdout.read(size)
+        guard.alive()
+        if len(buf) < size:
+            break
+        f = np.frombuffer(buf, np.uint8).reshape(-1, 3)
+        hs = np.concatenate([np.bincount(f[:, c] >> 4, minlength=16) for c in range(3)])
+        if prev is not None:
+            d.append(float(np.abs(f.astype(np.int16) - prev[0]).mean()))
+            hist.append(float(np.abs(hs - prev[1]).sum()) / (2 * size))
+        prev = f, hs
+    proc.wait()
+    guard.check("поиск склеек")
+    out = []
+    for i, x in enumerate(d):
+        if x > max(6.0, 3.2 * float(np.median(d[max(0, i - 8):i + 9]))) and hist[i] > 0.12 \
+                and x == max(d[max(0, i - 4):i + 5]):
+            out.append(round((i + 0.5) / fps, 4))   # между кадрами: новый план начинается со своего кадра
+    return out
+
+
 def scan_video(path: Path, duration: float = 0.0, progress=None) -> tuple[np.ndarray, list[float]]:
     """Один быстрый проход ffmpeg по маленьким серым кадрам (10 к/с, 96×54): сразу и движение по секундам,
     и смены сцен. Раньше смены сцен искал PySceneDetect по каждому кадру в полном размере — на часовом
