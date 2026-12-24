@@ -102,7 +102,7 @@ def _analyze(clip: Path):
                 faces = _faces(small, cv2.equalizeHist(gray))
                 mx, conc = _motion_center(prev, gray) if prev is not None else (None, 0.0)
                 samples.append({"t": idx / fps, "faces": faces, "mx": mx, "mc": conc,
-                                "lum": float(small.max(axis=2).mean()) / 255})
+                                "lum": float(gray.mean()) / 255})
                 prev = gray
         idx += 1
     cap.release()
@@ -137,7 +137,7 @@ def _smooth(ts, xs, crop_w, max_x):
 
 def _lift(lum: list[float]) -> float:
     """Насколько осветлить план: тёмный — до 1.5, обычный и светлый не трогаем."""
-    return round(float(np.clip(1 + (0.36 - np.median(lum)) * 1.9, 1.0, 1.5)), 2)
+    return round(float(np.clip(1 + (0.33 - np.median(lum)) * 2, 1.0, 1.5)), 2)
 
 
 def plan(clip: Path, cuts: list[float], duration: float, src_w: int, src_h: int,
@@ -263,7 +263,8 @@ def render(clip: Path, out: Path, ass_name: str, shots: list[dict], src_w: int, 
     for i, sh in enumerate(shots):
         trim = f"[0:v]trim=start={sh['s']:.3f}:end={sh['e']:.3f},setpts=PTS-STARTPTS"
         if sh.get("gamma", 1.0) > 1.02:
-            trim += f",eq=gamma={sh['gamma']}"
+            # чёрное остаётся чёрным: поднимаем от уровня 16, а не от нуля
+            trim += f",lutyuv=y='16+219*pow(clip((val-16)/219,0,1),1/{sh['gamma']})'"
         if sh["kind"] == "track":
             parts.append(f"{trim},crop=w={crop_w}:h={ch}:x='{_x_expr(sh['keys'])}':y=0,"
                          f"scale={out_w}:{out_h}:flags=lanczos,setsar=1[v{i}]")

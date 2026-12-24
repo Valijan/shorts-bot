@@ -52,7 +52,7 @@ def test_only_dark_shots_are_lifted(monkeypatch):
     assert dark["gamma"] > 1.4 and light["gamma"] == 1.0
 
 
-@pytest.mark.parametrize("exact,want", [([1.0, 2.0], [1.0, 2.0, 5.0]), (None, [1.05, 5.0])])
+@pytest.mark.parametrize("exact,want", [([1.0, 2.0], [1.0, 2.0, 5.0 - 1 / 60]), (None, [1.05, 5.0])])
 def test_exact_cuts_join_known_ones(monkeypatch, tmp_path, exact, want):
     """Стык кусков истории остаётся, даже если картинки похожи; поиск упал — работаем по разбору фильма."""
     seen = []
@@ -65,7 +65,7 @@ def test_exact_cuts_join_known_ones(monkeypatch, tmp_path, exact, want):
     monkeypatch.setattr(reframe, "plan", lambda raw, c, *a, **k: seen.append(c) or [])
     monkeypatch.setattr(reframe, "render", lambda *a, **k: None)
     pipeline._frame_movie("r", tmp_path, [1.05, 5.0], 8.0, {"w": 1920, "h": 862})
-    assert seen == [want]
+    assert seen == [pytest.approx(want)]
 
 
 def test_edit_skips_shot_with_hidden_cut(monkeypatch, tmp_path):
@@ -75,3 +75,31 @@ def test_edit_skips_shot_with_hidden_cut(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "cut_points", lambda p, t, d: [1.0] if t < 15 else [])
     got = outro.find_hero_shots("f", 0, 60, [], tmp_path, 2.0, {"w": 1920, "h": 862, "duration": 60.0}, {})
     assert [round(p[0]) for p in got] == [29]
+
+
+def test_flash_is_not_a_cut(tmp_path):
+    f = tmp_path / "f.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", "3", "-i", "color=c=0x101010:s=320x144:r=30",
+                    "-vf", "drawbox=color=0x808080:t=fill:enable='between(n,40,45)'", "-pix_fmt", "yuv420p", str(f)],
+                   check=True)
+    assert media.cut_points(f) == []
+
+
+def test_unreadable_clip_is_an_error(tmp_path, monkeypatch):
+    (tmp_path / "f.mp4").write_bytes(b"x")
+    monkeypatch.setattr(media, "probe", lambda p: {"fps": 30.0})
+    with pytest.raises(RuntimeError):
+        media.cut_points(tmp_path / "f.mp4")
+
+
+def test_lift_keeps_black(tmp_path):
+    """Тёмная середина светлее, чёрное остаётся чёрным."""
+    f = _film(tmp_path / "f.mp4", "black", "0x303030")
+    (tmp_path / "s.ass").write_text(
+        "[Script Info]\nPlayResX: 108\n[V4+ Styles]\nFormat: Name,Fontname\nStyle: D,Arial\n"
+        "[Events]\nFormat: Layer,Start,End,Style,Text\n")
+    reframe.render(f, tmp_path / "o.mp4", "s.ass", [{"s": 0.0, "e": 2.0, "kind": "track", "keys": [(0.0, 0)],
+                                                    "gamma": 1.5}], 320, 144, out_w=108, out_h=192)
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(tmp_path / "o.mp4"), "-vf", "fps=1,scale=1:1",
+                          "-pix_fmt", "gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+    assert raw[0] <= 2 and raw[-1] > 0x48

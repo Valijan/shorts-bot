@@ -1370,7 +1370,8 @@ def _frame_movie(raw, d, local_cuts, dur, info, out_w=MOVIE_W, out_h=MOVIE_H):
     out = d / "framed.mp4"
     try:   # склейки — по кадрам самого куска: в тёмных сценах разбор фильма их почти не видит
         exact = media.cut_points(raw)
-        local_cuts = sorted(exact + [x for x in local_cuts if all(abs(x - y) > 0.2 for y in exact)])   # стыки кусков — тоже
+        half = 0.5 / media.FPS   # стык — между кадрами, иначе первый кадр куска получит чужое кадрирование
+        local_cuts = sorted(exact + [x - half for x in local_cuts if all(abs(x - y) > 0.2 for y in exact)])   # стыки кусков — тоже
     except Exception as e:
         log.warning("точные склейки: %s", e)
     try:
