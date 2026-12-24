@@ -29,7 +29,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 
 from . import config as cfg
 from . import store
-from . import digest, live, outro, panel, pubsched, qa, social, srccache, ytapi, ytupload
+from . import digest, live, outro, panel, pieces, pubsched, qa, social, srccache, ytapi, ytupload
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -230,6 +230,7 @@ def chan_queue(chan: str, q: list | None = None) -> list:
 
 
 PUBLISHING = {"cid": None}   # какой клип выкладывается прямо сейчас; stop — бот перезапускается, новых не начинать
+OUT: set = set()   # клипы, вышедшие с этого запуска: их перерезка второй раз тот же момент не выложит
 FORCED: set = set()   # клипы, которые владелец велел выложить сейчас, не дожидаясь пробы канала
 STOPS = cfg.DATA_DIR / "yt-stops.json"   # канал → когда его в последний раз видели остановленным
 EXPIRED = cfg.DATA_DIR / "expired-day.json"   # {"day": "YYYY-MM-DD", "n": удалено по сроку за день}
@@ -250,6 +251,7 @@ def _drop_queued(cids: set):
     for c in cids:
         for ext in ("mp4", "json", "jpg"):
             (B.OUTBOX / f"{c}.{ext}").unlink(missing_ok=True)
+        pieces.drop(c)
 
 
 def _busy_cids() -> set:
@@ -950,6 +952,7 @@ def drop_files(cid: str):
     """Удалить клип. Windows не отдаёт файл, пока его читает проверка или докачивает телефон, — тогда
     дожидаемся в фоне: без данных (json) клипа для бота уже нет."""
     (B.OUTBOX / f"{cid}.json").unlink(missing_ok=True)
+    pieces.drop(cid)
 
     def rest(tries: int) -> bool:
         for n in range(tries):
@@ -1045,7 +1048,7 @@ async def _publish(bot: Bot, cid: str, chat: int):
         return
     if meta.get("rights") and not meta.get("rights_ok"):   # уже проверяли: не загружаем второй раз, ждём решения
         return await _rights_stop(bot, chat, cid, meta, mf, {"rights": meta["rights"], "again": True})
-    if B.recutting(meta):   # иначе вышли бы оба: и старый, и новый
+    if B.recutting(meta, cid):   # иначе вышли бы оба: и старый, и новый
         mf.write_text(json.dumps({**meta, "approved": False}, ensure_ascii=False))
         _give_back(cid)
         log.info("%s не выложил: клип перерезается", cid)
@@ -1380,9 +1383,11 @@ async def _publish(bot: Bot, cid: str, chat: int):
             if tell:
                 await say()
             return
+        OUT.add(cid)
         f.unlink(missing_ok=True)
         mf.unlink(missing_ok=True)
         (B.OUTBOX / f"{cid}.jpg").unlink(missing_ok=True)
+        pieces.drop(cid)
         if tell or not item["plats"]:   # надо проверить профиль или клип не вышел нигде — об этом говорим
             await say()
 
@@ -2588,7 +2593,7 @@ async def on_ui(c: CallbackQuery, bot: Bot):
             return await c.answer("Клип уже удалён", show_alert=True)
         if nowhere(meta):
             return await c.answer(NO_GAME_IG, show_alert=True)
-        if B.recutting(meta):
+        if B.recutting(meta, cid):
             return await c.answer("Клип перерезается: новый придёт на место этого", show_alert=True)
         allow(cid)
         await pub_enqueue(bot, cid, c.message.chat.id, silent=True)

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from .media import MUTE_MAX, silence
+from .media import MUTE_MAX, silence_in
 
 log = logging.getLogger(__name__)
 
@@ -111,8 +111,8 @@ def vod_chat(vid: str) -> list[tuple]:
             return parse_chat(fh)
 
 
-def grab(vid: str, a: float, b: float, out: Path) -> bool:
-    """Докачивает кусок [a, b] записи (до 1080p)."""
+def grab(vid: str, a: float, b: float, out: Path, span=None) -> bool:
+    """Докачивает кусок [a, b] записи (до 1080p). span — где в нём сам момент (см. backfill.grab)."""
     cmd = ["yt-dlp", "-q", "--no-warnings", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
            "--download-sections", f"*{a:.2f}-{b:.2f}", "--merge-output-format", "mp4",
            "-o", str(out), f"https://www.youtube.com/watch?v={vid}"]
@@ -126,7 +126,7 @@ def grab(vid: str, a: float, b: float, out: Path) -> bool:
         log.warning("yt grab %s %.0f: %s", vid, a, (r.stderr or r.stdout)[-300:])
         out.unlink(missing_ok=True)
         return False
-    if out.exists() and (quiet := silence(out)) > MUTE_MAX:
+    if out.exists() and (quiet := silence_in(out, span)) > MUTE_MAX:
         log.warning("yt grab %s %.0f: %.0f с без звука — момент пропускаю", vid, a, quiet)
         out.unlink(missing_ok=True)
         return False

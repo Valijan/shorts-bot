@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from . import store
+from . import pieces, store
 
 log = logging.getLogger(__name__)
 
@@ -1518,4 +1518,5 @@ def cleanup_old(outbox: Path, days: int = 7):
         if f.stem in keep:
             continue
         if f.stat().st_mtime < cutoff:
+            pieces.drop(f.stem)
             f.unlink(missing_ok=True) if f.is_file() else shutil.rmtree(f, ignore_errors=True)

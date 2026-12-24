@@ -18,7 +18,8 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
-from .media import MUTE_MAX, silence
+from . import pieces
+from .media import MUTE_MAX, silence_in
 from .live import BOTS, SEG, UA, WARMUP, WIN, Detector
 
 log = logging.getLogger(__name__)
@@ -239,8 +240,9 @@ def _start_time(path: Path) -> float | None:
         return None
 
 
-def grab(vid: str, a: float, b: float, out: Path) -> bool:
-    """Докачивает из записи кусок [a, b] (секунды записи) без перекодирования."""
+def grab(vid: str, a: float, b: float, out: Path, span=None) -> bool:
+    """Докачивает из записи кусок [a, b] (секунды записи) без перекодирования. span — где в нём сам момент:
+    звук обязателен только там, немой запас не мешает."""
     raw = out.with_suffix(".ts")
     # streamlink начинает с границы куска записи (до 10 с раньше) — берём с запасом и подрезаем
     cmd = ["streamlink", "--loglevel", "error", "--force", "-o", str(raw),
@@ -266,7 +268,7 @@ def grab(vid: str, a: float, b: float, out: Path) -> bool:
     if r.returncode != 0:
         log.warning("grab cut failed: %s", r.stderr[-300:])
         return False
-    if (quiet := silence(out)) > MUTE_MAX:
+    if (quiet := silence_in(out, span)) > MUTE_MAX:
         log.warning("grab %s %s: %.0f с без звука — момент пропускаю", vid, hms(a), quiet)
         out.unlink(missing_ok=True)
         return False
@@ -343,10 +345,11 @@ class Backfill(threading.Thread):
                 return
             self.state = f"догоняю начало: {self.sent}/{self.found}"
             out = self.workdir / f"back_{int(m['start'])}.mp4"
-            if grab(vod["id"], m["start"], m["end"], out):
+            a, b, span = pieces.around(m["start"], m["end"], upto)
+            if grab(vod["id"], a, b, out, span):
                 self.sent += 1
                 try:
-                    self.on_clip(out, {**m, "at": m["start"]})
+                    self.on_clip(out, {**m, "at": m["start"], "span": span})
                 except Exception:
                     log.exception("on_clip")
             elif spare > 0:   # немой или нескачанный кусок: вместо него — следующий по силе

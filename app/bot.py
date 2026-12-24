@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
-from . import ai, chatmood, digest, disk, fx, guest, live, night, pipeline, safety, srccache, ytupload, ytvod, outro
+from . import ai, chatmood, digest, disk, fx, guest, live, night, pieces, pipeline, safety, srccache, ytupload, ytvod, outro
 from . import panel, season, testrun
 from . import rights
 from . import config as cfg
@@ -2904,7 +2904,7 @@ async def _live_clip(bot: Bot, uid: int, chat: int, sess, path: Path, info: dict
                                   disable_notification=True)
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
                      "status_id": status.message_id, "channel": ch, "live_key": sess.key,
-                     "mood": info.get("mood")})
+                     "mood": info.get("mood"), "span": info.get("span")})
 
 
 # ---------- Ночной режим: несколько стримеров по очереди ----------
@@ -3186,7 +3186,7 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
                      "status_id": status.message_id, "channel": (f"YouTube {login[3:]}" if login.startswith("yt:")
                                                                else f"Twitch {login}"), "live_key": "night",
-                     "mood": info.get("mood")})
+                     "mood": info.get("mood"), "span": info.get("span")})
 
 
 # ---------- Публикация на YouTube (через браузер на ПК) ----------
@@ -3331,6 +3331,13 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         meta["src_tg"], meta["src_name"] = A["src_tg"], A.get("src_name", "")
     if r.get("series"):   # части одной сцены фильма — чтобы в очереди шли 1 → 2 → 3
         meta.update(series=r["series"], part=r.get("part", 0), parts=r.get("parts", 1))
+    if content in pipeline.GAMES and A.get("src_path"):   # из этого куска клип можно перерезать длиннее
+        if piece := pieces.save(cid, Path(A["src_path"]), float(r["start"]), float(r["end"])):
+            who = [A.get("src_title"), A.get("src_owner"), (st or {}).get("_src_name"), (st or {}).get("_src_file"),
+                   A.get("screen_nick")]
+            meta["piece"] = piece
+            meta["cut"] = {"who": " ".join(x for x in who if x)[:300], "game": A.get("game", ""),
+                           "text": r.get("text", ""), "mood": r.get("mood")}
     (OUTBOX / f"{cid}.json").write_text(json.dumps(meta, ensure_ascii=False))
     return {"id": cid, "mode": mode, **chk}
 
@@ -3364,6 +3371,8 @@ def yt_kb(cid: str, adult: bool) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=t, callback_data=f"ytup:{cid}"),
              InlineKeyboardButton(text="🗑", callback_data=f"ytno:{cid}")],
             details_row(cid)]
+    if clip_room(cid, store.read_json(OUTBOX / f"{cid}.json", {}) or {}):
+        rows.append([InlineKeyboardButton(text="↔️ Длиннее", callback_data=f"longer:{cid}")])
     try:   # ошибся с типом/моментом — перерезать то же видео без повторной ссылки
         m = json.loads((OUTBOX / f"{cid}.json").read_text())
         if m.get("src_url") or m.get("src_tg"):
@@ -3473,11 +3482,100 @@ def recut_over(meta: dict, kind: str) -> dict:
     return over
 
 
-def recutting(meta: dict) -> bool:
+def recutting(meta: dict, cid: str = "") -> bool:
     """Перерезка этого клипа ждёт очереди нарезки или идёт сейчас. Новый клип с тем же ключом — уже замена."""
     key = meta.get("key")
-    return bool(key) and any(not j.get("_replaced") and ((j.get("over") or {}).get("_replace") or {}).get("key") == key
-                             for j in [*queue._queue, STATE.get("job") or {}])
+    return any(not j.get("_replaced") and (cid and j.get("swap") == cid
+               or key and ((j.get("over") or {}).get("_replace") or {}).get("key") == key)
+               for j in [*queue._queue, STATE.get("job") or {}])
+
+
+def clip_limit(meta: dict) -> float:
+    """До скольких секунд можно удлинить клип: условие кампании (с запасом на вставку в начале) или общий предел."""
+    for uid in (meta.get("uid"), next(iter(cfg.ALLOWED_USERS), 0)):
+        if uid and (c := get_camps(uid).get(meta.get("camp") or "")):
+            top = int((c.get("req") or {}).get("max_len") or 0)
+            return min(pieces.MAX_LEN, top - 2.0) if top else pieces.MAX_LEN
+    return pieces.MAX_LEN
+
+
+def clip_room(cid: str, meta: dict) -> float:
+    """На сколько секунд этот клип можно удлинить; 0 — нельзя."""
+    if meta.get("content") not in pipeline.GAMES or not pieces.has(cid, meta) or meta.get("rights") == "block" \
+            or meta.get("done") or meta.get("yt_sent") or out_vid(meta) or ui.nowhere(meta):
+        return 0.0
+    return pieces.room(cid, meta, clip_limit(meta))
+
+
+async def queue_piece(bot: Bot, chat: int, uid: int, cid: str, meta: dict, camp: str = "", add: float = 0,
+                      why: str = "") -> bool:
+    """Перерезать клип из его куска: add — на столько секунд длиннее. Старый клип остаётся, пока новый не готов."""
+    workdir = cfg.DATA_DIR / "jobs" / uuid.uuid4().hex[:10]
+    src = workdir / "source.mp4"
+    try:   # копия: старый клип и его кусок за время ожидания могут удалить
+        workdir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.copy, pieces.path(cid), src)
+        title = html.escape(ui._no_tags(meta.get("title") or "клип")[:60])
+        status = await bot.send_message(chat, f"⏳ {why or 'Перережу'}: {title}", disable_notification=True)
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        log.warning("перерезка %s не встала в очередь: %s", cid, e)
+        return False
+    cut = meta.get("cut") or {}
+    await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
+                     "status_id": status.message_id, "channel": cut.get("who", ""), "live_key": "recut",
+                     "label": f"🔧 {ui._no_tags(meta.get('title') or 'клип')}"[:60], "mood": cut.get("mood"),
+                     "span": meta["piece"][:2], "swap": cid, "old": meta, "camp": camp, "add": add})
+    return True
+
+
+def recut_style(st: dict, job: dict) -> dict:
+    """Настройки перерезки из куска: тип видео и стример уже известны, заново их не угадываем."""
+    kind = job["old"]["content"]
+    if st.get("content") != kind:
+        st = {**st, **pipeline.TYPE_STYLE.get(kind, {}), **({"subs": "none"} if st.get("subs") == "none" else {})}
+    st = {**st, "content": kind, "content_lock": 1}
+    if job.get("camp"):
+        st["camp_force"] = job["camp"]
+    if job.get("add"):
+        st["jumpcut"] = "off"   # вырезанные паузы съели бы прибавку
+    return st
+
+
+def swap_clip(job: dict, new: str, r: dict) -> bool:
+    """Готовый новый клип встаёт на место старого. False — старый уже вышел, новый убран."""
+    old, snap = job["swap"], job["old"]
+    om = store.read_json(OUTBOX / f"{old}.json", None)
+    if old in ui.OUT or old in ui._busy_cids() or om and (om.get("yt_sent") or om.get("done") or om.get("yt_url")):
+        ui.drop_files(new)
+        return False
+    mf = OUTBOX / f"{new}.json"
+    nm = store.read_json(mf, {}) or {}
+    for k in ("autofix", "src_url", "src_tg", "src_name", "replace", "skip"):
+        if k in snap:
+            nm[k] = snap[k]
+    if (was := recut_range(snap)) and snap.get("piece"):   # ключ — в секундах исходника, а не куска
+        d = was[0] - snap["piece"][0]
+        nm["key"] = f"{snap['key'].rsplit('|', 2)[0]}|{round(r['start'] + d)}|{round(r['end'] + d)}"
+    if om is not None:   # старый удалили за это время — новый просто ждёт решения
+        nm["made"] = ui.made_ts(old)   # место среди решений
+        q = ui._q()
+        if any(x[0] == old for x in q):
+            nm["approved"] = True
+            ui._q_save([[new, *x[1:]] if x[0] == old else x for x in q])
+    mf.write_text(json.dumps(nm, ensure_ascii=False))
+    ui.legacy_forget(old)
+    ui.drop_files(old)
+    return True
+
+
+@router.callback_query(F.data.startswith("longer:"))
+async def on_longer(c: CallbackQuery):
+    try:
+        said = await cards.longer(c.bot, c.data.split(":", 1)[1], c.message.chat.id)
+    except cards.Refuse as e:
+        said = str(e)
+    await c.answer(said[:190], show_alert=True)
 
 
 @router.callback_query(F.data.startswith("recut:"))
@@ -4758,6 +4856,13 @@ async def worker(bot: Bot):
                 cap += "\n" + pp
             guest_clip = is_guest(st.get("_uid"))   # гостю — только файл, на каналы владельца ничего
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
+            if yt and job.get("swap"):
+                kept = swap_clip(job, yt["id"], r)
+                job["_replaced"] = True
+                if not kept:
+                    await bot.send_message(chat, "Пока я перерезал клип, старый вариант уже вышел. Второй ролик "
+                                                 "того же момента не выкладываю.", disable_notification=True)
+                    return
             if rep and (rep.get("vid") or rep.get("skip")) and job.get("_replaced") is True:
                 job["_replaced"] = "done"
                 if yt:   # старый ролик удалим, когда новый выйдет на YouTube (ui.publish), не раньше
@@ -4815,7 +4920,7 @@ async def worker(bot: Bot):
                 adult = yt["adult"] if yt else (await asyncio.to_thread(clip_safety, r, A))["adult"]
                 camp = st.get("camp_id") if r.get("content") in pipeline.GAMES else ""
                 await asyncio.to_thread(digest.archive, r, adult, camp or "", st.get("_uid") or 0)   # для подборки (/digest)
-            if yt and not yt["block"] and yt["mode"] == "auto":   # без сообщения на каждый клип — расписание видно в 📋 Очередь
+            if yt and not yt["block"] and yt["mode"] == "auto" and not job.get("swap"):   # без сообщения на каждый клип — расписание видно в 📋 Очередь
                 await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
 
         def on_clip_factory(st, A):
@@ -4893,6 +4998,7 @@ async def worker(bot: Bot):
                             continue
                         await note("🦸 Главных героев по лицам не нашёл — беру лучшие сцены всего сезона.")
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
+                A["src_path"] = str(src)
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 if job["src"] != "url":   # файл из Telegram тоже можно перерезать
                     A["src_tg"], A["src_name"] = job.get("file_id", ""), job.get("file_name", "")
@@ -5024,15 +5130,27 @@ async def worker(bot: Bot):
                 st = {**get_settings(job["uid"]), "_uid": job["uid"], "review": "off", "ranges": None,
                       "_camps": get_camps(job["uid"]),
                       "_src_name": job.get("channel", ""),
-                      "_live": job.get("live_key") != "night"}   # эфир — быстро, ночной режим — максимум
+                      "_live": job.get("live_key") not in ("night", "recut")}   # эфир — быстро, ночной режим — максимум
+                old = job.get("old")
+                if old:
+                    st = recut_style(st, job)
                 if st.get("mode", "auto") == "auto":
                     st["mode"] = "game"  # стрим: вебка сверху, игра снизу (нет вебки — весь кадр)
                 A = await asyncio.to_thread(pipeline.analyze, src, st, progress)
-                clips = await asyncio.to_thread(pipeline.choose, A, {**st, "ranges": [(0.0, A["dur"])]}, 1)
+                A["src_path"] = str(src)
+                span = job.get("span") or (0.0, A["dur"])   # файл с запасом: сам момент — только его часть
+                if old:
+                    A["game"] = A.get("game") or (old.get("cut") or {}).get("game", "")
+                    if job.get("add"):
+                        span = pieces.longer(old["piece"], A["segments"], clip_limit(old), job["add"])
+                clips = await asyncio.to_thread(pipeline.choose, A, {**st, "ranges": [span]}, 1)
                 if not clips:
                     raise RuntimeError("Кусок эфира оказался пустым")
                 md = job.get("mood") or {}
                 for c in clips:
+                    if old:
+                        c["text"], c["mood"] = (old.get("cut") or {}).get("text", ""), md
+                        continue
                     name = job["channel"].split(" ", 1)[-1]
                     c["text"] = f"{md['emoji']} {md['label']} · {name}" if md.get("kind") else f"🔴 Эфир {job['channel']}"
                     c["mood"] = md
@@ -5065,7 +5183,7 @@ async def worker(bot: Bot):
                 elif job["type"] == "top":
                     await _do_top(s, sid, progress, send_clip, set_status)
         except pipeline.Cancelled:
-            await set_status("🛑 Отменено.", force=True)
+            await set_status("🛑 Отменено." + (" Старый клип на месте." if job.get("swap") else ""), force=True)
         except Exception as e:
             log.exception("job failed")
             retry = None
@@ -5076,7 +5194,8 @@ async def worker(bot: Bot):
                     RETRY_JOBS.pop(next(iter(RETRY_JOBS)))
                 retry = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                     text="🔁 Попробовать ещё раз", callback_data=f"retry:{rk}")]])
-            await set_status("❌ " + friendly_error(e), force=True, kb=retry)
+            await set_status("❌ " + friendly_error(e) + ("\nСтарый клип на месте." if job.get("swap") else ""),
+                             force=True, kb=retry)
         finally:
             for ck in cache_keys:
                 srccache.IN_USE.discard(ck)
@@ -5387,6 +5506,7 @@ def clean_leftovers():
         if d.exists():
             for x in d.iterdir():
                 shutil.rmtree(x, ignore_errors=True) if x.is_dir() else x.unlink(missing_ok=True)
+    pieces.sweep(OUTBOX)
 
 
 from . import ui  # noqa: E402  (в конце: ui использует функции этого файла)
@@ -5457,7 +5577,7 @@ async def main():
     asyncio.create_task(ui.autopilot(bot))
     asyncio.create_task(ui.live_home(bot))
     asyncio.create_task(webapp.start(bot, cfg.BOT_TOKEN))
-    asyncio.create_task(verdict.loop())
+    asyncio.create_task(verdict.loop(bot))
     asyncio.create_task(cards.feed(bot, lambda: next(iter(cfg.ALLOWED_USERS), 0)))
     try:   # команды в меню «/» — чтобы не набирать их руками
         from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
