@@ -289,12 +289,15 @@ def test_attempt_labels_wait_for_the_hook(tmp_path):
 
 def test_subtitle_settings_move_once(monkeypatch, tmp_path):
     f = tmp_path / "settings.json"
-    f.write_text(json.dumps({"1": {"sub_words": "1", "subs": "en"}, "2": {"subs": "none"}}), encoding="utf-8")
+    f.write_text(json.dumps({"1": {"sub_words": "1", "subs": "en"}, "2": {"subs": "none"},
+                             "3": {"content": "movie", "subs": "ru"}, "7": {"subs": "en"}}), encoding="utf-8")
     monkeypatch.setattr(B, "SETTINGS_FILE", f)
+    monkeypatch.setattr(B, "is_guest", lambda u: u == 7)
     monkeypatch.setattr(B, "load_all", lambda: json.loads(f.read_text(encoding="utf-8")))
     B._migrate_game_subs()
     d = B.load_all()
     assert d["1"] == {"sub_words": "auto", "subs": "orig"} and d["2"]["subs"] == "none"
+    assert d["3"]["subs"] == "ru" and d["7"]["subs"] == "en"   # фильмы и гости
     d["1"]["subs"] = "en"   # выбрал перевод уже после обновления — остаётся
     f.write_text(json.dumps(d), encoding="utf-8")
     B._migrate_game_subs()
@@ -328,3 +331,46 @@ def test_silent_fight_stays_in_the_clip():
     st = {"content": "mlbb", "jumpcut": "auto"}
     assert pipeline._keep_intervals(c, segs, st, {"audio": True}) is None
     assert pipeline._keep_intervals(c, segs, {**st, "jumpcut": "on"}, {"audio": True})
+
+
+# ---------- после ревью ----------
+def test_recut_and_files_are_never_held(cut):
+    for kw in ({"over": {"_replace": {"key": "k"}}}, {"over": {"ranges": [[1, 20]]}}, {"swap": "c1"}):
+        assert not B._ask_owner(_job(1, uid=1, **kw))
+    assert not B._ask_owner({**_job(1, uid=1), "src": "tg"}) and B._ask_owner(_job(1, uid=1))
+
+
+def test_held_video_is_seen_by_queue_and_cancel(monkeypatch, tmp_path):
+    key = _hold(monkeypatch, tmp_path)
+    job = json.loads(B.ASK_HOLD.read_text(encoding="utf-8"))[key]["job"]
+    assert B.queued_same(dict(job))
+    assert not B.asks_drop(job["uid"] + 1) and len(B.asks_drop(job["uid"])) == 1
+    assert not B.queued_same(dict(job))
+
+
+def test_speech_between_attempts_is_not_judged(monkeypatch):
+    seen = []
+    monkeypatch.setattr(B.safety, "check", lambda s, *a: seen.append(s) or {"adult": False, "reasons": []})
+    A = {"segments": [{"s": 1, "e": 2, "t": "раз"}, {"s": 50, "e": 51, "t": "мимо"}, {"s": 101, "e": 102, "t": "два"}]}
+    B.clip_safety({"start": 0, "end": 110, "spans": [(0, 10), (100, 110)]}, A)
+    assert seen == ["раз два"]
+
+
+def test_common_word_tag_is_not_a_streamer():
+    c = {"x": {"name": "Neko", "label": "TWITCH: Neko", "tags": "#highlights #NekoMlbb"}}
+    A = {"content": "mlbb", "src_owner": "MLBB Highlights"}
+    assert not pipeline._with_detected({"content": "mlbb", "_camps": c}, A).get("camp_id")
+
+
+def test_ai_mark_belongs_to_its_own_thread(monkeypatch):
+    import threading
+
+    def boom(*a):
+        raise RuntimeError("лимит")
+    monkeypatch.setattr(ai, "_llm", boom)
+    ai.down(reset=True)
+    t = threading.Thread(target=ai.alive)
+    t.start()
+    t.join()
+    assert not ai.down()
+    assert not ai.alive() and ai.down()

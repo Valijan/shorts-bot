@@ -3,6 +3,7 @@ import json
 import os
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -145,11 +146,15 @@ def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
 _fast_off = False   # быструю модель шлюз не знает — до перезапуска всё идёт на основную
 
 
-_down = False   # последний запрос не принял ни один ИИ
+_last = threading.local()   # у каждого потока свой: чужой запрос не ставит и не снимает пометку этого клипа
 
 
-def down() -> bool:
-    return _down
+def down(reset: bool = False) -> bool:
+    """Последний запрос этого потока не принял ни один ИИ. reset — забыть прошлое перед новым запросом."""
+    got = getattr(_last, "down", False)
+    if reset:
+        _last.down = False
+    return got
 
 
 def alive() -> bool:
@@ -162,13 +167,12 @@ def alive() -> bool:
 
 
 def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
-    global _down
     try:
         got = _llm(blocks, max_tokens, tier)
-        _down = False
+        _last.down = False
         return got
     except Exception:
-        _down = True
+        _last.down = True
         raise
 
 

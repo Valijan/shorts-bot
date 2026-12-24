@@ -57,7 +57,7 @@ SESSIONS: dict[str, dict] = {}
 # падения бот поднимает их и продолжает; у прерванного видео уже отправленные клипы не повторяются.
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
-            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "film_risk", "film_probe")
+            "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "sent_spans", "film_risk", "film_probe")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -983,9 +983,17 @@ async def _ask_go(bot: Bot, rec: dict, over: dict, text: str):
 
 
 def _ask_owner(job: dict) -> bool:
-    """Спрашиваем только владельца и только о новом видео, из которого ещё ничего не вышло."""
+    """Спрашиваем только владельца и только о новой ссылке, из которой ещё ничего не вышло. Перерезку не держим:
+    пока она ждёт, старый клип успел бы выйти, а потом вышел бы и новый."""
     over = job.get("over") or {}
-    return job.get("type") == "new" and not is_guest(job["uid"]) and not over.get("test") and not job.get("sent")
+    return bool(job.get("type") == "new" and job.get("src") == "url" and not is_guest(job["uid"]) and not job.get("sent")
+                and not job.get("swap") and not any(over.get(k) for k in ("test", "_replace", "ranges")))
+
+
+def asks_drop(uid: int) -> list[dict]:
+    """Снять с ожидания все видео человека (/cancel)."""
+    keys = [k for k, r in (store.read_json(ASK_HOLD, {}) or {}).items() if r["job"].get("uid") == uid]
+    return [r for k in keys if (r := _ask_take(k))]
 
 
 def asks_open(uid: int) -> list[dict]:
@@ -1122,6 +1130,7 @@ async def on_rights_ok(c: CallbackQuery):
            "qid": uuid.uuid4().hex[:8], "added": time.time()}
     job.pop("sent", None)
     job.pop("sent_len", None)
+    job.pop("sent_spans", None)
     await queue.put(job)
     jobs_sync()
 
@@ -1372,6 +1381,10 @@ async def cancel(m: Message, uid: int = 0):
             kept.append(j)
     for j in kept:
         queue.put_nowait(j)
+    for rec in asks_drop(uid):   # ждали ответа «чей стрим» или ИИ
+        removed += 1
+        if rec.get("msg"):
+            DROPPED.append((rec["job"]["chat_id"], rec["msg"]))
     jobs_sync()
     running = STATE["job"] and STATE["job"].get("uid") == uid
     if running:
@@ -2721,6 +2734,8 @@ def _migrate_game_subs():
         return
     for k, v in data.items():
         if k.lstrip("-").isdigit() and isinstance(v, dict):
+            if v.get("content") == "movie" or is_guest(int(k)):   # фильмы и выбор гостей не трогаем
+                continue
             if v.get("sub_words") == "1":
                 v["sub_words"] = "auto"
             if v.get("subs") not in (None, "none"):
@@ -3333,8 +3348,9 @@ VIS_LABELS = {"PUBLIC": "публично", "UNLISTED": "по ссылке", "PR
 
 
 def clip_safety(r: dict, A: dict) -> dict:
+    spans = r.get("spans") or [(r["start"], r["end"])]   # собран из кусков — речь между ними в клип не вошла
     speech = " ".join(sg.get("t", "") for sg in A.get("segments", [])
-                      if sg.get("e", 0) >= r["start"] and sg.get("s", 0) <= r["end"])
+                      if any(sg.get("e", 0) >= a and sg.get("s", 0) <= b for a, b in spans))
     chk = safety.check(speech, None, (r.get("mood") or {}).get("adult", 0.0))
     if chk["adult"]:
         log.info("18+ (%s–%s): %s", round(r["start"]), round(r["end"]), "; ".join(chk["reasons"]))
@@ -3417,11 +3433,13 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     title = f"{base} #shorts"[:100]
     tags = YT_TAGS.get(content) or YT_TAGS[chan]
     desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
+    lost = False
     if cfg.LLM_ON and st is not None:
         # тот же текст, что ИИ написал для подписи: шаблон названия («Крючок | Фильм #movies»),
         # описание сцены, хэштеги. Раньше на YouTube уходил только рабочий заголовок + #shorts.
         try:
             p = pub_text(r, st, A["segments"], A.get("lang"))
+            lost = bool(p.get("lost"))
             t = p["title"].strip()
             title = (t if "#shorts" in t.lower() else f"{t} #shorts")[:100]
             body = re.sub(r"(\s*#\S+)+\s*$", "", p["desc"]).strip()   # хэштеги — один раз, ниже
@@ -3431,6 +3449,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             desc = f"{body}\n\n{ptags}\nTG: @qwertyu_zxc".strip()
         except Exception as e:
             log.warning("yt text: %s", e)
+            lost = True
     eff = pipeline._with_detected(st, A) if st is not None else {}
     if eff.get("camp_id") and content in pipeline.GAMES:
         title, desc = camp_dress(title, desc, eff)
@@ -3444,7 +3463,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
         allow = [plats[p] for p in (eff.get("camp_req") or {}).get("platforms", []) if p in plats]
         if allow:
             meta["only"] = allow
-    if cfg.LLM_ON and st is not None and ai.down():
+    if lost:
         meta["ai_lost"] = True   # название и описание — заглушки: в карточке просим проверить
     if A.get("film_risk") and content == "movie":   # для оценки клипа до решения (verdict.py)
         meta["risk"] = A["film_risk"]
@@ -4158,7 +4177,8 @@ def same_video(job: dict, j: dict | None) -> bool:
 
 def queued_same(job: dict) -> bool:
     """То же видео уже ждёт в очереди или режется прямо сейчас."""
-    return any(same_video(job, j) for j in list(queue._queue)) or same_video(job, STATE.get("job"))
+    held = [r["job"] for r in (store.read_json(ASK_HOLD, {}) or {}).values()]   # ждёт ответа владельца
+    return any(same_video(job, j) for j in [*queue._queue, *held]) or same_video(job, STATE.get("job"))
 
 
 async def enqueue(m: Message, job: dict, uid: int | None = None, status: Message | None = None):
@@ -4792,8 +4812,11 @@ def pub_text(r: dict, st: dict, segments, lang) -> dict:
             PUBTEXT.clear()
         lang = st.get("subs") if st.get("subs") in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
         game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов
+        ai.down(reset=True)
         PUBTEXT[key] = ai.publish_text(r, segments, r.get("content", "auto"), lang,
                                        st.get("camp_tags", "") if game else "")
+        if cfg.LLM_ON and ai.down():   # название и описание — заглушки: просим проверить
+            PUBTEXT[key] = {**PUBTEXT[key], "lost": True}
     return PUBTEXT[key]
 
 
@@ -4817,6 +4840,8 @@ def caption_for(r: dict, st: dict, segments, lang) -> str:
     if game and st.get("camp_id"):
         p["title"], p["desc"] = camp_dress(p["title"], p["desc"], st)
         p["tags"] = ai.fit_tags(p.get("tags", ""), st.get("camp_tags", ""))
+    if p.get("lost"):
+        head += "⚠️ ИИ не отвечал — проверь название\n"
     body = (f"\n📋 <b>Для публикации</b> (нажми, чтобы скопировать)\nНазвание:\n"
             f"<code>{html.escape(p['title'])}</code>\nОписание:\n"
             f"<code>{html.escape(p['desc'])}\n\n{html.escape(p['tags'])}</code>\n"
@@ -5064,6 +5089,8 @@ async def worker(bot: Bot):
                         pass
             if job.get("type") == "new":   # после перезапуска этот клип уже не режем заново
                 job.setdefault("sent", []).append([round(r["start"], 1), round(r["end"], 1)])
+                job.setdefault("sent_spans", []).extend([round(a, 1), round(b, 1)] for a, b in
+                                                        r.get("spans") or [(r["start"], r["end"])])
                 job.setdefault("sent_len", []).append(round(float(r.get("dur") or r["end"] - r["start"]), 1))
                 jobs_sync()
             if not guest_clip:   # гостевые клипы не попадают в недельную подборку владельца
@@ -5085,7 +5112,10 @@ async def worker(bot: Bot):
                 ACTIVE_WORKDIRS.add(str(workdir.resolve()))
                 if cfg.LLM_ON and _ask_owner(job) and not (job.get("over") or {}).get("no_ai_ok"):
                     await set_status("🤖 Проверяю, отвечает ли ИИ…", force=True)
-                    if not await asyncio.to_thread(ai.alive):
+                    alive = await asyncio.to_thread(ai.alive)
+                    if cancelled():
+                        raise pipeline.Cancelled()
+                    if not alive:
                         key = _ask_save(job, "ai", ASK_AI_S)
                         await set_status(
                             "⚠️ Ни один ИИ сейчас не отвечает: кончился лимит или нет связи. Без него бот хуже выбирает "
@@ -5163,6 +5193,8 @@ async def worker(bot: Bot):
                 A["src_url"] = job.get("url", "")   # для кнопки «🔁 Перерезать» под клипом
                 if job["src"] != "url":   # файл из Telegram тоже можно перерезать
                     A["src_tg"], A["src_name"] = job.get("file_id", ""), job.get("file_name", "")
+                if cancelled():
+                    raise pipeline.Cancelled()
                 if _ask_owner(job) and pipeline.needs_camp(st, A):
                     who = A.get("src_owner") or A.get("src_title") or job.get("label", "")
                     key = _ask_save(job, "camp", ASK_CAMP_S, who)
@@ -5250,7 +5282,8 @@ async def worker(bot: Bot):
                     if per_hour:
                         return await asyncio.to_thread(season.choose, A, st, per_hour, sent, prev, progress,
                                                        job.get("sent_len", []))
-                    return await asyncio.to_thread(pipeline.choose, A, st, want, sent, None, prev)
+                    busy = [tuple(x) for x in job.get("sent_spans") or sent]   # между кусками одного клипа место свободно
+                    return await asyncio.to_thread(pipeline.choose, A, st, want, busy, None, prev)
                 if ask_yt:   # до ответа выбираем как для чистого фильма; ответ другой — выберем короче
                     st["_rights"] = "clean"
                 clips = await select()
@@ -5537,8 +5570,12 @@ async def _do_render(s, sid, clips, progress, on_clip_factory, set_status, cance
     s["used"] += spans
     if res:
         srccache.add_used(s["src"], spans)   # следующая нарезка этого видео возьмёт другие моменты
-    late = "\n⚠️ Стример не выбран: на клипах нет его ника и тегов, кампания их не засчитает." if st.get("camp_late") else ""
-    await set_status(f"✅ Готово! {len(res)} шортс(ов).{late} Что дальше?", force=True, kb=after_kb(sid))
+    await set_status(f"✅ Готово! {len(res)} шортс(ов).{late_note(st)} Что дальше?", force=True, kb=after_kb(sid))
+
+
+def late_note(st: dict) -> str:
+    return ("\n⚠️ Стример не выбран: на клипах нет его ника и тегов, кампания их не засчитает."
+            if st.get("camp_late") else "")
 
 
 async def _do_top(s, sid, progress, send_clip, set_status):
@@ -5547,7 +5584,7 @@ async def _do_top(s, sid, progress, send_clip, set_status):
     r.update(index=1, total=1)
     await send_clip(r, st, A)
     r["path"].unlink(missing_ok=True)
-    await set_status("✅ Топ-5 готов! Что дальше?", force=True, kb=after_kb(sid))
+    await set_status(f"✅ Топ-5 готов!{late_note(st)} Что дальше?", force=True, kb=after_kb(sid))
 
 
 async def _send_previews(bot, chat, src, clips, workdir=None):

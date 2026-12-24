@@ -369,7 +369,8 @@ def plan(clip: Path, src_w: int, src_h: int, content: str = "mlbb") -> dict | No
             shots.append({"a": s["a"], "b": s["b"], "t0": t0, "t1": t1, "bar": cam_h, "panels": panels, "kind": "scene"})
             continue
         frame = (0.0, 0.0, float(src_w), float(src_h))
-        seen = _cross(_view(t0, k, src_w, src_h), _view(t1, k, src_w, src_h)) if s["zoom"] else frame
+        seen = _cross(_view(t0, k, src_w, src_h), _view(t1, k, src_w, src_h)) \
+            if (t0, t1) != ((1.0, 0.0, 0.0),) * 2 else frame   # сдвиг без приближения тоже открывает пустой край
         V, face_box = _cross(seen, A), _cross(seen, C)
         kind = "plain"
         if s["zoom"]:

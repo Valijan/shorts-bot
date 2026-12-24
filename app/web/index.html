@@ -80,7 +80,7 @@ function asked(list){   // бот остановился на видео и жд
   const q=list.find(x=>!later.has(x.id));if(!q||$('ask'))return;
   const a=el('div'),d=el('div');a.id='ask';d.setAttribute('role','dialog');
   d.append(el('b','',q.kind=='ai'?'ИИ не отвечает':'Чей это стрим?'),el('p','',q.who),el('p','',q.kind=='ai'?'Проверяю его каждые полчаса и начну сам. Без него моменты и названия хуже.':'От этого зависят ник на видео и теги кампании. Без ответа за 10 минут нарежу без стримера.'));
-  for(const[v,t]of q.opts){const b=el('button','',t);b.onclick=async()=>{a.remove();later.add(q.id);try{await api('answer',{id:q.id,arg:v});toast('Принял, начинаю нарезку',true)}catch(e){toast(e.message)}};d.append(b)}
+  for(const[v,t]of q.opts){const b=el('button','',t);b.onclick=async()=>{a.remove();try{await api('answer',{id:q.id,arg:v});later.add(q.id);toast('Принял, начинаю нарезку',true)}catch(e){toast(e.message);loadClips().catch(()=>{})}};d.append(b)}
   const n=el('button','',q.kind=='ai'?'Подождать':'Позже');n.onclick=()=>{a.remove();later.add(q.id)};d.append(n);a.append(d);document.querySelector('main').append(a)}
 const LV={green:'Можно',yellow:'Сомнительно',red:'Нельзя',wait:'Проверяю'};
 const FIX={tags:'Исправить: дописать теги',recut:'Исправить: перерезать'};

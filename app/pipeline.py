@@ -606,13 +606,19 @@ TAG_COMMON = {"mobile", "legends", "mobilelegends", "gaming", "shorts", "games",
               "стрим", "нарезка", "нарезки", "игры", "мобайл", "легенд"}
 
 
+_LAT = str.maketrans({**dict(zip("абвгдезиклмнопрстуфхцы", "abvgdeziklmnoprstufhcy")), "й": "y", "ё": "e", "ж": "zh",
+                      "ч": "ch", "ш": "sh", "щ": "sh", "ь": "", "ъ": "", "э": "e", "ю": "yu", "я": "ya"})
+
+
 def _by_tag(c: dict, *names) -> bool:
-    """Канал назван как тег кампании: «SMETANA» ↔ #SmetanaMlbb, хотя ник — Smetanduck. Только целым словом
-    и только с названием канала или эфира: в названии видео такое слово может значить что угодно."""
+    """Канал назван как тег кампании: «SMETANA» ↔ #SmetanaMlbb, хотя ник — Smetanduck. Тег должен начинаться
+    как ник (иначе это общее слово вроде #highlights). Только целым словом и только с названием канала или
+    эфира: в названии видео такое слово может значить что угодно."""
+    nick = re.sub(r"[\W_]+", "", _camp_nick(c)).translate(_LAT)
     words = {w for n in names for w in re.findall(r"[^\W_]+", (n or "").lower())}
     for t in re.findall(r"#(\w+)", c.get("tags") or ""):
         core = re.sub(r"(mlbb|pubgm|pubg|млбб|пабг|_|\d+)", "", t.lower())
-        if len(core) >= 5 and core not in TAG_COMMON and core in words:
+        if len(core) >= 5 and core not in TAG_COMMON and core in words and core.translate(_LAT)[:5] == nick[:5]:
             return True
     return False
 
@@ -1007,7 +1013,7 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             progress(f"🎙 Пишу и озвучиваю комментарий {i}/{len(clips)}…")
             vlang = sub_lang if sub_lang in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
             try:
-                inserts = review.prepare(segments, c["start"], c["end"], vlang, d)
+                inserts = review.prepare(seg_src, c["start"], c["end"], vlang, d)
             except Exception as e:
                 log.warning("review failed: %s", e)
         lay = None if movie else _game_layout(raw, c, info, st)
