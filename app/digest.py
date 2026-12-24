@@ -84,6 +84,19 @@ def archive(r: dict, adult: bool = False, camp: str = "", uid: int = 0):
         log.warning("архив клипа не сохранился: %s", e)
 
 
+def forget(path: Path):
+    """Клип перерезан: его старой копии в архиве больше не место. Узнаём её по размеру, как в posted."""
+    try:
+        size, items = Path(path).stat().st_size, _load()
+        old = [i for i in items if (f := ARCHIVE / i["file"]).exists() and f.stat().st_size == size]
+        if old:
+            _save([i for i in items if i not in old])
+            for i in old:
+                (ARCHIVE / i["file"]).unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("архив: %s", e)
+
+
 def posted(path: Path, plat: str):
     """Клип вышел в соцсети: его копию из архива туда второй раз не посылать. Копия та же — узнаём по размеру."""
     try:

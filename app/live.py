@@ -552,12 +552,14 @@ class Recorder(threading.Thread):
         """Запас перед моментом: (откуда резать, сколько секунд файла будет до start). cut берёт куски целиком,
         а запись могла прерваться — запас только из непрерывной части."""
         with self.lock:
-            segs = [(s, e) for s, e, p in self.segs if e > a and s < start and p.exists()]
+            segs = [(s, e) for s, e, p in self.segs if s < start and p.exists()]
         first, got, prev = start, 0.0, None
         for s, e in segs:
-            if prev is None or s - prev > 1.5:
-                first, got = s, 0.0
-            got += min(e, start) - s
+            if e > a:
+                if not got or s - prev > 1.5:
+                    # время кусков — по опросу, соседние могут перекрываться: лишний предыдущий cut не возьмёт
+                    first, got = max(s, prev or s), 0.0
+                got += min(e, start) - s
             prev = e
         return first + 0.01, got
 

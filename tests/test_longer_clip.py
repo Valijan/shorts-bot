@@ -44,6 +44,10 @@ def test_live_buffer_gives_what_it_has(tmp_path):
     r.segs = deque([(float(t), t + 2.0, f) for t in range(60, 120, 2)])
     a, lead = r.lead(75, 105)
     assert 74 < a < 74.1 and lead == pytest.approx(31)
+    r.segs = deque([(t - 0.4 * (t % 4 == 2), t + 2.0 - 0.4 * (t % 4 == 2), f) for t in map(float, range(60, 120, 2))])
+    a, lead = r.lead(75, 105)   # время кусков перекрывается: в файле ровно те, что посчитаны
+    took = [(s, e) for s, e, _ in r.segs if e > a and s < 105]
+    assert lead == pytest.approx(sum(min(e, 105) - s for s, e in took))
 
 
 def test_live_clip_knows_where_its_moment_is(tmp_path):
@@ -55,6 +59,11 @@ def test_live_clip_knows_where_its_moment_is(tmp_path):
     s.on_clip = lambda out, info: got.append(info)
     s._flush(131.0)
     assert cuts == [(70.0, 131.0)] and got[0]["span"] == (30.0, 60.0)
+
+
+@pytest.fixture(autouse=True)
+def _disk(monkeypatch):
+    monkeypatch.setattr(disk, "_free", lambda p: 100 * disk.GB)
 
 
 @ffmpeg
@@ -114,9 +123,11 @@ def test_longer_respects_limit():
 
 def test_longer_does_not_cut_a_phrase():
     s, e = pieces.longer([30, 50, 0, 80], words((20, 24), (25, 29), (45, 59), (61, 70)), 90)
-    assert 24 < s < 25 and 59 < e < 61
+    assert 19 < s < 20 and 59 < e < 61
     s, e = pieces.longer([30, 50, 0, 80], words((0, 80)), 90)   # говорят без пауз
     assert (s, e) == (22.5, 57.5)
+    s, e = pieces.longer([30, 50, 0, 80], words((0, 21), (22, 25), (26, 54), (55, 60), (61, 80)), 90)
+    assert 21 < s < 22 and 60 < e < 61   # лучше чуть длиннее, чем заметно короче задуманного
 
 
 # ---------- кнопка, перерезка, замена ----------
@@ -225,6 +236,52 @@ def test_recut_keeps_type_and_streamer():
     st = B.recut_style({"content": "movie", "subs": "none", "jumpcut": "auto"}, job)
     assert st["content"] == "game" and st["content_lock"] and st["camp_force"] == "one" and st["jumpcut"] == "off"
     assert st["subs"] == "none" and st["mode"] == "game"
+
+
+def test_no_streamer_stays_no_streamer():
+    st = B.recut_style({"content": "game"}, {"old": {"content": "game", "cut": {"long": True}}, "camp": ""})
+    assert st["camp_force"] == "-" and st["jumpcut"] == "off"
+    got = B.pipeline._with_detected({**st, "_src_name": "GTA 5: one shot challenge", "_camps": {
+        "one": {"label": "TWITCH: Oneshotmlbb", "req": {"nick": "oneshotmlbb"}}}}, {"content": "game", "info": {}})
+    assert not got["camp_id"] and not got["camp_label"]
+
+
+def test_old_copy_leaves_the_archive(shop, monkeypatch, tmp_path):
+    monkeypatch.setattr(B.digest, "ARCHIVE", tmp_path / "arc")
+    monkeypatch.setattr(B.digest, "INDEX", tmp_path / "arc" / "index.jsonl")
+    shop.clip("a", ord=[1], skip=["tt"])
+    B.digest.archive({"path": shop.out / "a.mp4", "start": 0, "end": 20})
+    other = tmp_path / "o.mp4"
+    other.write_bytes(b"other clip, other size")
+    B.digest.archive({"path": other, "start": 0, "end": 20, "title": "другой"})
+    assert B.swap_clip(swap(shop, add=15), "n", R)
+    assert [i["title"] for i in B.digest._load()] == ["другой"] and len(list((tmp_path / "arc").glob("*.mp4"))) == 1
+    m = shop.meta("n")
+    assert m["ord"] == [1] and m["skip"] == ["tt"] and m["cut"]["long"]
+
+
+def test_waiting_recut_keeps_its_source(shop):
+    shop.clip("a")
+    act(shop)
+    d = B.queue._queue[0]["workdir"]
+    os.utime(d, (1, 1))
+    B.sweep_jobs()
+    assert d.exists()
+    B.queue.get_nowait()
+    B.sweep_jobs()
+    assert not d.exists()
+
+
+@pytest.mark.parametrize("handler,data", [("on_ytup", "ytup:a"), ("on_recut", "recut:a:menu")])
+def test_old_chat_buttons_wait_for_the_recut(shop, handler, data):
+    shop.clip("a", src_url="https://x/v")
+    act(shop)
+    says = []
+
+    async def answer(text="", **k):
+        says.append(text)
+    asyncio.run(getattr(B, handler)(SimpleNamespace(data=data, bot=shop.bot, answer=answer, message=None)))
+    assert says == [cards.RECUTTING] and B.queue.qsize() == 1 and not ui._q()
 
 
 def test_piece_goes_with_the_clip(shop):

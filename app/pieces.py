@@ -13,6 +13,7 @@ MARGIN = 30.0    # запас с каждой стороны, с
 STEP = 15.0      # на столько «Длиннее» удлиняет клип
 MIN_ROOM = 5.0   # меньше этого удлинять незачем — кнопки нет
 MAX_LEN = 90.0   # предел без условия кампании
+FREE_GB = 20.0   # свободно меньше — куски не копим: место нужнее новым видео
 PAUSE = 0.35     # тишина между словами, на которой можно начать или закончить
 
 
@@ -49,7 +50,7 @@ def save(cid: str, src: Path, a: float, b: float) -> list | None:
     out = path(cid)
     try:
         DIR.mkdir(parents=True, exist_ok=True)
-        if disk._free(DIR) < disk.MIN_FREE_GB * disk.GB:
+        if disk._free(DIR) < max(FREE_GB, disk.MIN_FREE_GB) * disk.GB:
             log.warning("кусок %s не сохраняю: мало места", cid)
             return None
         dur = media.probe(src)["duration"]
@@ -120,7 +121,8 @@ def _snap(t: float, lo: float, hi: float, pauses: list, start: bool) -> float:
         if a <= t <= b:
             return t
         x = b - 0.15 if start else a + 0.15   # начать прямо перед словом, закончить сразу после слова
-        if lo <= x <= hi and abs(x - t) <= 4 and (best is None or abs(x - t) < abs(best - t)):
+        less = x - t if start else t - x   # насколько клип станет короче задуманного
+        if lo <= x <= hi and -4 <= less <= 1.5 and (best is None or abs(x - t) < abs(best - t)):
             best = x
     return t if best is None else best
 

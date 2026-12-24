@@ -136,7 +136,8 @@ async def recut(bot, cid: str, chat: int, meta: dict, why: str, add: float = 0) 
     uid, camp = _camp_owner({**meta, "camp": camp}, chat)
     FIXING.add(cid)
     try:
-        return await ui.B.queue_piece(bot, chat, uid or meta.get("uid") or chat, cid, meta, camp if uid else "", add, why)
+        return await ui.B.queue_piece(bot, chat, uid or meta.get("uid") or chat, cid,
+                                      {**meta, "camp": camp} if uid else meta, camp if uid else "", add, why)
     finally:
         FIXING.discard(cid)
 

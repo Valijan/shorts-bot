@@ -3535,9 +3535,8 @@ def recut_style(st: dict, job: dict) -> dict:
     if st.get("content") != kind:
         st = {**st, **pipeline.TYPE_STYLE.get(kind, {}), **({"subs": "none"} if st.get("subs") == "none" else {})}
     st = {**st, "content": kind, "content_lock": 1}
-    if job.get("camp"):
-        st["camp_force"] = job["camp"]
-    if job.get("add"):
+    st["camp_force"] = job.get("camp") or "-"   # без кампании — тоже решено: по обрывку названия её не ищем
+    if job.get("add") or (job["old"].get("cut") or {}).get("long"):
         st["jumpcut"] = "off"   # вырезанные паузы съели бы прибавку
     return st
 
@@ -3551,9 +3550,12 @@ def swap_clip(job: dict, new: str, r: dict) -> bool:
         return False
     mf = OUTBOX / f"{new}.json"
     nm = store.read_json(mf, {}) or {}
-    for k in ("autofix", "src_url", "src_tg", "src_name", "replace", "skip"):
-        if k in snap:
-            nm[k] = snap[k]
+    was_meta = {**snap, **(om or {})}
+    for k in ("autofix", "src_url", "src_tg", "src_name", "replace", "skip", "ord"):
+        if k in was_meta:
+            nm[k] = was_meta[k]
+    if snap.get("cut") and nm.get("piece"):
+        nm["cut"] = {**snap["cut"], "long": bool(job.get("add") or snap["cut"].get("long"))}
     if (was := recut_range(snap)) and snap.get("piece"):   # ключ — в секундах исходника, а не куска
         d = was[0] - snap["piece"][0]
         nm["key"] = f"{snap['key'].rsplit('|', 2)[0]}|{round(r['start'] + d)}|{round(r['end'] + d)}"
@@ -3565,6 +3567,7 @@ def swap_clip(job: dict, new: str, r: dict) -> bool:
             ui._q_save([[new, *x[1:]] if x[0] == old else x for x in q])
     mf.write_text(json.dumps(nm, ensure_ascii=False))
     ui.legacy_forget(old)
+    digest.forget(OUTBOX / f"{old}.mp4")   # иначе старый вариант ушёл бы в соцсеть или подборку из архива
     ui.drop_files(old)
     return True
 
@@ -3587,6 +3590,8 @@ async def on_recut(c: CallbackQuery):
         meta = json.loads((OUTBOX / f"{cid}.json").read_text())
     except (OSError, ValueError):
         meta = srccache.load_recut(cid) or {}
+    if recutting(meta, cid):
+        return await c.answer(cards.RECUTTING, show_alert=True)
     url, tg = meta.get("src_url"), meta.get("src_tg")
     if not (url or tg):
         return await c.answer("Ссылка на исходник не сохранилась — пришли её заново.", show_alert=True)
@@ -3702,7 +3707,10 @@ async def yt_status_lines() -> list[str]:
 @router.callback_query(F.data.startswith("ytup:"))
 async def on_ytup(c: CallbackQuery):
     cid = c.data.split(":", 1)[1]
-    stop = ui.nowhere(store.read_json(OUTBOX / f"{cid}.json", {}) or {})
+    meta = store.read_json(OUTBOX / f"{cid}.json", {}) or {}
+    stop = ui.nowhere(meta)
+    if recutting(meta, cid):
+        return await c.answer(cards.RECUTTING, show_alert=True)
     if not stop:
         await ui.pub_enqueue(c.bot, cid, c.message.chat.id)
     try:
@@ -4365,6 +4373,7 @@ def sweep_jobs(max_age: float = 3 * 3600):
         return
     live = {str(Path(s["workdir"]).resolve()) for s in SESSIONS.values() if s.get("workdir")}
     live |= set(ACTIVE_WORKDIRS)
+    live |= {str(Path(j["workdir"]).resolve()) for j in [*queue._queue, STATE.get("job") or {}] if j.get("workdir")}
     for d in root.iterdir():
         try:
             if d.is_dir() and str(d.resolve()) not in live and time.time() - d.stat().st_mtime > max_age:
@@ -5183,7 +5192,7 @@ async def worker(bot: Bot):
                 elif job["type"] == "top":
                     await _do_top(s, sid, progress, send_clip, set_status)
         except pipeline.Cancelled:
-            await set_status("🛑 Отменено." + (" Старый клип на месте." if job.get("swap") else ""), force=True)
+            await set_status("🛑 Отменено." + (" Старый клип на месте." if job.get("swap") and not job.get("_replaced") else ""), force=True)
         except Exception as e:
             log.exception("job failed")
             retry = None
@@ -5194,7 +5203,8 @@ async def worker(bot: Bot):
                     RETRY_JOBS.pop(next(iter(RETRY_JOBS)))
                 retry = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                     text="🔁 Попробовать ещё раз", callback_data=f"retry:{rk}")]])
-            await set_status("❌ " + friendly_error(e) + ("\nСтарый клип на месте." if job.get("swap") else ""),
+            await set_status("❌ " + friendly_error(e) + ("\nСтарый клип на месте." if job.get("swap")
+                                                         and not job.get("_replaced") else ""),
                              force=True, kb=retry)
         finally:
             for ck in cache_keys:
