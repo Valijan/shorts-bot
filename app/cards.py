@@ -9,7 +9,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile, InlineKeyboardButton as Btn, WebAppInfo
 
 from . import config as cfg
-from . import panel, pubsched, store, tunnel, ui, verdict, ytupload
+from . import panel, pieces, pubsched, store, tunnel, ui, verdict, ytupload
 
 log = logging.getLogger(__name__)
 FEED = cfg.DATA_DIR / "cards.json"   # одно сообщение «Ждут решения»: {"chat", "mid", "sig"}
@@ -63,7 +63,7 @@ def why_not(meta: dict) -> str:
 
 
 def _recutting(cid: str, meta: dict) -> str:
-    return RECUTTING if cid in FIXING or ui.B.recutting(meta) else ""
+    return RECUTTING if cid in FIXING or ui.B.recutting(meta, cid) else ""
 
 
 def info(cid: str, meta: dict) -> dict:
@@ -74,7 +74,7 @@ def info(cid: str, meta: dict) -> dict:
     when = "" if stop or not pos else (_hold(ch) or f"выйдет {ui.eta(ch, pos)}")
     return {"id": cid, "title": ui._no_tags(meta.get("title") or "Клип"), "chan": ch, "name": ui.B.chan_name(ch),
             "when": when, "level": v["level"], "why": v["why"], "key": v["key"], "stop": stop,
-            "hints": v["hints"], "fix": verdict.fixable(meta),
+            "hints": v["hints"], "fix": verdict.fixable(meta, cid), "longer": not stop and bool(ui.B.clip_room(cid, meta)),
             "cover": (ui.B.OUTBOX / f"{cid}.jpg").exists()}
 
 
@@ -100,17 +100,19 @@ async def fix(bot, cid: str, chat: int) -> str:
         raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
     if _recutting(cid, meta):
         raise Refuse(RECUTTING)
-    what = verdict.fixable(meta)
+    what = verdict.fixable(meta, cid)
     if what == "tags" and verdict.own_tags(meta, sure=False):
         meta.pop("_ts", None)
         verdict.save_fixed(cid, meta)
         return "Теги стримера дописаны"
     if what != "recut":
         raise Refuse("Исправить это бот уже не может")
+    if pieces.has(cid, meta):
+        if not await recut(bot, cid, chat, meta, "Перережу этот момент заново"):
+            raise Refuse("Не получилось поставить в очередь, попробуй ещё раз")
+        return "Перережу заново, новый клип придёт на место этого"
     over = ui.B.recut_over(meta, meta["content"])
-    # режем с настройками того, у кого есть эта кампания; кампании больше нет — стримера определит нарезка
-    main, camp = next(iter(ui.cfg.ALLOWED_USERS), 0), meta.get("camp")
-    uid = next((u for u in (meta.get("uid"), main, chat) if u and camp and camp in ui.B.get_camps(u)), 0)
+    uid, camp = _camp_owner(meta, chat)
     if uid:
         over["camp_force"] = camp
     FIXING.add(cid)   # задание встаёт в очередь не сразу: сначала сообщение в чат
@@ -119,6 +121,40 @@ async def fix(bot, cid: str, chat: int) -> str:
     finally:
         FIXING.discard(cid)
     return "Перережу заново, новый клип придёт на место этого"
+
+
+def _camp_owner(meta: dict, chat: int) -> tuple[int, str]:
+    """Режем с настройками того, у кого есть эта кампания; кампании больше нет — (0, …), стримера определит нарезка."""
+    main, camp = next(iter(ui.cfg.ALLOWED_USERS), 0), meta.get("camp")
+    return next((u for u in (meta.get("uid"), main, chat) if u and camp and camp in ui.B.get_camps(u)), 0), camp
+
+
+async def recut(bot, cid: str, chat: int, meta: dict, why: str, add: float = 0) -> bool:
+    """Поставить клип на перерезку из его куска."""
+    # в мете кампании нет, а надпись на видео должна быть стримера — режем с его кампанией
+    camp = meta.get("camp") or verdict._camp_by_label(meta, (meta.get("expect") or {}).get("label") or "")
+    uid, camp = _camp_owner({**meta, "camp": camp}, chat)
+    FIXING.add(cid)
+    try:
+        return await ui.B.queue_piece(bot, chat, uid or meta.get("uid") or chat, cid,
+                                      {**meta, "camp": camp} if uid else meta, camp if uid else "", add, why)
+    finally:
+        FIXING.discard(cid)
+
+
+async def longer(bot, cid: str, chat: int) -> str:
+    """Кнопка «Длиннее»: тот же момент, но секунд на пятнадцать больше."""
+    meta = dict(pending()).get(cid)
+    if meta is None:
+        raise Refuse("Этот клип уже вышел, удалён или стоит в очереди")
+    if _recutting(cid, meta):
+        raise Refuse(RECUTTING)
+    if not ui.B.clip_room(cid, meta):
+        raise Refuse("Длиннее уже не сделать: запаса записи больше нет")
+    meta.pop("_ts", None)
+    if not await recut(bot, cid, chat, meta, "Сделаю длиннее", pieces.STEP):
+        raise Refuse("Не получилось поставить в очередь, попробуй ещё раз")
+    return "Сделаю длиннее, новый клип придёт на место этого"
 
 
 def undo(cid: str):
@@ -355,6 +391,8 @@ def card_kb(cid: str, x: dict, sure: bool = False):
     if not x["stop"]:
         row.insert(0, Btn(text="📤 Выложить", callback_data=f"ui:card:{'sure' if x['level'] == 'red' else 'yes'}:{cid}:{x['key']}"))
     fixes = [[Btn(text=f"🔧 {FIX[x['fix']]}", callback_data=f"ui:card:fix:{cid}")]] if x["fix"] else []
+    if x.get("longer"):
+        fixes.append([Btn(text="↔️ Длиннее", callback_data=f"ui:card:longer:{cid}")])
     return ui.kb(*fixes, row, [Btn(text="Позже ▸", callback_data=f"ui:card:next:{cid}")])
 
 
@@ -416,9 +454,9 @@ async def on_card(c, bot, parts: list):
         else:   # подтверждают только то, что было на экране
             await c.answer("Оценка изменилась, посмотри причины ещё раз", show_alert=True)
         return await _redraw(c.message, cid, act == "sure" and same)
-    if act == "fix":
+    if act in ("fix", "longer"):
         try:
-            await c.answer(await fix(bot, cid, chat), show_alert=True)
+            await c.answer(await (fix if act == "fix" else longer)(bot, cid, chat), show_alert=True)
         except Refuse as e:
             await c.answer(str(e)[:190], show_alert=True)
         return await _redraw(c.message, cid)

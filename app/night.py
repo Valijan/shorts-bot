@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from . import ytvod
+from . import pieces, ytvod
 from .backfill import TAIL, _gql, _ts, find_moments, grab, hms, muted_spans, vod_chat, with_sound
 
 log = logging.getLogger(__name__)
@@ -181,10 +181,11 @@ class NightRun(threading.Thread):
                 return sent, " — остановлено"
             self.state = f"качаю момент {sent + 1}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
-            if (ytvod.grab if yt else grab)(vod["id"], m["start"], m["end"], out):
+            a, b, span = pieces.around(m["start"], m["end"], vod["dur"])
+            if (ytvod.grab if yt else grab)(vod["id"], a, b, out, span):
                 sent += 1
                 self.clips += 1
-                self.on_clip(out, {**m, "at": m["start"]}, login)
+                self.on_clip(out, {**m, "at": m["start"], "span": span}, login)
                 fails = 0
                 if sent == 1:
                     mark()

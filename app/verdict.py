@@ -8,7 +8,7 @@ import re
 import time
 
 from . import config as cfg
-from . import ai, earn, qa, store, ui
+from . import ai, earn, pieces, qa, store, ui
 
 log = logging.getLogger(__name__)
 FILMS = cfg.DATA_DIR / "film-rights.json"   # {фильм: {клип: [block|claim|clean, время]}}
@@ -147,16 +147,16 @@ def own_tags(meta: dict, sure: bool = True) -> bool:
     return True
 
 
-def fixable(meta: dict) -> str:
+def fixable(meta: dict, cid: str = "") -> str:
     """Что сделает кнопка «Исправить»: "tags" — допишет теги, "recut" — перережет кусок заново, "" — нечего или нечем."""
-    if meta.get("rights") == "block" or ui.nowhere(meta) or ui.B.recutting(meta):
+    if meta.get("rights") == "block" or ui.nowhere(meta) or ui.B.recutting(meta, cid):
         return ""
     if tags_camp(meta, sure=False):
         return "tags"
     # уже вышедший клип перерезают в чате: там сказано, что старый ролик удалится с канала;
     # фильм склеен из кусков: по общему промежутку вышел бы другой ролик; у «kind» неизвестно, игра это или фильм
-    if meta.get("content") not in ai.GAME_KINDS or not (meta.get("src_url") or meta.get("src_tg")) \
-            or not ui.B.recut_range(meta) or meta.get("done") or meta.get("yt_sent") or ui.B.out_vid(meta):
+    src = pieces.has(cid, meta) or (meta.get("src_url") or meta.get("src_tg")) and ui.B.recut_range(meta)
+    if meta.get("content") not in ai.GAME_KINDS or not src or meta.get("done") or meta.get("yt_sent") or ui.B.out_vid(meta):
         return ""
     codes = {c for c, _ in _current(meta)[1].get("problems") or []}
     return "recut" if codes & RECUT and "kind" not in codes else ""
@@ -178,7 +178,7 @@ def save_fixed(cid: str, meta: dict):
     ui.legacy_forget(cid)
 
 
-async def scan_once() -> bool:
+async def scan_once(bot=None) -> bool:
     """Проверить один клип, ждущий решения. Во время нарезки не мешаем ей; карточки выключены — оценку не видно."""
     from . import cards
     if not cards.on() or ui.B.STATE.get("job") or not (x := await asyncio.to_thread(_next)):
@@ -196,14 +196,28 @@ async def scan_once() -> bool:
     meta = store.read_json(mf, None) if mf.exists() else None   # за это время клип могли удалить или изменить
     if meta:
         n = pre.get("n", 0) + 1 if cfg.LLM_ON else TRIES   # ИИ выключен — ждать его незачем
-        mf.write_text(json.dumps({**meta, "pre": pack(exp, r, n)}, ensure_ascii=False))
+        meta["pre"] = pack(exp, r, n)
+        again = bot and cid in dict(cards.pending()) and wrong_label(cid, meta)
+        if again:
+            meta["autofix"] = True   # попытка одна, даже если перерезка сорвётся
+        mf.write_text(json.dumps(meta, ensure_ascii=False))
+        if again:
+            await cards.recut(bot, cid, next(iter(cfg.ALLOWED_USERS), 0) or meta.get("uid"), meta,
+                              "На клипе не та надпись, перережу сам")
     return True
 
 
-async def loop():
+def wrong_label(cid: str, meta: dict) -> bool:
+    """ИИ увидел на клипе не ту надпись, а кусок исходника есть: бот перережет его сам, один раз."""
+    pre = meta["pre"]
+    return pre["ai"] and not meta.get("autofix") and any(c == "label" for c, _ in pre["problems"]) \
+        and pieces.has(cid, meta) and fixable(meta, cid) == "recut"
+
+
+async def loop(bot=None):
     while True:
         try:
-            busy = await scan_once()
+            busy = await scan_once(bot)
         except Exception:
             log.exception("проверка заранее")
             busy = False

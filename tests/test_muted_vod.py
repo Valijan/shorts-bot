@@ -72,7 +72,7 @@ def test_night_takes_the_next_moment_instead_of_a_muted_one(monkeypatch, tmp_pat
 
 
 def test_silent_piece_does_not_take_a_place(monkeypatch, tmp_path):
-    got, _, _ = _night(monkeypatch, tmp_path, [], grab=lambda vid, a, b, out: a != 100)
+    got, _, _ = _night(monkeypatch, tmp_path, [], grab=lambda vid, a, b, out, span: a + span[0] != 100)
     assert got == [500]
 
 
@@ -126,7 +126,7 @@ def test_catching_up_takes_a_spare_moment_instead_of_a_silent_one(monkeypatch, t
     monkeypatch.setattr(backfill, "muted_spans", lambda vid: [])
     monkeypatch.setattr(backfill, "strongest", lambda ms, n: ms[:n])
     monkeypatch.setattr(backfill.cfg, "LIVE_BACKFILL_MAX", 2)
-    monkeypatch.setattr(backfill, "grab", lambda vid, a, b, out: a != 600)
+    monkeypatch.setattr(backfill, "grab", lambda vid, a, b, out, span: a + span[0] != 600)
     backfill.Backfill("a", "A", tmp_path, threading.Event(), lambda p, m: got.append(m["at"]), lambda t: None)._run()
     assert got == [1200, 1800]
 
@@ -135,7 +135,7 @@ def test_network_failure_does_not_walk_the_whole_recording(monkeypatch, tmp_path
     tried = []
     monkeypatch.setattr(night, "vod_chat", lambda *a, **k: ["x"])
     monkeypatch.setattr(night, "muted_spans", lambda vid: [])
-    monkeypatch.setattr(night, "grab", lambda vid, a, b, out: tried.append(a))
+    monkeypatch.setattr(night, "grab", lambda vid, a, b, out, span: tried.append(a + span[0]))
     monkeypatch.setattr(night, "find_moments", lambda *a, **k: [{"start": i, "end": i + 1} for i in range(40)])
     monkeypatch.setattr("app.chatmood.rank", lambda m: 0)
     night.NightRun(["a"], 10, tmp_path / "n", None, lambda t: None, lambda: 0,

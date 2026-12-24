@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
+from . import pieces
 
 log = logging.getLogger(__name__)
 
@@ -547,6 +548,21 @@ class Recorder(threading.Thread):
         with self.lock:
             return self.segs[-1][1] if self.segs else 0.0
 
+    def lead(self, a: float, start: float) -> tuple[float, float]:
+        """Запас перед моментом: (откуда резать, сколько секунд файла будет до start). cut берёт куски целиком,
+        а запись могла прерваться — запас только из непрерывной части."""
+        with self.lock:
+            segs = [(s, e) for s, e, p in self.segs if s < start and p.exists()]
+        first, got, prev = start, 0.0, None
+        for s, e in segs:
+            if e > a:
+                if not got or s - prev > 1.5:
+                    # время кусков — по опросу, соседние могут перекрываться: лишний предыдущий cut не возьмёт
+                    first, got = max(s, prev or s), 0.0
+                got += min(e, start) - s
+            prev = e
+        return first + 0.01, got
+
     def cut(self, a: float, b: float, out: Path) -> bool:
         """Склеивает куски, покрывающие [a, b] по часам сервера, без перекодирования."""
         with self.lock:
@@ -690,10 +706,12 @@ class LiveSession:
             if upto >= c["end"] + 0.5:
                 self.pending.remove(c)
                 out = self.dir / f"clip_{int(c['start'])}.mp4"
-                if self.rec.cut(c["start"], c["end"], out):
+                a, b, _ = pieces.around(c["start"], c["end"], upto)   # запас — сколько уже записано, ждать не будем
+                a, lead = self.rec.lead(a, c["start"])
+                if self.rec.cut(a, b, out):
                     self.clips += 1
                     try:
-                        self.on_clip(out, c)
+                        self.on_clip(out, {**c, "span": (lead, lead + c["end"] - c["start"])})
                     except Exception:
                         log.exception("on_clip")
             elif now - c["end"] > 90:   # эфир оборвался, видео до конца всплеска так и не пришло
