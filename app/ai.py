@@ -18,15 +18,6 @@ LANG_NAMES = {"ru": "русский", "uz": "узбекский (латиниц�
 
 # ---------- Речь ----------
 
-VOCAB = {
-    "mlbb": "Mobile Legends, MLBB, Savage, Maniac, Triple Kill, Double Kill, Wiped Out, Shut Down, "
-            "Лорд, Черепаха, ульта, гэнк, лес, роум, мид, голд, фарм, Фанни, Лин, Госу, Ланселот, "
-            "Хаябуса, Чоу, Лейла, Мия, Алукард, Кагура, Бенедетта, Джулиан, эмблема, сборка",
-    "pubg": "PUBG Mobile, нокнул, хэдшот, клатч, вайп, сквад, AWM, M416, Kar98, лут, ред зона, "
-            "Erangel, Miramar, Chicken Dinner, топ 1",
-}
-
-
 def transcribe(path, progress=None, content: str = "auto", model: str = "") -> dict:
     """GPU, а если видеокарта не поддерживается — автоматически CPU."""
     global _whisper
@@ -88,8 +79,8 @@ def _transcribe(path, progress=None, content: str = "auto") -> dict:
             download_root=str(cfg.DATA_DIR / "models"),
         )
     audio = _load_audio(path)
-    vocab = VOCAB.get(content)
-    extra = {"initial_prompt": vocab, "hotwords": vocab} if vocab else {}
+    # словарь героев модели не подсказываем: на тихих местах она выдавала его вместо речи («Мия, Госу, Ланселот…»),
+    # а слов узнавала меньше (замер на 5 мин стрима: 64% со словарём, 72% без него)
     vad = os.getenv("ASR_VAD", "1") != "0"   # фильтр тишины (onnxruntime); на части ПК падает
     # Пакетный режим: куски речи распознаются пачкой — на CPU примерно в 2 раза быстрее
     # (замер на i5-13420H, модель small: 2.4x → 5.2x реального времени). Без VAD невозможен.
@@ -100,10 +91,7 @@ def _transcribe(path, progress=None, content: str = "auto") -> dict:
         from faster_whisper import BatchedInferencePipeline
         engine = BatchedInferencePipeline(_whisper)
         kw["batch_size"] = int(os.getenv("ASR_BATCH", "8"))
-    try:
-        segments, info = engine.transcribe(audio, **kw, **extra)
-    except TypeError:  # старая faster-whisper без hotwords
-        segments, info = engine.transcribe(audio, **kw, **({"initial_prompt": vocab} if vocab else {}))
+    segments, info = engine.transcribe(audio, **kw)
     out = []
     for s in segments:
         words = [{"s": w.start, "e": w.end, "w": w.word.strip()} for w in (s.words or []) if w.word.strip()]
@@ -157,7 +145,34 @@ def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
 _fast_off = False   # быструю модель шлюз не знает — до перезапуска всё идёт на основную
 
 
+_down = False   # последний запрос не принял ни один ИИ
+
+
+def down() -> bool:
+    return _down
+
+
+def alive() -> bool:
+    """Отвечает ли хоть один ИИ — настоящим коротким запросом: список моделей Gemini отдаёт и с пустым лимитом."""
+    try:
+        return bool(llm("Ответь одним словом: да", 20, "fast"))
+    except Exception as e:
+        log.warning("ИИ не отвечает: %s", str(e)[:200])
+        return False
+
+
 def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
+    global _down
+    try:
+        got = _llm(blocks, max_tokens, tier)
+        _down = False
+        return got
+    except Exception:
+        _down = True
+        raise
+
+
+def _llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
     """Запрос к ИИ. blocks — строка или список блоков в формате Claude
     ({"type":"text","text":…} / {"type":"image","source":{"media_type","data"}}).
     tier="fast" — простая задача (заголовок, перевод, тип видео): дешёвая CLAUDE_MODEL_FAST, при ошибке — основная."""
@@ -418,7 +433,7 @@ GOAL = {
  tip — стример ПРАВДА объясняет фишку: сборку, эмблемы, комбо, позиционирование, как контрить. При близкой силе
         ставь tip раньше реакций; ничего не объясняет — не выдавай обычный бой или шутку за совет;
  funny — смешные моменты: реакция, фейлы, шутки, троллинг, неожиданности.
-Клип начинается за 2–4 с до начала драки и заканчивается сразу после последнего килла/панчлайна.
+{story}
 НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании», донат-сервисы),
 выбор/драфт героев, лобби, загрузку матча, меню и магазин предметов, экран итогов — там нет игры.
 Требования:""",
@@ -427,7 +442,7 @@ GOAL = {
  tip — стример ПРАВДА объясняет фишку: раскладка, чувствительность, отдача, ротации, лут, тактика. При близкой
         силе ставь tip раньше реакций; ничего не объясняет — не выдавай обычный бой или шутку за совет;
  funny — смешные моменты: реакция, фейлы, троллинг, неожиданности.
-Клип начинается за 2–4 с до перестрелки и заканчивается сразу после последнего килла/панчлайна.
+{story}
 НЕ БЕРИ: рекламу и спонсорские вставки (магазины, промокоды, «по ссылке в описании»), лобби,
 самолёт/загрузку, инвентарь и меню, экран итогов — там нет игры.
 Требования:""",
@@ -435,6 +450,12 @@ GOAL = {
 
 
 GAME_KINDS = ("mlbb", "pubg", "game")
+GAME_STORY = """Каждый клип — маленькая законченная ИСТОРИЯ, понятная тому, кто стрим не смотрел:
+ завязка (чего стример хочет, о чём просит, что ставит на кон) → событие → развязка → его реакция на неё.
+ Начинай с завязки: если стример просил о помощи, а потом справился сам, просьбы входят в клип. Если он
+ объясняет или выводит мораль («вот поэтому…»), само событие, о котором речь, ДОЛЖНО войти перед объяснением.
+ Заканчивай самой сильной фразой или реакцией на развязку. Не продолжай ради паузы, другой темы, ответа чату
+ или озвучки доната, который к истории не относится: клип кончается до них."""
 TIP_BONUS = 0.7      # совет обгоняет реакцию при почти равной оценке (шкала 0–10)
 
 
@@ -492,7 +513,9 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
     if len(transcript) > 400_000:  # очень длинное видео — берём равномерно
         k = len(transcript) / 400_000
         transcript = "\n".join(lines[:: int(np.ceil(k))])
-    goal = GOAL.get(content, GOAL["auto"]).format(n=n)
+    goal = GOAL.get(content, GOAL["auto"]).format(n=n, story=GAME_STORY)
+    if content == "game":   # своего описания у прочих игр нет
+        goal = GAME_STORY + "\n" + goal
     sig = f"\n\nСИГНАЛЫ (секунда: громкость/действие/события, выше = ярче):\n{signals}" if signals else ""
     lang_name = LANG_NAMES.get(title_lang, 'русский')
     if content == "movie":
@@ -527,7 +550,7 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
     hero_field = (', "pattern":"cliff", "hero":"...", "cover":"...", '
                   '"beats":[{"start":12.3,"end":20.1,"role":"setup"}], "climax":[40.2,44.0], '
                   '"strong":"none", "cliff":[]') if content == "movie" else \
-        ', "question":""' if content in GAME_KINDS else ""
+        ', "question":"", "beats":[]' if content in GAME_KINDS else ""
     length_rule = f"от {lmin} до {lmax} секунд"
     if content == "movie" and lmin > SCENE_LOW:
         length_rule += (f" (сильная сцена, которая закончилась раньше, может быть и короче, но не меньше {SCENE_LOW:.0f}: "
@@ -556,6 +579,13 @@ def pick_llm(segments, n, lmin, lmax, title_lang, content="auto", signals="", ex
             "не принято. В поле cliff дай секунды фильма, сразу после которых надо оборвать: каждая часть 30–120 "
             f"секунд. Нет такого места — cliff пустой, а ролик — законченный кусок до {lmax} секунд.\n"
             if parts else "Поле cliff всегда пустое.\n")
+    elif content in GAME_KINDS:
+        story_rule = (
+            "\nПОВТОРНЫЕ ПОПЫТКИ: если та же самая ситуация случилась в видео ещё раз и вторая продолжает первую "
+            "(тот же тиммейт снова подвёл, та же попытка провалилась и вышла со второго раза), собери их в один клип: "
+            'поле beats — 2–3 куска по порядку времени, [{"start":12.3,"end":20.1}], каждый от 6 секунд, от начала '
+            f"реплики до её конца, в сумме {length_rule}; start — начало первого, end — конец последнего. "
+            "Просто похожие моменты НЕ склеивай: им нужны отдельные клипы. Обычный клип — beats пустой.\n")
     prompt = f"""Ты — опытный монтажёр YouTube Shorts. Ниже расшифровка видео с таймкодами в секундах.
 
 {goal}
@@ -648,23 +678,83 @@ def _off_word(t: float, words, later: bool) -> float:
     return t
 
 
+def _phrases(segments) -> list[tuple[float, float]]:
+    """Фразы: слова подряд, пока нет паузы или конца предложения."""
+    out = []
+    for w in sorted((w for s in segments for w in (s.get("words") or [])), key=lambda w: w["s"]):
+        if out and w["s"] - out[-1][1] < 0.35 and not out[-1][2]:
+            out[-1][1] = max(out[-1][1], w["e"])
+        else:
+            out.append([w["s"], w["e"], False])
+        out[-1][2] = str(w.get("w", "")).strip()[-1:] in (".", "!", "?", "…")
+    return [(a, b) for a, b, _ in out]
+
+
+PHRASE_MOVE = 3.0   # дальше границу клипа к краю фразы не двигаем
+
+
+def _to_phrases(s, e, phrases, lo, hi, need, lmax) -> tuple[float, float]:
+    """Клип начинается с начала фразы и заканчивается её концом, если длина и соседи это позволяют."""
+    for a, b in phrases:
+        if a + 0.02 < s < b - 0.02:
+            back, on = max(lo, a - 0.08), b + 0.02
+            if s - back <= PHRASE_MOVE and back <= a and e - back <= lmax:
+                s = back
+            elif on - s <= PHRASE_MOVE / 2 and e - on >= need:
+                s = on
+            break
+    for i, (a, b) in enumerate(phrases):
+        if a + 0.02 < e < b - 0.02:
+            on = min(b + 0.2, phrases[i + 1][0] - 0.02 if i + 1 < len(phrases) else b + 0.2)
+            on = max(b, on)
+            if on - e <= PHRASE_MOVE and on <= hi and on - s <= lmax:
+                e = on
+            elif e - a <= PHRASE_MOVE / 2 and a - 0.02 - s >= need:
+                e = a - 0.02
+            break
+    return s, e
+
+
+def _tries(c, phrases, taken, duration, need, lmax) -> list | None:
+    """Куски клипа из повторных попыток: по порядку, без наложений, в сумме по длине. None — не складывается."""
+    got = []
+    for a, b, *_ in sorted(c["beats"])[:3]:
+        a, b = max(0.0, a), min(duration, b)
+        lo = max([y for x, y in taken + got if y <= a + 0.01], default=0.0)
+        hi = min([x for x, y in taken if x >= b - 0.01], default=duration)
+        a, b = _to_phrases(a, b, phrases, lo, hi, 5.0, lmax)
+        if b - a < 5.0 or any(a < y and b > x for x, y in taken + got):
+            return None
+        got.append((round(a, 3), round(b, 3)))
+    return got if len(got) >= 2 and need <= sum(b - a for a, b in got) <= lmax else None
+
+
 def snap_game(clips, segments, duration, lmin, lmax, busy=()) -> list[dict]:
     """Моменты игры от ИИ: не короче lmin и не длиннее lmax, не внахлёст и без обрыва слов.
     Короткий момент добираем соседними секундами, не залезая в другие клипы и в busy (реклама, уже нарезанное)."""
     words, need, out = _speech(segments), min(lmin, duration), []
+    phrases, taken = _phrases(segments), []
     for c in sorted(clips, key=lambda c: -c.get("score", 0)):
+        if c.get("beats"):
+            got = _tries(c, phrases, taken + list(busy), duration, need, lmax)
+            if got:
+                taken += got
+                out.append({**c, "start": got[0][0], "end": got[-1][1], "beats": [(a, b, "setup") for a, b in got]})
+                continue
+            a, b, *_ = max(c["beats"], key=lambda x: x[1] - x[0])   # не сложилось — самый полный кусок отдельно
+            c = {k: v for k, v in c.items() if k != "beats"} | {"start": a, "end": b}
         s, e = max(0.0, c["start"]), min(duration, c["end"])
         if e - s < 1.0:
             continue
         was = e - s
-        for f in out:   # чуть зашёл на более сильный момент — подрезаем, сидит внутри — мимо
-            if f["start"] <= s < f["end"]:
-                s = f["end"]
-            if f["start"] < e <= f["end"]:
-                e = f["start"]
-        if e - s < was / 2 or any(s < f["end"] and e > f["start"] for f in out):
+        for fa, fb in taken:   # чуть зашёл на более сильный момент — подрезаем, сидит внутри — мимо
+            if fa <= s < fb:
+                s = fb
+            if fa < e <= fb:
+                e = fa
+        if e - s < was / 2 or any(s < fb and e > fa for fa, fb in taken):
             continue
-        walls = [(f["start"], f["end"]) for f in out] + list(busy)
+        walls = taken + list(busy)
         lo = max([b for a, b in walls if b <= s + 0.01], default=0.0)
         hi = min([a for a, b in walls if a >= e - 0.01], default=duration)
         if hi - lo < need - 0.01:
@@ -687,6 +777,8 @@ def snap_game(clips, segments, duration, lmin, lmax, busy=()) -> list[dict]:
             e2 = _off_word(e, words, False)
         if e2 - s2 < need - 0.01:   # сдвиг к паузе укоротил клип — длина важнее
             s2, e2 = s, e
+        s2, e2 = _to_phrases(s2, e2, phrases, lo, hi, need, lmax)
+        taken.append((s2, e2))
         out.append({**c, "start": round(s2, 3), "end": round(e2, 3)})
     return out
 

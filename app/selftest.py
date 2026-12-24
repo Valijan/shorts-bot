@@ -88,7 +88,7 @@ def run(settings: dict, progress=lambda s: None, ai_text: bool = True) -> tuple[
     def type_switch():
         st = {**settings, **pipeline.TYPE_STYLE["mlbb"], "camp_id": "x", "camp_label": "TWITCH: someone"}
         e = pipeline._with_detected(st, {"content": "movie"})
-        bad = {k: e.get(k) for k, v in (("mode", "game"), ("sub_words", "1"), ("title", "hook"), ("director", "on"))
+        bad = {k: e.get(k) for k, v in (("mode", "game"), ("sub_words", "auto"), ("title", "hook"), ("director", "on"))
                if e.get(k) == v}
         if e.get("content") != "movie" or bad or e.get("camp_id"):
             raise RuntimeError(f"фильм остаётся с игровым оформлением/кампанией: {bad or e.get('camp_id')}")

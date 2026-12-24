@@ -305,7 +305,14 @@ def plan(clip: Path, duration: float, src_w: int, src_h: int, content: str = "ml
 
     # раскладка
     bar_h = BAR_H if (cam and bar) else 0
-    crop_h = src_h // 2 * 2
+    crop_h, top = src_h // 2 * 2, 0
+    med = getattr(analyze, "median", None)
+    if not cam and med is not None:   # чёрные полосы трансляции с рекламой в кадр не берём
+        from . import editor
+        _, y0, _, y1 = editor.active(med)
+        k = src_h / med.shape[0]
+        top = int(np.ceil(y0 * k)) // 2 * 2
+        crop_h = (int(y1 * k) - top) // 2 * 2
     if cam:
         out_h = GAME_H_STREAM
         game_y = GAP
@@ -369,7 +376,7 @@ def plan(clip: Path, duration: float, src_w: int, src_h: int, content: str = "ml
         except Exception:
             pass
     layout = {"layout": "stream" if cam else "follow", "shots": shots, "crop_w": crop_w, "react": sorted(react),
-              "crop_h": crop_h, "out_h": out_h, "ai": bool(ai), "bar_h": bar_h, "game_y": game_y,
+              "crop_h": crop_h, "crop_y": top, "out_h": out_h, "ai": bool(ai), "bar_h": bar_h, "game_y": game_y,
               "cam_h": cam_h if cam else 0, "cam_refined": refined}
     if cam:
         x, y, w, h = cam
@@ -422,7 +429,8 @@ def render(clip: Path, out: Path, ass_name: str, lay: dict, src_w: int, src_h: i
         parts.append(f"[0:v]delogo=x={dx}:y={dy}:w={dw}:h={dh}" + (f",split={k}{outs}" if k > 1 else "[s0]"))
     elif band:
         outs = "".join(f"[s{i}]" for i in range(k))
-        parts.append(f"[0:v]split={k}{outs}")
+        parts.append(f"[0:v]crop=w=iw:h={ch}:x=0:y={lay.get('crop_y', 0)},split={k}{outs}")
+        src_h = ch
     for i, sh in enumerate(lay["shots"]):
         src = f"[s{i}]" if (stream or band) else "[0:v]"
         trim = f"{src}trim=start={sh['s']:.3f}:end={sh['e']:.3f},setpts=PTS-STARTPTS"

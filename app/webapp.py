@@ -93,10 +93,11 @@ def make_app(bot, token: str) -> web.Application:
         return web.Response(status=204)
 
     async def cards_get(req):
-        who(req)
+        uid = who(req)
+
         def read():
             todo = cards.pending()
-            return {"left": len(todo), "clips": [_links(cards.info(c, m), True) for c, m in todo[:60]]}
+            return {"asks": ui.B.asks_open(uid), "left": len(todo), "clips": [_links(cards.info(c, m), True) for c, m in todo[:60]]}
         return web.json_response(await asyncio.to_thread(read))   # читает файлы всей очереди
 
     async def plan_get(req):
@@ -132,6 +133,18 @@ def make_app(bot, token: str) -> web.Application:
             return web.json_response({"error": str(e)}, status=409)
         return web.json_response({"ok": True, "hold": cards.HOLD_S})
 
+    async def answer(req):   # «Чей это стрим?» и «Резать без ИИ»
+        uid = who(req)
+        try:
+            d = await req.json()
+            key, arg = str(d["id"]), str(d["arg"])
+        except (ValueError, KeyError, TypeError):
+            raise web.HTTPBadRequest() from None
+        if not any(a["id"] == key and arg in [o[0] for o in a["opts"]] for a in ui.B.asks_open(uid)) \
+                or not await ui.B.ask_answer(bot, key, arg):
+            return web.json_response({"error": "Это видео уже в работе"}, status=409)
+        return web.json_response({"ok": True})
+
     async def file(req):
         name = req.match_info["name"]
         cid, _, ext = name.rpartition(".")
@@ -148,7 +161,8 @@ def make_app(bot, token: str) -> web.Application:
 
     app = web.Application(middlewares=[guard], client_max_size=4096)
     app.add_routes([web.get("/", page), web.get("/ping", ping), web.get("/api/cards", cards_get),
-                    web.get("/api/plan", plan_get), web.post("/api/act", act), web.get("/f/{name}", file)])
+                    web.get("/api/plan", plan_get), web.post("/api/act", act),
+                    web.post("/api/answer", answer), web.get("/f/{name}", file)])
     return app
 
 
