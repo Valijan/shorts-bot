@@ -212,7 +212,7 @@ def build(days: int = 7, game: str = "", progress=None) -> dict:
     period = f"{(now - timedelta(days=days)).strftime('%d.%m')}–{now.strftime('%d.%m')}"
     title = f"Лучшие моменты {GAME_NAMES.get(g, 'стримов')} за {days} дн. ({period})"[:100]
     desc = (f"Лучшие моменты со стримов за {days} дн. — {len(picked)} шт.\n\n" + "\n".join(chapters) +
-            f"\n\n{GAME_TAGS.get(g, '')} #нарезка #лучшиемоменты\nTG: @qwertyu_zxc").strip()
+            f"\n\n{GAME_TAGS.get(g, '')} #нарезка #лучшиемоменты\nTG: {cfg.TG_NICK}").strip()
     return {"path": out, "dur": t, "count": len(picked), "title": title, "desc": desc[:4900],
             "adult": any(i["adult"] for i in picked), "ids": [i["id"] for i in picked]}
 

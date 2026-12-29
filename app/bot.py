@@ -2797,6 +2797,15 @@ def _migrate_game_subs():
     store.write_json(SETTINGS_FILE, data)
 
 
+def _migrate_tg_nick():
+    """Клипы, подготовленные с опечаткой в контакте, ещё не вышли — исправляем описание до выкладки."""
+    for f in OUTBOX.glob("*.json"):
+        meta = store.read_json(f, None)
+        if isinstance(meta, dict) and "@qwertyu_zxc" in (meta.get("desc") or ""):
+            meta["desc"] = meta["desc"].replace("@qwertyu_zxc", cfg.TG_NICK)
+            store.write_json(f, meta, ensure_ascii=False)
+
+
 KINO_PREFIX = re.compile(r"^\s*(kino|кино)\b[\s:—-]*", re.I)
 
 
@@ -3536,7 +3545,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
     base = base.replace("*", "").strip()
     title = f"{base} #shorts"[:100]
     tags = YT_TAGS.get(content) or YT_TAGS[chan]
-    desc = f"{base}\n\n{tags}\nTG: @qwertyu_zxc"
+    desc = f"{base}\n\n{tags}\nTG: {cfg.TG_NICK}"
     lost = False
     if cfg.LLM_ON and st is not None:
         # тот же текст, что ИИ написал для подписи: шаблон названия («Крючок | Фильм #movies»),
@@ -3550,7 +3559,7 @@ def yt_prepare(r: dict, A: dict, st: dict | None = None) -> dict | None:
             ptags = p["tags"]
             if content in pipeline.GAMES:   # теги стримера — первыми, всего не больше 5
                 ptags = ai.fit_tags(ptags, pipeline._with_detected(st, A).get("camp_tags", ""))
-            desc = f"{body}\n\n{ptags}\nTG: @qwertyu_zxc".strip()
+            desc = f"{body}\n\n{ptags}\nTG: {cfg.TG_NICK}".strip()
         except Exception as e:
             log.warning("yt text: %s", e)
             lost = True
@@ -5879,6 +5888,10 @@ async def main():
     bot = Bot(cfg.BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode="HTML"))
     bot.session.middleware(RetryRequests())
     clean_leftovers()
+    try:   # до запуска выкладки
+        _migrate_tg_nick()
+    except Exception:
+        log.exception("контакт в описаниях")
     if SUPERVISED:   # на ПК: сторож перезапустит бота, если тот намертво зависнет
         beat = cfg.DATA_DIR / "heartbeat"
         beat.touch()

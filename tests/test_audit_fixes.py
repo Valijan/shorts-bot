@@ -219,3 +219,13 @@ def test_untouched_clips_are_not_counted_as_fixed(monkeypatch, tmp_path):
     rows = [json.loads(x) for x in ui.PUBLOG.read_text(encoding="utf-8").splitlines()]
     assert [x["camp"] for x in rows] == ["camp", "camp"]   # привязка к стримеру остаётся у обоих
     assert ui._fixed_today() == 1 and ui._published_today() == 0
+
+
+def test_old_contact_is_fixed_in_waiting_clips(tmp_path):
+    B.OUTBOX.mkdir()
+    old = {"title": "т", "desc": "текст\n\n#a\nTG: @qwertyu_zxc", "approved": True}
+    (B.OUTBOX / "a.json").write_text(json.dumps(old), encoding="utf-8")
+    (B.OUTBOX / "b.json").write_text(json.dumps({"title": "без описания", "desc": None}), encoding="utf-8")
+    B._migrate_tg_nick()
+    assert B.store.read_json(B.OUTBOX / "a.json") == {**old, "desc": "текст\n\n#a\nTG: @qwerty_zxc"}
+    assert B.store.read_json(B.OUTBOX / "b.json")["desc"] is None

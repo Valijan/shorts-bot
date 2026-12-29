@@ -76,6 +76,7 @@ LIVE_BACKFILL = os.getenv("LIVE_BACKFILL", "1") == "1"  # Twitch: разбира
 LIVE_BACKFILL_MAX = _int("LIVE_BACKFILL_MAX", 30)       # максимум клипов из уже прошедшей части эфира
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+TG_NICK = "@qwerty_zxc"   # контакт владельца в описаниях роликов
 TZ_OFFSET = _float("TZ_OFFSET", 5)          # часовой пояс для табло (Ташкент UTC+5)
 LIVE_DASH_EVERY = _int("LIVE_DASH_EVERY", 15)  # как часто обновлять табло живого режима, с
 FONTS_DIR = os.getenv("FONTS_DIR", "")      # своя папка со шрифтами субтитров (Windows: шрифты рядом с ботом)
