@@ -58,6 +58,9 @@ SESSIONS: dict[str, dict] = {}
 JOBS_FILE = cfg.DATA_DIR / "jobs.json"
 JOB_KEYS = ("type", "src", "url", "file_id", "label", "over", "chat_id", "uid", "status_id", "lowq_ok",
             "qid", "sent", "added", "resumed", "last_sent", "file_name", "_replaced", "sent_len", "sent_spans", "film_risk", "film_probe")
+# клип эфира, ночного разбора или перерезка: его кусок видео лежит в workdir и второй раз сам не скачается
+LIVE_KEYS = ("type", "src", "workdir", "chat_id", "uid", "status_id", "channel", "label", "live_key", "mood", "span",
+             "swap", "old", "camp", "add", "resumed")
 
 
 RESTORING: list[dict] = []   # подняты из файла, но в очередь ещё не встали: второй перезапуск их не теряет
@@ -66,12 +69,13 @@ PLANNED = {"exit": False}   # перезапуск по команде влад�
 
 def jobs_sync():
     run = STATE.get("job")
-    jobs = ([run] if run and run.get("type") == "new" else []) + \
-           [j for j in list(queue._queue) if j.get("type") == "new"] + list(RESTORING)
-    data = [{k: j[k] for k in JOB_KEYS if k in j} | {"running": j is run and not PLANNED["exit"]} for j in jobs]
+    jobs = [j for j in [*([run] if run else []), *list(queue._queue)]
+            if j.get("type") in ("new", "live") and not j.get("ready")] + list(RESTORING)
+    data = [{k: j[k] for k in (LIVE_KEYS if j["type"] == "live" else JOB_KEYS) if k in j}
+            | {"running": j is run and not PLANNED["exit"]} for j in jobs]
     try:
         tmp = JOBS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
         tmp.replace(JOBS_FILE)
     except OSError as e:
         log.warning("jobs.json: %s", e)
@@ -82,6 +86,11 @@ def jobs_load() -> list[dict]:
         return json.loads(JOBS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
+
+
+def saved_workdirs() -> set[str]:
+    """Папки клипов эфира, которые ждут в сохранённой очереди: при уборке их не трогаем."""
+    return {str(Path(j["workdir"]).resolve()) for j in [*jobs_load(), *RESTORING] if j.get("workdir")}
 
 
 # ---------- Настройки ----------
@@ -1438,12 +1447,13 @@ async def do_update(m: Message):
             while ui.PUBLISHING["cid"] and time.time() - t0 < 600:
                 await asyncio.sleep(2)
         for k in list(LIVE):
-            stop_live(k)
+            stop_live(k, keep=True)
         await asyncio.sleep(1)
     finally:   # выкладка уже остановлена — перезапуститься надо при любом сбое
         try:
             PLANNED["exit"] = True
             jobs_sync()
+            night_planned()
         finally:
             tunnel.kill_old()
             os._exit(0)
@@ -1607,11 +1617,37 @@ async def set_ai_key(m: Message, key: str):
 CAMPFIX: dict[int, dict] = {}
 CAMPFIX_PAGE = 8          # роликов на странице (у Telegram лимит ~100 кнопок на сообщение)
 CAMPFIX_DAYS = 60         # сколько дней журнала публикаций смотрим
-_MOVIE_T = re.compile(r"(?i)часть \d|\| фильм|#фильм|#кино")
+_MOVIE_T = re.compile(r"(?i)\| фильм|#фильм|#кино|#сериал")
+
+
+def _is_film(title: str, rec: dict | None = None) -> bool:
+    """Ролик фильма, а не игры. rec — запись журнала. «Часть 2» бывает у обоих: старые ролики фильмов узнаём
+    по тому, что из хэштегов у них только #shorts, а в журнале нет ни канала, ни стримера."""
+    rec, title = rec or {}, title or ""
+    if _MOVIE_T.search(title) or rec.get("chan") == "kino":
+        return True
+    if rec.get("chan") or rec.get("camp"):
+        return False
+    return bool(re.search(r"(?i)часть \d", title)) and not re.search(r"(?i)#(?!shorts\b)\w", title)
 
 
 def _tnorm(t: str) -> str:
-    return re.sub(r"\W+", "", re.sub(r"#\S+", "", t or "").lower())[:40]
+    """Название целиком: у частей одной истории первые слова одинаковые. 100 — предел названия на YouTube."""
+    from . import earn
+    return earn.title_key((t or "")[:100])
+
+
+def _extra_copies(vids: list[dict], infos: dict) -> set[str]:
+    """id лишних копий. Из роликов с одним названием оригинал — где больше просмотров, при равенстве — старший."""
+    groups: dict[str, list[dict]] = {}
+    for v in vids:   # канал отдаёт новые первыми
+        if v["dup"]:
+            groups.setdefault(_tnorm(v["title"]), []).append(v)
+
+    def rank(v):
+        views = (infos.get(v["id"]) or {}).get("views")
+        return views if views is not None else v["views"] or 0
+    return {v["id"] for g in groups.values() for best in [max(reversed(g), key=rank)] for v in g if v is not best}
 
 
 def _views_txt(v) -> str:
@@ -1647,20 +1683,27 @@ def _game_shorts(days: int = CAMPFIX_DAYS) -> tuple[list[dict], str]:
     by_title: dict[str, list[str]] = {}
     for x in chan:
         by_title.setdefault(_tnorm(x["title"]), []).append(x["id"])
-    items: dict[str, dict] = {x["id"]: {**x, "pub": 0.0} for x in chan if not _MOVIE_T.search(x["title"])}
     try:
         lines = (cfg.DATA_DIR / "publog.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError:
         lines = []
+    recs, known = [], {}   # known: id → канал и стример из журнала
     for ln in lines:
         try:
             x = json.loads(ln)
         except ValueError:
             continue
-        t = x.get("title", "")
-        if x.get("plat") != "yt" or not x.get("ok") or _MOVIE_T.search(t):
+        if x.get("plat") != "yt" or not x.get("ok"):
             continue
-        m = re.search(r"/shorts/([\w-]{6,})", x.get("url", ""))
+        m = re.search(r"/shorts/([\w-]{6,})", x.get("url") or "")
+        recs.append((x, m))
+        if m:
+            known.setdefault(m.group(1), {}).update({k: x[k] for k in ("chan", "camp") if x.get(k)})
+    items: dict[str, dict] = {x["id"]: {**x, "pub": 0.0} for x in chan if not _is_film(x["title"], known.get(x["id"]))}
+    for x, m in recs:
+        t = x.get("title", "")
+        if _is_film(t, known.get(m.group(1)) if m else x):
+            continue
         # старые записи хранили ссылку на канал вместо видео — берём ВСЕ копии с таким названием
         ids = [m.group(1)] if m else by_title.get(_tnorm(t), [])
         for vid in ids:
@@ -1828,6 +1871,7 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
         seen = await asyncio.to_thread(ai.nicks_on_videos, [v["id"] for v in blind], nicks, prog)
     by_pic = [v for v in blind if seen.get(v["id"], "").lower() == nick.lower()]
     cand = quick + found + by_pic
+    extra = _extra_copies(vids, infos)   # деньги платят за одну копию — отказ только у лишних
     ok, fix, old, manual, gone, hand = 0, [], [], [], 0, set()
     win = earn.window_days(camp)
     for v in cand:
@@ -1841,7 +1885,7 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
             closed = bool(v["pub"]) and (time.time() - v["pub"]) / 86400 > win
             (old if closed else fix).append(item)
             continue
-        chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["dup"])
+        chk = earn.check(i, cid, camps, own.get(v["id"]), dup=v["id"] in extra)
         hand.update(chk["hand"])
         item = {"id": v["id"], "title": i["title"] or v["title"], "pub": v["pub"] or i.get("ts") or 0,
                 "why": chk["fix"] + chk["manual"], "dup": v["dup"]}
@@ -1861,13 +1905,14 @@ async def _campfix_scan(uid: int, cid: str, prog=None) -> dict:
 
 def _campfix_write(cid: str, sel: list[dict], res: dict):
     """Исправленные ролики — в журнал публикаций (отчёт 📄 и заработок), окно оплаты — от выхода ролика."""
-    done = set(res["done"]) | set(res["skipped"])
+    done = set(res["done"]) | set(res["skipped"])   # skipped — теги и так верные: только привязка к стримеру
     with (cfg.DATA_DIR / "publog.jsonl").open("a", encoding="utf-8") as f:
         for x in sel:
             if x["id"] in done:
                 f.write(json.dumps({"ts": time.time(), "pub": x.get("pub") or None, "plat": "yt",
                                     "title": x["title"], "ok": True, "url": f"https://youtube.com/shorts/{x['id']}",
-                                    "camp": cid, "fixed": True}, ensure_ascii=False) + "\n")
+                                    "camp": cid, "fixed": True, "changed": x["id"] in res["done"]},
+                                   ensure_ascii=False) + "\n")
 
 
 async def _campfix_check(c: CallbackQuery, uid: int, cid: str):
@@ -2899,12 +2944,15 @@ async def mark_dropped(bot: Bot):
             pass
 
 
-def stop_live(key: str) -> str:
-    """Останавливает эфир полностью: запись, разбор начала, его клипы в очереди и текущий монтаж."""
+def stop_live(key: str, keep: bool = False) -> str:
+    """Останавливает эфир полностью: запись, разбор начала, его клипы в очереди и текущий монтаж.
+    keep — перед перезапуском: только запись, готовые куски остаются в очереди."""
     s = LIVE.pop(key, None)
     if not s:
         return ""
     s.stop()
+    if keep:
+        return s.label
     kept, dropped = [], 0
     while not queue.empty():
         j = queue.get_nowait()
@@ -3063,11 +3111,13 @@ async def _live_clip(bot: Bot, uid: int, chat: int, sess, path: Path, info: dict
     await queue.put({"type": "live", "src": src, "workdir": workdir, "chat_id": chat, "uid": uid,
                      "status_id": status.message_id, "channel": ch, "live_key": sess.key,
                      "mood": info.get("mood"), "span": info.get("span")})
+    jobs_sync()
 
 
 # ---------- Ночной режим: несколько стримеров по очереди ----------
 
 NIGHT: dict = {"run": None}
+NIGHT_STATE = cfg.DATA_DIR / "night_run.json"   # незаконченный разбор: после перезапуска продолжаем с того же момента
 NIGHT_HELP = (
     "🌙 <b>Ночной режим</b> — несколько стримеров Twitch по очереди.\n"
     "Бот берёт запись последнего (или идущего) эфира каждого стримера, находит по чату самые яркие "
@@ -3078,11 +3128,21 @@ NIGHT_HELP = (
     "<code>/night</code> — что сейчас происходит · <code>/night stop</code> — остановить")
 
 
+def night_forget():
+    """Разбор закончен или отменён. Не удаляем файл, а пишем пустой: вместо удалённого store поднял бы запасную копию."""
+    try:
+        if NIGHT_STATE.exists():
+            store.write_json(NIGHT_STATE, {})
+    except OSError as e:
+        log.warning("night_run.json: %s", e)
+
+
 def stop_night() -> str:
     run = NIGHT["run"]
     if not run or not run.is_alive():
         return ""
     run.stop()
+    night_forget()
     kept, dropped = [], 0
     while not queue.empty():
         j = queue.get_nowait()
@@ -3133,7 +3193,7 @@ async def night_cmd(m: Message, bot: Bot):
 
 
 async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int, why: str = "",
-                      vods: dict | None = None):
+                      vods: dict | None = None, taken: dict | None = None, paused: bool = False, tries: int = 0):
     """Разбор записей последних эфиров (стрим уже закончился) — по очереди, по per клипов на стримера.
     False — разбор уже идёт (проверка и запуск без await между ними: два разбора сразу не стартуют)."""
     run = NIGHT["run"]
@@ -3147,12 +3207,24 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
         except Exception as e:
             log.warning("night: клип %s не поставлен в очередь: %s", login, e)
 
+    was = sum(len(x) for x in (taken or {}).values())
+
+    def on_state(st):   # st — что осталось; None — разбор закончен
+        if st is None:
+            night_forget()
+            return
+        fresh = sum(len(x) for x in st["taken"].values()) > was   # новые клипы есть — это не «зависший» разбор
+        store.write_json(NIGHT_STATE, {**st, "chat": chat, "uid": uid, "tries": 0 if fresh else tries})
+
     def on_event(text):
         fire(bot.send_message(chat, text), loop)
 
     run = night.NightRun(logins, per, cfg.DATA_DIR / "night", on_clip, on_event,
                          lambda: queue._unfinished_tasks,   # в очереди + монтируется сейчас
-                         on_vod=vod_mark, vods=vods)                    # эту запись сами повторно не режем
+                         on_vod=vod_mark, vods=vods,                    # эту запись сами повторно не режем
+                         taken=taken, on_state=on_state)
+    if paused:
+        run.pause_ev.set()
     NIGHT["run"] = run
     run.start()
     await bot.send_message(chat, f"🌙 {why or 'Разбор прошедших стримов'}: {html.escape(', '.join(logins))} — "
@@ -3165,6 +3237,29 @@ async def start_night(bot: Bot, chat: int, uid: int, logins: list[str], per: int
         pass
     asyncio.create_task(_night_dash(bot, chat, run, dash.message_id))
     return True
+
+
+def night_planned():
+    """Перезапуск по команде владельца попыткой разбора не считаем."""
+    if st := store.read_json(NIGHT_STATE, None):
+        store.write_json(NIGHT_STATE, {**st, "tries": -1})
+
+
+async def night_resume(bot: Bot):
+    """Разбор, прерванный перезапуском: те же стримеры и записи, уже взятые моменты не повторяем."""
+    try:
+        st = store.read_json(NIGHT_STATE, None)
+        if not st:
+            return
+        tries = st.get("tries", 0) + 1
+        if tries > 3 or not st.get("logins") or cfg.ALLOWED_USERS and st["uid"] not in cfg.ALLOWED_USERS:
+            night_forget()
+            return
+        store.write_json(NIGHT_STATE, {**st, "tries": tries})
+        await start_night(bot, st["chat"], st["uid"], st["logins"], st["per"], "Продолжаю разбор после перезапуска",
+                          st.get("vods"), st.get("taken"), bool(st.get("paused")), tries)
+    except Exception:   # разбор не должен помешать боту запуститься
+        log.exception("night resume")
 
 
 VOD_DONE = cfg.DATA_DIR / "vod_done.json"
@@ -3345,6 +3440,7 @@ async def _night_clip(bot: Bot, uid: int, chat: int, login: str, path: Path, inf
                      "status_id": status.message_id, "channel": (f"YouTube {login[3:]}" if login.startswith("yt:")
                                                                else f"Twitch {login}"), "live_key": "night",
                      "mood": info.get("mood"), "span": info.get("span")})
+    jobs_sync()
 
 
 # ---------- Публикация на YouTube (через браузер на ПК) ----------
@@ -3694,6 +3790,7 @@ async def queue_piece(bot: Bot, chat: int, uid: int, cid: str, meta: dict, camp:
                      "status_id": status.message_id, "channel": cut.get("who", ""), "live_key": "recut",
                      "label": f"🔧 {ui._no_tags(meta.get('title') or 'клип')}"[:60], "mood": cut.get("mood"),
                      "span": meta["piece"][:2], "swap": cid, "old": meta, "camp": camp, "add": add})
+    jobs_sync()
     return True
 
 
@@ -4541,7 +4638,7 @@ def sweep_jobs(max_age: float = 3 * 3600):
     if not root.is_dir():
         return
     live = {str(Path(s["workdir"]).resolve()) for s in SESSIONS.values() if s.get("workdir")}
-    live |= set(ACTIVE_WORKDIRS)
+    live |= set(ACTIVE_WORKDIRS) | saved_workdirs()
     live |= {str(Path(j["workdir"]).resolve()) for j in [*queue._queue, STATE.get("job") or {}] if j.get("workdir")}
     for d in root.iterdir():
         try:
@@ -5041,7 +5138,8 @@ async def worker(bot: Bot):
             yt = None if guest_clip else await asyncio.to_thread(yt_prepare, r, A, st)
             if yt and job.get("swap"):
                 kept = swap_clip(job, yt["id"], r)
-                job["_replaced"] = True
+                job["_replaced"] = job["ready"] = True   # клип уже заменён — после перезапуска не повторяем
+                jobs_sync()
                 if not kept:
                     await bot.send_message(chat, "Пока я перерезал клип, старый вариант уже вышел. Второй ролик "
                                                  "того же момента не выкладываю.", disable_notification=True)
@@ -5107,6 +5205,9 @@ async def worker(bot: Bot):
                 await asyncio.to_thread(digest.archive, r, adult, camp or "", st.get("_uid") or 0)   # для подборки (/digest)
             if yt and not yt["block"] and yt["mode"] == "auto" and not job.get("swap"):   # без сообщения на каждый клип — расписание видно в 📋 Очередь
                 await ui.pub_enqueue(bot, yt["id"], chat, silent=True)
+            if job.get("type") == "live":   # клип отправлен и стоит в плане — после перезапуска его не режем
+                job["ready"] = True
+                jobs_sync()
 
         def on_clip_factory(st, A):
             def on_clip(r):
@@ -5423,6 +5524,21 @@ async def worker(bot: Bot):
             queue.task_done()
 
 
+def _own_piece(j: dict, running: bool):
+    """Пути клипа эфира после чтения из файла. Оборванному — новая папка: в старую ещё может дописывать прошлый ffmpeg."""
+    j["src"], j["workdir"] = Path(j["src"]), Path(j["workdir"])
+    if not running:
+        return
+    d = cfg.DATA_DIR / "jobs" / uuid.uuid4().hex[:10]
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy(j["src"], d / j["src"].name)
+        j["src"], j["workdir"] = d / j["src"].name, d
+    except OSError as e:
+        shutil.rmtree(d, ignore_errors=True)
+        log.warning("клип эфира: режу в прежней папке (%s)", e)
+
+
 async def restore_jobs(bot: Bot):
     """Поднять очередь видео, прерванную перезапуском (/update, падение, выключение ПК)."""
     jobs = jobs_load()
@@ -5431,17 +5547,23 @@ async def restore_jobs(bot: Bot):
     by_chat: dict[int, list[str]] = {}
     keep = []
     for j in jobs:
-        uid = j.get("uid")
+        uid, running = j.get("uid"), j.get("running")
         if uid and cfg.ALLOWED_USERS and uid not in cfg.ALLOWED_USERS and uid not in GUESTS:
             continue   # доступ убрали из .env — его видео больше не режем
+        if j.get("type") == "live" and not Path(j.get("src") or "").is_file():
+            by_chat.setdefault(j["chat_id"], []).append(
+                f"⛔ {html.escape(j.get('channel') or 'клип')} — убрал: кусок видео не сохранился")
+            continue
         if j.pop("running", False):   # на нём бот и оборвался
             done = len(j.get("sent", []))   # был прогресс (новые клипы) — это не «зависшее» видео, счёт заново
             j["resumed"] = 1 if done > j.get("last_sent", -1) else j.get("resumed", 0) + 1
             j["last_sent"] = done
-        label = html.escape(j.get("label", "видео"))
+        label = html.escape(j.get("label") or j.get("channel") or "видео")
         if j.get("resumed", 0) > 3:   # видео трижды роняло бота — не крутим по кругу
             by_chat.setdefault(j["chat_id"], []).append(f"⛔ {label} — убрал: 3 раза обрывалось на нём")
             continue
+        if j.get("type") == "live":
+            await asyncio.to_thread(_own_piece, j, running)
         keep.append(j)
     RESTORING[:] = keep
     for chat, lines in by_chat.items():
@@ -5450,6 +5572,10 @@ async def restore_jobs(bot: Bot):
         except Exception:
             pass
     for j in keep:   # у каждого видео — своё сообщение с ходом работы
+        if j.get("type") == "live":   # у клипа эфира оно уже есть: «Монтирую клип…»
+            queue.put_nowait(j)
+            RESTORING.remove(j)
+            continue
         try:
             done = len(j.get("sent", []))
             m = await bot.send_message(j["chat_id"], f"♻️ {html.escape(j.get('label', 'видео'))} — снова в очереди"
@@ -5715,11 +5841,15 @@ async def heartbeat(beat: Path, bot: Bot):
 
 
 def clean_leftovers():
-    """После перезапуска старые задания никто не доделает — убираем их, чтобы не копились на диске."""
+    """После перезапуска старые задания никто не доделает — убираем их, чтобы не копились на диске.
+    Клипы эфира из сохранённой очереди остаются: их доделаем."""
+    keep = saved_workdirs()
     for sub in ("jobs", "night", "live"):
         d = cfg.DATA_DIR / sub
         if d.exists():
             for x in d.iterdir():
+                if str(x.resolve()) in keep:
+                    continue
                 shutil.rmtree(x, ignore_errors=True) if x.is_dir() else x.unlink(missing_ok=True)
     pieces.sweep(OUTBOX)
 
@@ -5770,6 +5900,7 @@ async def main():
     asyncio.create_task(yt_worker(bot))
     await asyncio.to_thread(sweep_jobs, 0)   # после перезапуска сессий нет — все старые папки задач мусор
     await restore_jobs(bot)
+    await night_resume(bot)
     await ui.resume_publishing(bot)
     asyncio.create_task(auto_selftest(bot))
     asyncio.create_task(ask_loop(bot))

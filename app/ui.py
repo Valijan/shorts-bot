@@ -143,7 +143,7 @@ def day_sent(chan: str) -> int:
                 break
         except (ValueError, KeyError, TypeError):
             continue
-        if x["ts"] >= start and x.get("plat") == "yt" and pub_chan(x) == chan:
+        if x["ts"] >= start and x.get("plat") == "yt" and not x.get("fixed") and pub_chan(x) == chan:
             if x.get("ok"):
                 n += 1
                 sure.add(x.get("title"))
@@ -1485,6 +1485,8 @@ def daily_summary() -> str:
     """Сводка дня: сколько вышло, что в очереди, какие площадки выключены. Деньги — в 💵 Деньги."""
     q = _q()
     lines = ["📊 <b>Итог дня</b>", f"✅ Вышло на YouTube сегодня: {_published_today()}"]
+    if n := _fixed_today():
+        lines.append(f"🏷 Исправлены теги: {n}")
     lines += [_chan_line(ch, q) for ch in ("game", "kino")]
     exp = store.read_json(EXPIRED, {}) or {}
     if exp.get("day") == now_local().strftime("%Y-%m-%d") and exp.get("n"):
@@ -1495,16 +1497,17 @@ def daily_summary() -> str:
     try:
         last = store.read_json(EARN_LAST, {}) or {}
         if last.get("total"):
-            lines.append(f"💵 Заработок по последнему расчёту: {last['total']}")
+            day = datetime.fromtimestamp(last["ts"], now_local().tzinfo).strftime("%d.%m")
+            lines.append(f"💵 Заработок: {int(last['total']):,} ₽".replace(",", " ") + f" (посчитано {day})")
     except Exception:
         pass
     return "\n".join(lines)
 
 
-def _published_today() -> int:
-    """Сколько роликов вышло сегодня (по местному времени) — для сводки."""
+def _yt_today() -> list[dict]:
+    """Удачные записи журнала по YouTube за сегодня (по местному времени): и выходы, и правки тегов."""
     start = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    n = 0
+    out = []
     try:
         with PUBLOG.open(encoding="utf-8") as f:
             for ln in f:
@@ -1512,10 +1515,21 @@ def _published_today() -> int:
                     x = json.loads(ln)
                 except ValueError:
                     continue
-                n += bool(x.get("ok") and x.get("plat") == "yt" and x.get("ts", 0) >= start)
+                if x.get("ok") and x.get("plat") == "yt" and x.get("ts", 0) >= start:
+                    out.append(x)
     except OSError:
         pass
-    return n
+    return out
+
+
+def _published_today() -> int:
+    """Сколько роликов вышло сегодня. Правка тегов старого ролика (/campfix, fixed) — не выход."""
+    return sum(1 for x in _yt_today() if not x.get("fixed"))
+
+
+def _fixed_today() -> int:
+    """У скольких роликов сегодня исправлены теги; один ролик — один раз. changed=False — теги и так были верные."""
+    return len({x.get("url") for x in _yt_today() if x.get("fixed") and x.get("changed", True)})
 
 
 def _next_wave() -> str:
@@ -1954,9 +1968,11 @@ def stats_view_sync():
     if PUBLOG.exists():
         for ln in PUBLOG.read_text(encoding="utf-8").splitlines():
             try:
-                pubs.append(json.loads(ln))
-            except Exception:
-                pass
+                x = json.loads(ln)
+            except ValueError:
+                continue
+            if not x.get("fixed"):   # правка тегов (/campfix) — не публикация
+                pubs.append(x)
     lines = []
     for p, n in PLAT_NAMES.items():
         d = sum(1 for x in pubs if x["plat"] == p and x["ok"] and now - x["ts"] < 86400)
