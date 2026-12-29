@@ -26,7 +26,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, Message)
 
 from . import ai, chatmood, digest, disk, fx, guest, live, night, pieces, pipeline, safety, srccache, ytupload, ytvod, outro
-from . import panel, season, testrun
+from . import panel, pcapps, season, testrun
 from . import rights
 from . import config as cfg
 from . import store
@@ -671,13 +671,15 @@ HELP = (
     "/igclean — ролики Instagram без просмотров (/igclean game — игровой) · /igauto — чистка раз в сутки\n"
     "/campaigns — 💰 кампании блогеров · /addcampaign — добавить\n"
     "/music — фоновая музыка · /queue — очередь · /limits — лимит загрузок YouTube · /cancel — отмена\n"
-    "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID"
+    "/stop — остановить всю работу · /update — обновить бота · /log — лог · /id — твой ID\n"
+    "/anydesk — запустить AnyDesk и Claude на ПК"
 )
 
 
 MENU_COMMANDS = [   # в меню «/» — только главное; остальные команды работают, но не мешают
     ("menu", "🏠 Сводка и кнопки внизу"), ("queue", "📋 Очередь и выкладка"), ("money", "💵 Деньги и стримеры"),
     ("more", "⚙️ Ещё: автопилот, настройки, проверки"), ("stop", "🛑 Остановить"), ("update", "🔄 Обновить бота"),
+    ("anydesk", "🖥 Запустить AnyDesk на ПК"),
 ]
 
 
@@ -1445,6 +1447,12 @@ async def do_update(m: Message):
         finally:
             tunnel.kill_old()
             os._exit(0)
+
+
+@router.message(Command("anydesk"))
+async def anydesk_cmd(m: Message):
+    await m.answer("🖥 Запускаю AnyDesk и Claude на ПК…")
+    await m.answer(pcapps.report(await asyncio.to_thread(pcapps.launch)))
 
 
 @router.message(Command("log"))
