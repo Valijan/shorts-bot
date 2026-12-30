@@ -662,6 +662,8 @@ HELP = (
     "с каждого часа (<code>сезон 5</code> — до 5 с часа)\n"
     "• <code>1:20-2:05</code> — вырезать именно этот кусок (можно несколько через запятую)\n"
     "• <code>топ</code> — один шортс «Топ-5 моментов»\n"
+    "• просьбу обычными словами: <code>только драки, без разговоров</code> — покажу план сцен и начну после твоего "
+    "«Монтировать» (добавь слово <code>сразу</code> — смонтирую без вопроса)\n"
     "• <code>тест</code> — 🧪 проба: один готовый клип с замерами, никуда не выкладывается (или /test)\n\n"
     "🔴 <code>/live канал</code> — резать эфир Twitch или YouTube прямо во время стрима по всплескам чата\n"
     "🌙 <code>/night ник1 ник2 ник3</code> — на ночь: записи эфиров нескольких стримеров по очереди\n"
@@ -4086,6 +4088,44 @@ def _sec(tc: str) -> float:
     return parts[0] * 60 + parts[1] if len(parts) == 2 else parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
+ASK_RE = re.compile(r"\b(только|без|не|нужн\w*|надо|хочу|возьми|бери|убери|нарежь|вырежи|сделай|найди|выбери|покажи|"
+                    r"про|где|когда|побольше|поменьше|больше|меньше|экшен\w*|экшн\w*|драк\w*|смешн\w*|сцен\w*)\b", re.I)
+NOTE_RE = re.compile(r"\b(фильм\w*|кино|сериал\w*|movie|film|mlbb|млбб|pubg|пабг|пубг|клип\w*|топ|top|тест\w*|test|"
+                     r"сезон\w*|сери[яию]|част[ьи])\b", re.I)
+
+
+def owner_ask(text: str) -> str:
+    """Просьба обычными словами рядом со ссылкой: «только драки, без разговоров». Короткие пометки
+    («фильм 3», «mlbb 2 клипа») — не просьба, их понимает parse_overrides."""
+    t = re.sub(r"\s+", " ", re.sub(r"(?<!\S)/\w+", " ", RANGE_RE.sub(" ", URL_RE.sub(" ", text or "")))).strip(" .,:;-—")
+    words = len(re.findall(r"[^\W\d_]{2,}", NOTE_RE.sub(" ", t)))
+    return t[:600] if words >= 5 or words >= 2 and ASK_RE.search(t) else ""
+
+
+def with_ask(over: dict, text: str) -> dict:
+    """Просьба владельца → в настройки видео. План сначала показываю; «сразу» в тексте — монтирую без вопроса."""
+    ask = "" if over.get("ranges") else owner_ask(text)
+    if not ask:
+        return over
+    over = {**over, "ask": ask}
+    if not over.get("test") and not over.get("per_hour") and not re.search(r"\bсразу\b", ask.lower()):
+        over["confirm"] = "on"
+    return over
+
+
+def plan_text(clips: list[dict]) -> str:
+    """План словами: что за фильм, какие сцены и почему."""
+    film = next((c["film_ai"] for c in clips if c.get("film_ai")), "")
+    rows = []
+    for i, c in enumerate(clips, 1):
+        why = f"\n<i>{html.escape(c['why'])}</i>" if c.get("why") else ""
+        row = f"<b>{i}.</b> {fmt(c['start'])}–{fmt(c['end'])} {html.escape(c.get('title') or '')}{why}"
+        if sum(map(len, rows)) + len(row) > 3300:
+            break
+        rows.append(row)
+    return (f"🎬 Похоже, это «{html.escape(film)}»\n\n" if film else "") + "\n".join(rows)
+
+
 def parse_overrides(text: str) -> dict:
     """«mlbb 2 https://…», «1:20-2:05», «топ» → настройки только для этого видео."""
     over = {}
@@ -4128,6 +4168,8 @@ def describe_over(over: dict) -> str:
     if not over:
         return ""
     bits = []
+    if over.get("ask"):
+        bits.append(f"«{html.escape(over['ask'][:200])}»")
     if "content" in over:
         bits.append(_label("content", over["content"]))
     if over.get("pick") == "top":
@@ -4246,7 +4288,7 @@ async def on_file(m: Message):
         mb = DOWNLOAD_LIMIT // 1024 // 1024
         return await m.answer(f"Файл больше {mb} МБ — Telegram не даст боту его скачать. "
                               "Скачай видео в 480p/720p или обрежь до нужного куска и пришли снова.")
-    over = parse_overrides(m.caption or "")
+    over = with_ask(parse_overrides(m.caption or ""), m.caption or "")
     tp = testrun.take(m.from_user.id)   # перед файлом была /test — это проба
     if tp:
         over = {**tp, **over}
@@ -4314,7 +4356,7 @@ async def on_link(m: Message, bot: Bot):
     src = live.parse_source(url)
     live_msg = "🔴 Это прямой эфир — его резать нельзя. Пришли ссылку на готовое видео или файл." if guest_user \
         else "🔴 Это прямой эфир — включаю живой режим (не жду, пока стрим закончится)."
-    over = parse_overrides(m.text)
+    over = with_ask(parse_overrides(m.text), m.text)
     tp = testrun.take(uid)   # перед ссылкой была /test — это проба
     if tp:
         over = {**tp, **over}
@@ -5330,8 +5372,10 @@ async def worker(bot: Bot):
                 if st.get("confirm") == "on" and not st.get("ranges"):
                     s["clips"], s["sel"] = clips, set(range(len(clips)))
                     await _send_previews(bot, chat, src, clips, workdir)
-                    await set_status(f"👀 Нашёл {len(clips)} моментов. Отметь нужные и жми «Монтировать».",
+                    await set_status(f"👀 Нашёл {len(clips)} моментов. Отметь нужные и жми «Монтировать».\n\n"
+                                     + plan_text(clips),
                                      force=True, kb=pick_kb(sid))
+                    STATE["stage"] = f"👀 Жду твоего выбора: {len(clips)} моментов"
                     continue
                 await _do_render(s, sid, clips, progress, on_clip_factory, set_status, cancelled)
             elif job["type"] == "live":

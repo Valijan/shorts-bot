@@ -786,9 +786,12 @@ def choose(A: dict, st: dict, n: int, used=(), lengths=None, prev=()) -> list[di
         try:
             signals = ai.signals_text(A["score"], A["events"]) if content != "auto" else ""
             extra = season.hero_text(A["hero_t"]) if hero else ""
+            about = A.get("src_title") or film_name(A) or st.get("film") or st.get("_src_file") or ""
+            if tip := ai.ask_text(st.get("ask", ""), about if content == "movie" or st.get("ask") else ""):
+                extra = f"{extra}\n{tip}".strip()
             parts = content == "movie" and _can_part(st)
             clips = ai.pick_llm(segments, want, lmin, lmax, title_lang, content, signals, extra,
-                                **({"parts": True} if parts else {}))
+                                **({"parts": True} if parts else {}), **({} if st.get("_guest") else {"sub": True}))
             if content == "movie":
                 clips = [_whole_scene(c, segments, lmax, parts, min(lmin, ai.SCENE_LOW)) for c in clips]
             if game:

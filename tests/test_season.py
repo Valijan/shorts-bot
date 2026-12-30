@@ -85,7 +85,7 @@ def test_choose_resume_and_neighbours(monkeypatch):
 def test_hero_filter_in_choose(monkeypatch):
     seen, st = {}, {"content": "movie", "_rights": "clean"}
 
-    def llm(segs, n, lmin, lmax, lang, content, signals, extra="", parts=False):
+    def llm(segs, n, lmin, lmax, lang, content, signals, extra="", parts=False, sub=False):
         seen["extra"] = extra
         return [{"start": 100.0, "end": 200.0, "title": "", "score": 9, "type": "best"},
                 {"start": 600.0, "end": 700.0, "title": "", "score": 5, "type": "best"}]

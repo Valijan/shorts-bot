@@ -32,6 +32,9 @@ CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")   # «умная»
 CLAUDE_MODEL_FAST = os.getenv("CLAUDE_MODEL_FAST", "claude-haiku-5-5")
 # вместо Claude можно ключ Gemini (Google AI Studio, есть бесплатный уровень); если заданы оба — берём Claude
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# выбор моментов — через Claude Code на этом ПК, по подписке владельца (вход: claude → /login); off — выключить
+CLAUDE_SUB = os.getenv("CLAUDE_SUB", "on").strip().lower() not in ("off", "0", "no", "")
+CLAUDE_SUB_MODEL = os.getenv("CLAUDE_SUB_MODEL", "sonnet")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")   # пусто — бот сам выберет свежую модель Flash
 LLM_ON = bool(ANTHROPIC_API_KEY or GEMINI_API_KEY)
 
