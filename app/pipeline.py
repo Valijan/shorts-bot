@@ -144,7 +144,8 @@ def movie_parts(clips, A, st):
             items = [{"title": ps[0].get("scene_title") or ps[0].get("title", ""),
                       "parts": [" ".join(w for _, _, w in _words_in(A["segments"], p["start"], p["end"]))[:900]
                                 for p in ps]} for ps in scenes]
-            meta = ai.movie_parts_meta(items, title_lang)
+            with ai.spare_sub(not st.get("_guest")):
+                meta = ai.movie_parts_meta(items, title_lang)
         except Exception as e:
             log.warning("movie parts meta failed: %s", e)
     for i, ps in enumerate(scenes):
@@ -1001,11 +1002,13 @@ def _render(src: Path, workdir: Path, st: dict, A: dict, clips: list[dict], prog
             progress(f"✍️ ИИ правит субтитры {i}/{len(clips)}…")
             kind = {"mlbb": "стрим Mobile Legends", "pubg": "стрим PUBG Mobile", "movie": "сцена из фильма",
                     "game": f"стрим {A.get('game') or 'игры'}"}
-            seg_in = ai.fix_subs(seg_in, lang or "ru", kind.get(st.get("content"), "") +
-                                 (f", видео: {A['src_title'][:80]}" if A.get("src_title") else ""))
+            with ai.spare_sub(not st.get("_guest")):
+                seg_in = ai.fix_subs(seg_in, lang or "ru", kind.get(st.get("content"), "") +
+                                     (f", видео: {A['src_title'][:80]}" if A.get("src_title") else ""))
         elif sub_lang != "orig" and sub_lang != lang and seg_in and use_llm:
             try:
-                seg_in = ai.translate(seg_in, sub_lang)
+                with ai.spare_sub(not st.get("_guest")):
+                    seg_in = ai.translate(seg_in, sub_lang)
                 word_level = False
             except Exception as e:
                 log.warning("translate failed: %s", e)

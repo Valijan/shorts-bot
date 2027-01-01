@@ -4863,8 +4863,9 @@ def pub_text(r: dict, st: dict, segments, lang) -> dict:
         lang = st.get("subs") if st.get("subs") in ai.LANG_NAMES else (lang if lang in ai.LANG_NAMES else "ru")
         game = r.get("content") in pipeline.GAMES   # кампания стримера — только для игровых клипов
         ai.down(reset=True)
-        PUBTEXT[key] = ai.publish_text(r, segments, r.get("content", "auto"), lang,
-                                       st.get("camp_tags", "") if game else "")
+        with ai.spare_sub(not st.get("_guest")):
+            PUBTEXT[key] = ai.publish_text(r, segments, r.get("content", "auto"), lang,
+                                           st.get("camp_tags", "") if game else "")
         if cfg.LLM_ON and ai.down():   # название и описание — заглушки: просим проверить
             PUBTEXT[key] = {**PUBTEXT[key], "lost": True}
     return PUBTEXT[key]

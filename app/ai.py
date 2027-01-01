@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -149,6 +150,9 @@ def _anthropic(blocks, max_tokens: int, model: str = "") -> str:
 SUB_TIMEOUT = 600          # с: ответ с поиском в интернете идёт дольше обычного
 SUB_PAUSE = 30 * 60        # с: лимит подписки или нет входа — столько не пробуем снова
 _sub_off_until = 0.0
+TEXT_TIMEOUT = 120         # с: тексты без поиска — обычно секунды
+TEXT_PAUSE = 10 * 60       # с: подписка молчит — тексты столько не ждут её на каждом клипе
+_text_off_until = 0.0
 
 
 def _sub_exe() -> str:
@@ -164,9 +168,9 @@ def _sub_env() -> dict:
     return {k: v for k, v in os.environ.items() if k in keep or not bad.search(k)}
 
 
-def subscription(prompt: str) -> str:
-    """Запрос по подписке владельца через Claude Code. Из инструментов — только поиск в интернете:
-    ни файлов, ни команд, ни настроек и плагинов этого ПК."""
+def subscription(prompt: str, search: bool = True, timeout: int = SUB_TIMEOUT) -> str:
+    """Запрос по подписке владельца через Claude Code. Из инструментов — только поиск в интернете
+    (search=False — совсем без них): ни файлов, ни команд, ни настроек и плагинов этого ПК."""
     global _sub_off_until
     if not cfg.CLAUDE_SUB:
         raise RuntimeError("подписка выключена")
@@ -176,14 +180,15 @@ def subscription(prompt: str) -> str:
     if not exe:
         raise RuntimeError("Claude Code не установлен")
     cmd = [exe, "-p", "--output-format", "json", "--model", cfg.CLAUDE_SUB_MODEL,
-           "--tools", "WebSearch", "--allowedTools", "WebSearch", "--strict-mcp-config",
+           *(["--tools", "WebSearch", "--allowedTools", "WebSearch"] if search else ["--tools", ""]),
+           "--strict-mcp-config",
            "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands"]
     with tempfile.TemporaryDirectory() as empty:
         try:
-            r = subprocess.run(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=SUB_TIMEOUT,
+            r = subprocess.run(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=timeout,
                                env=_sub_env(), cwd=empty, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"нет ответа за {SUB_TIMEOUT} с") from None
+            raise RuntimeError(f"нет ответа за {timeout} с") from None
     try:
         got = json.loads(r.stdout.decode("utf-8", "replace"))
     except ValueError:
@@ -235,9 +240,44 @@ def alive() -> bool:
         return False
 
 
+@contextmanager
+def spare_sub(on: bool = True):
+    """Внутри блока тексты пишет подписка владельца, если не ответили ни ключ Claude, ни Gemini.
+    Включать только для видео владельца: гостям подписка не положена."""
+    was, _last.spare = getattr(_last, "spare", False), on
+    try:
+        yield
+    finally:
+        _last.spare = was
+
+
+def _spare(prompt: str) -> str:
+    """Запасной запрос текста. Не вышло — ошибка, дальше заглушка, как и без подписки."""
+    global _text_off_until
+    if time.time() < _text_off_until:
+        raise RuntimeError("подписка на паузе")
+    try:
+        got = subscription(prompt, search=False, timeout=TEXT_TIMEOUT)
+    except RuntimeError as e:
+        if "нет ответа" in str(e):
+            _text_off_until = time.time() + TEXT_PAUSE
+        raise
+    log.info("текст написал Claude по подписке: ключ и Gemini не ответили")
+    return got
+
+
 def llm(blocks, max_tokens: int = 4000, tier: str = "smart") -> str:
     try:
-        got = _llm(blocks, max_tokens, tier)
+        try:
+            got = _llm(blocks, max_tokens, tier)
+        except Exception as e:
+            if not getattr(_last, "spare", False) or not isinstance(blocks, str):   # кадры подписке не шлём
+                raise
+            try:
+                got = _spare(blocks)
+            except Exception as e2:
+                log.warning("подписка Claude для текста: %s", e2)
+                raise e
         _last.down = False
         return got
     except Exception:
