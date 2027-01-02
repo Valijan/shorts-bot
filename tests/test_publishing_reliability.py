@@ -232,7 +232,7 @@ def test_update_restarts_even_if_live_stop_fails(monkeypatch):
                 raise RuntimeError("нет сети")
     monkeypatch.setattr(B, "SUPERVISED", True)
     monkeypatch.setattr(B, "LIVE", {"x": 1})
-    monkeypatch.setattr(B, "stop_live", lambda k: 1 / 0)
+    monkeypatch.setattr(B, "stop_live", lambda k, keep=False: 1 / 0)
     monkeypatch.setattr(ui, "PUBLISHING", {"cid": None})
     monkeypatch.setattr(B.os, "_exit", lambda c: exits.append(c))
     with pytest.raises(ZeroDivisionError):

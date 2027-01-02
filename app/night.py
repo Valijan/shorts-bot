@@ -50,16 +50,19 @@ def _ago(sec: float) -> str:
 
 
 class NightRun(threading.Thread):
-    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy, on_vod=None, vods=None):
+    def __init__(self, logins: list[str], per: int, root: Path, on_clip, on_event, busy, on_vod=None, vods=None,
+                 taken=None, on_state=None):
         super().__init__(daemon=True, name="night")
-        self.on_vod, self.vods = on_vod, vods or {}   # запись, найденную заранее, — её и режем
+        self.on_vod, self.vods = on_vod, dict(vods or {})   # запись, найденную заранее, — её и режем
+        self.taken = {k: list(v) for k, v in (taken or {}).items()}   # логин → начала моментов, уже отданных в монтаж
+        self.on_state = on_state or (lambda st: None)   # что осталось разобрать: после перезапуска продолжим отсюда
         self.logins, self.per, self.root = logins, per, root
         self.on_clip, self.on_event, self.busy = on_clip, on_event, busy
         self.stop_ev = threading.Event()
         self.pause_ev = threading.Event()   # set — пауза: новые моменты не качаем, текущий клип домонтируется
         self.state, self.idx = "запускаюсь", 0
         self.results: list[str] = []
-        self.clips = 0
+        self.clips = sum(len(v) for v in self.taken.values())
         self.det = dict(ratio=cfg.LIVE_RATIO, z=cfg.LIVE_Z, min_score=cfg.LIVE_MIN_CHAT, pre=cfg.LIVE_PRE,
                         post=cfg.LIVE_POST, lmin=cfg.LIVE_MIN, lmax=cfg.LIVE_MAX, cooldown=cfg.LIVE_COOLDOWN)
 
@@ -67,17 +70,26 @@ class NightRun(threading.Thread):
         self.stop_ev.set()
         self.pause_ev.clear()
 
+    def _save(self):
+        if self.stop_ev.is_set() or self.idx >= len(self.logins):
+            return
+        try:
+            self.on_state({"logins": self.logins[self.idx:], "per": self.per, "vods": dict(self.vods),
+                           "taken": {k: list(v) for k, v in self.taken.items()}, "paused": self.pause_ev.is_set()})
+        except Exception as e:   # не сохранилось — разбор идёт дальше
+            log.warning("night: ход разбора не сохранён: %s", e)
+
     def toggle_pause(self) -> bool:
         """True — теперь на паузе."""
-        if self.pause_ev.is_set():
-            self.pause_ev.clear()
-            return False
-        self.pause_ev.set()
-        return True
+        on = not self.pause_ev.is_set()
+        (self.pause_ev.set if on else self.pause_ev.clear)()
+        self._save()
+        return on
 
     def change_per(self, d: int) -> int:
         """➖/➕: сколько клипов брать у стримера (меняется на ходу, уже сделанные не трогаем)."""
         self.per = max(1, min(50, self.per + d))
+        self._save()
         return self.per
 
     def _hold(self):
@@ -100,6 +112,7 @@ class NightRun(threading.Thread):
                 self.idx = i
                 if self.stop_ev.is_set():
                     return
+                self._save()
                 try:
                     n, note = self._one(login)
                     self.results.append(f"{login}: {n} клип(ов){note}")
@@ -112,6 +125,7 @@ class NightRun(threading.Thread):
                 self.on_event("🌙 <b>Ночной разбор закончен.</b>\n" + "\n".join(f"• {r}" for r in self.results))
         finally:
             shutil.rmtree(self.root, ignore_errors=True)
+            self.on_state(None)
 
     def _wait_queue(self, upto: int):
         while self.busy() > upto and not self.stop_ev.wait(5):
@@ -127,6 +141,9 @@ class NightRun(threading.Thread):
         if not vod or vod["dur"] < 300:
             self.on_event(f"🌙 <b>{login}</b>: записи эфира нет (стример не сохраняет трансляции). Пропускаю.")
             return 0, " — записи нет"
+        self.vods[login] = vod   # после перезапуска продолжим эту же запись, даже если вышел новый эфир
+        self._save()
+
         def mark():   # разобранную запись сами второй раз не режем; ошибка или перезапуск до первого клипа — повторим
             if not vod["live"] and self.on_vod:
                 self.on_vod(login, vod["id"])
@@ -164,11 +181,14 @@ class NightRun(threading.Thread):
             return 0, " — во всех моментах вырезан звук"
         # порядок — от самого яркого: «➖/➕» на табло меняют, сколько из них возьмём, прямо во время разбора
         from .chatmood import rank
+        taken = self.taken.setdefault(login, [])
         ranked = sorted(found, key=rank, reverse=True)[:50]
-        self.state = f"нашёл ярких моментов: {len(ranked)}, беру {min(self.per, len(ranked))}"
+        ranked = [m for m in ranked if not any(abs(m["start"] - t) < 1 for t in taken)]
+        have = len(taken)   # взято до перезапуска
+        self.state = f"нашёл ярких моментов: {have + len(ranked)}, беру {min(self.per, have + len(ranked))}"
         d = self.root / login.replace(":", "_").replace("/", "_")   # «yt:@ник» — двоеточие нельзя в Windows
         d.mkdir(parents=True, exist_ok=True)
-        sent = 0
+        sent = have
         k = fails = 0
         # немой или нескачанный момент места не занимает: берём следующий, но не больше 10 лишних попыток
         while sent < self.per and k < min(self.per + 10, len(ranked)):
@@ -179,16 +199,18 @@ class NightRun(threading.Thread):
             if self.stop_ev.is_set():
                 mark()
                 return sent, " — остановлено"
-            self.state = f"качаю момент {sent + 1}/{min(self.per, len(ranked))} (на {hms(m['start'])} эфира)"
+            self.state = f"качаю момент {sent + 1}/{min(self.per, have + len(ranked))} (на {hms(m['start'])} эфира)"
             out = d / f"night_{int(m['start'])}.mp4"
             a, b, span = pieces.around(m["start"], m["end"], vod["dur"])
             if (ytvod.grab if yt else grab)(vod["id"], a, b, out, span):
                 sent += 1
                 self.clips += 1
                 self.on_clip(out, {**m, "at": m["start"], "span": span}, login)
+                taken.append(m["start"])
                 fails = 0
-                if sent == 1:
+                if len(taken) == have + 1:
                     mark()
+                self._save()
             else:
                 fails += 1
                 if fails >= 5:   # похоже, дело не в моментах, а в сети — не перебираем всю запись
